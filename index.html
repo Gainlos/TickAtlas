@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0a0e15" />
+    <title>TickAtlas · Level-2 行情分析</title>
+    <link rel="icon" href="/mark.svg" />
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+      <symbol id="arrow" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+      <symbol id="upload" viewBox="0 0 24 24">
+        <path d="M12 15V3m-5 5 5-5 5 5M4 14v5q0 2 2 2h12q2 0 2-2v-5" />
+      </symbol>
+      <symbol id="help" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9.25" />
+        <path d="M9 9a3 3 0 1 1 4 2.8q-1 .4-1 1.7m0 3h.01" />
+      </symbol>
+      <symbol id="layers" viewBox="0 0 24 24">
+        <path d="M2 6.5 12 2l10 4.5-10 4.7ZM2 12l10 4.7L22 12M2 17l10 4.7L22 17" />
+      </symbol>
+      <symbol id="book" viewBox="0 0 24 24"><path d="M3 4h8v3H3zm0 6.5h13v3H3zM3 17h18v3H3z" /></symbol>
+      <symbol id="rows" viewBox="0 0 24 24">
+        <path d="M4 5h.1m4.9 0h11M4 12h.1m4.9 0h11M4 19h.1m4.9 0h11" stroke-width="2.4" />
+      </symbol>
+      <symbol id="full" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5" /></symbol>
+      <symbol id="exit" viewBox="0 0 24 24"><path d="M4 9h5V4m11 5h-5V4M9 20v-5H4m11 5v-5h5" /></symbol>
+      <symbol id="minus" viewBox="0 0 24 24"><path d="M5 12h14" /></symbol>
+      <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14" /></symbol>
+      <symbol id="reset" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1.4 7M4 4v6h6" /></symbol>
+      <symbol id="search" viewBox="0 0 24 24">
+        <circle cx="10.5" cy="10.5" r="6.5" />
+        <path d="m16 16 5 5" />
+      </symbol>
+      <symbol id="next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" /></symbol>
+      <symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6" /></symbol>
+    </svg>
+    <header>
+      <div class="brand"><img src="/mark.svg" width="31" height="31" alt="" />TickAtlas</div>
+      <span class="subtitle">Level-2 行情分析</span>
+      <div class="spacer"></div>
+      <button id="guideBtn" class="sub">
+        <svg><use href="#help" /></svg><span>使用指南</span>
+      </button>
+      <button id="importBtn" class="outline">
+        <svg><use href="#upload" /></svg>导入 CSV
+      </button>
+    </header>
+    <main>
+      <section id="market" aria-label="全日概况">
+        <div class="identity">
+          <button id="switch" aria-haspopup="true" aria-expanded="false" aria-controls="choices">
+            <span id="asset">澜芯科技</span><svg><use href="#arrow" /></svg>
+          </button>
+          <div class="source"><span id="symbol">DEMO.01</span><span id="origin">模拟数据</span></div>
+          <div id="choices" hidden>
+            <button data-seed="741">澜芯科技<small>DEMO.01</small></button>
+            <button data-seed="742">北辰能源<small>DEMO.02</small></button>
+            <button data-seed="743">星图精工<small>DEMO.03</small></button>
+          </div>
+        </div>
+        <div class="price">
+          <strong id="closePrice">—</strong><span id="change" title="日末成交价相对于首笔成交价"></span>
+        </div>
+        <dl>
+          <div>
+            <dt>开盘</dt>
+            <dd id="openPrice"></dd>
+          </div>
+          <div>
+            <dt>最高</dt>
+            <dd id="high"></dd>
+          </div>
+          <div>
+            <dt>最低</dt>
+            <dd id="low"></dd>
+          </div>
+          <div>
+            <dt>成交量 <small>手</small></dt>
+            <dd id="volume"></dd>
+          </div>
+          <div>
+            <dt>逐笔事件</dt>
+            <dd id="count"></dd>
+          </div>
+        </dl>
+        <div class="day">全天交易时段<span>09:30 – 15:00</span></div>
+      </section>
+      <div class="workspace" id="workspace">
+        <section class="panel chart" id="chart">
+          <div class="bar">
+            <h2>
+              <svg><use href="#layers" /></svg>盘口热力图
+            </h2>
+            <div class="scale" aria-label="显示窗口">
+              <button data-span="14400" class="active">全天</button><button data-span="3600">1小时</button
+              ><button data-span="900">15分</button><button data-span="300">5分</button
+              ><button data-span="60">1分</button><button data-span="10">10秒</button
+              ><button data-span="1">1秒</button><button data-span=".2">200ms</button>
+            </div>
+            <button class="iconbutton" id="maximize" title="放大图表" aria-label="放大图表">
+              <svg><use href="#full" /></svg>
+            </button>
+          </div>
+          <div class="legend">
+            <button data-layer="bid"><i class="bid-bg"></i>买盘</button>
+            <button data-layer="ask"><i class="ask-bg"></i>卖盘</button>
+            <button data-layer="avg" title="开盘以来最优买卖中间价的时间加权平均">
+              <i class="avg"></i>TWAP<span id="avgLabel"></span>
+            </button>
+            <button data-layer="dots" id="dotToggle"><i class="dot"></i><span>大单</span></button>
+            <div class="spacer"></div>
+            <span id="granularity"></span>
+          </div>
+          <div id="canvasBox">
+            <canvas id="depth" aria-label="买卖盘各十档挂单深度及时间加权均价"></canvas>
+            <canvas
+              id="pointer"
+              tabindex="0"
+              aria-label="滚轮缩放，拖动平移，单击定位，双击下钻，左右键逐笔切换"
+            ></canvas>
+            <div id="tip" hidden></div>
+            <div id="empty" hidden>所选时段没有可显示的盘口或事件</div>
+          </div>
+          <div class="range-bar">
+            <span class="window" id="rangeLabel"></span>
+            <span id="gestures">滚轮缩放 · 拖动平移 · 双击下钻</span>
+            <div class="tools">
+              <button id="out" aria-label="缩小" title="缩小 (-)">
+                <svg><use href="#minus" /></svg>
+              </button>
+              <button id="in" aria-label="放大" title="放大 (+)">
+                <svg><use href="#plus" /></svg>
+              </button>
+              <button id="resetView" aria-label="恢复全天" title="恢复全天 (0)">
+                <svg><use href="#reset" /></svg>
+              </button>
+            </div>
+          </div>
+          <div id="brush">
+            <canvas id="overview" aria-label="全天成交价概览，拖动选择时间范围"></canvas>
+            <div id="selection"><i></i><i></i></div>
+          </div>
+        </section>
+        <aside class="panel ladder">
+          <div class="bar">
+            <h2>
+              <svg><use href="#book" /></svg>十档盘口
+            </h2>
+            <span id="bookTime"></span>
+          </div>
+          <div class="level-header"><span>档位</span><span>价格</span><span>委托量（手）</span></div>
+          <div id="asks"></div>
+          <div class="spread"><span>买卖价差</span><strong id="spread"></strong></div>
+          <div id="bids"></div>
+        </aside>
+      </div>
+      <section class="panel tape">
+        <div class="bar">
+          <h2>
+            <svg><use href="#rows" /></svg>逐笔明细
+          </h2>
+          <div class="filters" aria-label="按事件类型过滤">
+            <button data-filter="all" class="active">全部</button><button data-filter="add">新增</button
+            ><button data-filter="fill">成交</button><button data-filter="cancel">撤单</button
+            ><button data-filter="big">大单</button>
+          </div>
+          <form id="searchOrder">
+            <svg><use href="#search" /></svg
+            ><input
+              id="order"
+              type="text"
+              aria-label="按委托号或时间查询"
+              placeholder="委托号 / HH:MM:SS"
+              autocomplete="off"
+            /><button aria-label="查找">↵</button>
+          </form>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>事件时间</th>
+                <th>委托号</th>
+                <th>类型</th>
+                <th>方向</th>
+                <th>价格</th>
+                <th>数量（手）</th>
+                <th>剩余（手）</th>
+                <th>档位余量</th>
+                <th>订单轨迹</th>
+              </tr>
+            </thead>
+            <tbody id="events"></tbody>
+          </table>
+        </div>
+        <div class="pagination">
+          <span id="matches"></span><button id="prev">上一页</button><button id="nextPage">下一页</button>
+        </div>
+      </section>
+      <footer>
+        <span id="provenance">合成盘口，仅供技术演示</span
+        ><span>时间按交易时段显示 · 午休折叠 · 方向为挂单方</span>
+      </footer>
+    </main>
+    <dialog id="guide">
+      <div class="bar">
+        <h2>使用指南</h2>
+        <button data-close aria-label="关闭">
+          <svg><use href="#close" /></svg>
+        </button>
+      </div>
+      <article>
+        <h3>从全天到一笔委托</h3>
+        <p>
+          在热力图上单击一个时刻固定盘口和明细，双击放大。滚轮以指针为中心缩放，拖动平移，也可拖选下方概览。用
+          <kbd>←</kbd> <kbd>→</kbd> 逐笔定位，<kbd>+</kbd> <kbd>−</kbd> 缩放，<kbd>0</kbd> 回到全天。
+        </p>
+        <button hidden id="walkthrough" class="trace-btn"></button>
+        <h3>怎样读图</h3>
+        <p>
+          横轴为交易时间，纵轴为价格。红色为买盘，绿色为卖盘。同一侧颜色越亮，挂单量越大。金线是双边盘口中间价自开盘以来的时间加权均价，午休和缺少任一侧的时间不计入。
+        </p>
+        <p>
+          大窗口展示每段结束时的十档盘口。圆点标记新增 ≥ 10,000 手的大单。逐笔模式显示
+          <b>▲ / ▼ 新增　◆ 成交　× 撤单</b>，标记越大代表手数越多。底部柱线是区间内实际成交手数。
+        </p>
+        <p>
+          明细按时间倒序显示。搜索框可输入委托号或时刻（如
+          10:15:30.125）。点击记录查看委托轨迹，再点任一步跳转到对应的 200
+          毫秒窗口。演示标的与订单均为模拟数据。
+        </p>
+      </article>
+    </dialog>
+    <dialog id="importer">
+      <div class="bar">
+        <h2>导入逐笔事件</h2>
+        <button data-close aria-label="关闭">
+          <svg><use href="#close" /></svg>
+        </button>
+      </div>
+      <article>
+        <p>选择单标的、单交易日的事件 CSV，文件仅在浏览器本地处理。支持最多 200 万行、128 MiB。</p>
+        <pre>
+time,order_id,action,side,price,qty
+09:30:00.000000,1,ADD,B,25.32,300
+09:30:00.023000,1,FILL,B,25.32,100</pre
+        >
+        <p>
+          按时间升序。每笔订单先新增 ADD，后续使用相同编号、价格与挂单方向进行成交 FILL 或撤单 CANCEL。B 买、S
+          卖，数量单位为手。时间范围为 [09:30, 11:30) 和 [13:00, 15:00)。
+        </p>
+        <div class="buttons">
+          <button id="sample" class="outline">下载示例 CSV</button
+          ><button class="primary" id="pickFile">选择文件</button>
+        </div>
+        <input hidden type="file" accept=".csv,text/csv" id="file" />
+      </article>
+    </dialog>
+    <dialog id="trail">
+      <div class="bar">
+        <h2>委托轨迹</h2>
+        <button data-close aria-label="关闭">
+          <svg><use href="#close" /></svg>
+        </button>
+      </div>
+      <article id="history"></article>
+    </dialog>
+    <div id="loading" role="status"><span></span>构建逐笔索引…</div>
+    <div id="notice" hidden role="status"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
