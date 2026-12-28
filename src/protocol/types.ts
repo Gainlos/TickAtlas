@@ -16,6 +16,8 @@ export interface MarketCalendarInfo {
   morningWallOffsetS: number
   afternoonWallOffsetS: number
   hasPriceLimits: boolean
+  qtyScale?: number
+  qtyUnit?: string
 }
 
 export interface DataCapabilities {
@@ -40,6 +42,27 @@ export interface LobsterDatasetEntry {
   date: string
   levels: number
   size_mb: number
+  desc: string
+  cached: boolean
+}
+
+export interface BinanceSliceEntry {
+  label: string
+  startHour: number
+  endHour: number
+}
+
+export interface BinanceDatasetEntry {
+  symbol: string
+  base_asset: string
+  name: string
+  market: string
+  tardis_exchange: string
+  date: string
+  l2_size_mb: number
+  trades_size_mb: number
+  qty_scale: number
+  slices: BinanceSliceEntry[]
   desc: string
   cached: boolean
 }
@@ -81,6 +104,8 @@ export interface SessionStats {
   farCancels: number
   maxLogQty: number
   engineBackend?: string
+  qtyScale?: number
+  qtyUnit?: string
 }
 
 export interface CausalityReport {
@@ -407,7 +432,7 @@ export interface FramePayload {
     limitUp?: number
     limitDown?: number
   }
-  heatmap: { width: number; height: number; encoding: string; logCap: number; data: string }
+  heatmap: { width: number; height: number; encoding: string; logCap: number; priceBinTicks?: number; data: string }
   columns: {
     starts: number[]
     ends: number[]

@@ -8,6 +8,7 @@ import type {
   SessionSummary,
   SubchartMode,
 } from '../protocol/types.ts'
+import { calUnit, fmtQty } from '../ui/panels.ts'
 import { HeatmapRenderer } from './gl_heatmap.ts'
 
 export interface LayerToggles {
@@ -35,7 +36,7 @@ export interface TelemetrySnapshot {
   backend: string
 }
 
-const PAD = { left: 10, right: 66, top: 26, bottom: 44 }
+const PAD = { left: 10, right: 76, top: 26, bottom: 44 }
 const HALF_SESSION_US = 8100 * 1_000_000
 const FULL_DAY_US = 15300 * 1_000_000
 const FONT_MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
@@ -52,6 +53,8 @@ export const DEFAULT_CN_CALENDAR: MarketCalendarInfo = {
   morningWallOffsetS: 33300,
   afternoonWallOffsetS: 38700,
   hasPriceLimits: true,
+  qtyScale: 1,
+  qtyUnit: '手',
 }
 
 export function formatSessionUs(
@@ -110,6 +113,7 @@ export class WorkbenchCanvas {
   private hoverY = 0
   private isHovering = false
   private pinnedCoord: number | null = null
+  private previewRange: { start: number; end: number } | null = null
   private uvTransform: [number, number, number, number] = [1, 0, 1, 0]
   private renderedMarkers: { x: number; y: number; r: number; marker: FrameMarker }[] = []
 
@@ -154,10 +158,17 @@ export class WorkbenchCanvas {
     return this.frame
   }
 
+  private activeRange(): { start: number; end: number } {
+    if (this.previewRange) return this.previewRange
+    if (this.frame) return this.frame.range
+    return { start: 0, end: 1 }
+  }
+
   setFrame(frame: FramePayload, fills: ExecutionFill[], focusOrderId: number | null): void {
     this.frame = frame
     this.fills = fills
     this.focusOrderId = focusOrderId
+    this.previewRange = null
     this.uvTransform = [1, 0, 1, 0]
     if (!frame.empty) {
       this.heatmap.upload(frame.heatmap.width, frame.heatmap.height, frame.heatmap.data)
@@ -165,14 +176,15 @@ export class WorkbenchCanvas {
     this.schedule(true, true, true)
   }
 
-  /** Instant 60fps WebGL2 UV transform preview while dragging or wheel-zooming before exact frame arrives. */
+  /** Instant 60fps synchronized preview across WebGL2 heatmap, overlays, radar, X-axis, subcharts & HUD. */
   setPreviewRange(previewStart: number, previewEnd: number): void {
     if (!this.frame || this.frame.empty) return
     const { start, end } = this.frame.range
     const fSpan = Math.max(1e-6, end - start)
     const pSpan = Math.max(1e-6, previewEnd - previewStart)
+    this.previewRange = { start: previewStart, end: previewEnd }
     this.uvTransform = [pSpan / fSpan, (previewStart - start) / fSpan, 1, 0]
-    this.schedule(true, false, false)
+    this.schedule(true, true, true)
   }
 
   setGamma(g: number): void {
@@ -209,12 +221,15 @@ export class WorkbenchCanvas {
     const x = clientX - rect.left
     const y = clientY - rect.top
     const relX = Math.max(0, Math.min(1, (x - PAD.left) / plotW))
-    const { start, end } = this.frame.range
+    const { start, end } = this.activeRange()
     const coord = start + relX * (end - start)
 
-    // Find column index cleanly
+    // Map live coord back to underlying frame column cleanly even during zoom/pan preview
     const nCols = this.frame.columns.starts.length
-    const colIdx = Math.max(0, Math.min(nCols - 1, Math.floor(relX * nCols)))
+    const fStart = this.frame.range.start
+    const fSpan = Math.max(1e-6, this.frame.range.end - fStart)
+    const frameRelX = Math.max(0, Math.min(1, (coord - fStart) / fSpan))
+    const colIdx = Math.max(0, Math.min(nCols - 1, Math.floor(frameRelX * nCols)))
     this.hoverColIdx = colIdx
     this.hoverX = x
     this.hoverY = y
@@ -266,7 +281,8 @@ export class WorkbenchCanvas {
     const rect = this.mainStage.getBoundingClientRect()
     const plotW = Math.max(1, rect.width - PAD.left - PAD.right)
     const relX = Math.max(0, Math.min(1, (clientX - rect.left - PAD.left) / plotW))
-    return this.frame.range.start + relX * (this.frame.range.end - this.frame.range.start)
+    const { start, end } = this.activeRange()
+    return start + relX * (end - start)
   }
 
   resize(): void {
@@ -322,7 +338,9 @@ export class WorkbenchCanvas {
     }
 
     // Far-depth pull vertical highlights on overview
-    const farThresh = cal.id === 'US_NASDAQ' ? 1200 : 3000
+    const scale = cal.qtyScale ?? 1
+    const isCrypto = cal.id.startsWith('CRYPTO_')
+    const farThresh = isCrypto ? 5 * scale : cal.id === 'US_NASDAQ' ? 1200 : 3000
     for (let i = 0; i < far.length; i++) {
       if (far[i] > farThresh) {
         const x = (i / Math.max(1, far.length - 1)) * w
@@ -467,8 +485,10 @@ export class WorkbenchCanvas {
     const f = this.frame
     if (!f || f.empty) return
 
-    const { start, end } = f.range
+    const { start, end } = this.activeRange()
     const span = Math.max(1e-6, end - start)
+    const fSpan = Math.max(1e-6, f.range.end - f.range.start)
+    const zoomScale = fSpan / span
     const { low, high } = f.priceBounds
     const pSpan = Math.max(0.01, high - low)
     const xOf = (c: number) => plot.left + ((c - start) / span) * plot.width
@@ -481,7 +501,7 @@ export class WorkbenchCanvas {
 
     // 1. Price horizontal grid
     const pxPerTick = plot.height / Math.max(1, f.priceBounds.highTick - f.priceBounds.lowTick)
-    const rawTickStep = Math.max(1, Math.ceil(36 / Math.max(0.5, pxPerTick)))
+    const rawTickStep = Math.max(1, Math.ceil(36 / Math.max(1e-6, pxPerTick)))
     const mag = 10 ** Math.floor(Math.log10(rawTickStep))
     const tickStep = ([1, 2, 5, 10].find((k) => k * mag >= rawTickStep) ?? 10) * mag
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.11)'
@@ -638,6 +658,10 @@ export class WorkbenchCanvas {
     }
 
     // 4. Foreground Discrete Events (Trades, Cancels, Big Adds, Focus Order Lifeline)
+    const qtyScale = cal.qtyScale ?? 1
+    const isCrypto = cal.id.startsWith('CRYPTO_')
+    const qtyNorm = qtyScale > 1 ? qtyScale / 100 : 1
+    const majorCancelThresh = isCrypto ? 10 * qtyScale : 5000
     if (this.layers.markers) {
       const focusedPts: { x: number; y: number; r: number }[] = []
       for (const m of f.markers) {
@@ -645,12 +669,13 @@ export class WorkbenchCanvas {
         const y = yOf(m.price)
         if (x < plot.left - 10 || x > plot.left + plot.width + 10) continue
         const isFocus = this.focusOrderId !== null && m.orderId === this.focusOrderId
+        const effQ = m.qty / qtyNorm
         const r =
           m.kind === 1
-            ? Math.max(2.6, Math.min(10, 1.8 + Math.sqrt(m.qty) * 0.14))
+            ? Math.max(2.6, Math.min(10, 1.8 + Math.sqrt(effQ) * 0.14))
             : m.kind === 2
-              ? Math.max(3.5, Math.min(9.5, 2.5 + Math.sqrt(m.qty) * 0.08))
-              : Math.max(3.2, Math.min(8, 2.2 + Math.sqrt(m.qty) * 0.05))
+              ? Math.max(3.5, Math.min(9.5, 2.5 + Math.sqrt(effQ) * 0.08))
+              : Math.max(3.2, Math.min(8, 2.2 + Math.sqrt(effQ) * 0.05))
 
         if (m.kind === 1) {
           // FILL: bubble colored by real aggressor (+1 Buy = red-pink, -1 Sell = teal, 0 Auction = amber)
@@ -671,7 +696,7 @@ export class WorkbenchCanvas {
           ctx.stroke()
         } else if (m.kind === 2) {
           // CANCEL: hollow ring + X on major cancels (distinct from solid fills!)
-          const major = m.tag === 'big_cancel' || m.qty >= 5000
+          const major = m.tag === 'big_cancel' || m.qty >= majorCancelThresh
           ctx.beginPath()
           ctx.arc(x, y, r, 0, Math.PI * 2)
           ctx.strokeStyle = major ? '#ff3b3b' : m.side > 0 ? '#fda4af' : '#6ee7b7'
@@ -791,38 +816,47 @@ export class WorkbenchCanvas {
     ctx.fillText('>卖10', plot.left + plot.width + 6, topBandY + bandH / 2)
     ctx.fillText('<买10', plot.left + plot.width + 6, botBandY + bandH / 2)
 
-    const colW = Math.max(2.5, plot.width / Math.max(1, nCols))
+    const colW = Math.max(2.5, (plot.width * zoomScale) / Math.max(1, nCols))
     const isUs = cal.id === 'US_NASDAQ'
-    const farHigh = isUs ? 1000 : 4000
-    const farLow = isUs ? 100 : 200
-    const farScale = isUs ? 3500 : 12000
+    const colSec = f.clock === 'physical' ? Math.max(1, fSpan / Math.max(1, nCols) / 1_000_000) : 5
+    const cryptoScale = Math.max(1, Math.sqrt(colSec))
+    const farHigh = isCrypto ? 60 * cryptoScale * qtyScale : isUs ? 1000 : 4000
+    const farLow = isCrypto ? 15 * cryptoScale * qtyScale : isUs ? 100 : 200
+    const farScale = isCrypto ? 160 * cryptoScale * qtyScale : isUs ? 3500 : 12000
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(plot.left, 0, plot.width, h)
+    ctx.clip()
     for (let i = 0; i < nCols; i++) {
       const fAsk = cols.farCancelAsk[i]
       const fBid = cols.farCancelBid[i]
       const x = xOf(cols.starts[i])
       const bw = Math.max(2.5, xOf(cols.ends[i]) - x)
+      if (x + bw < plot.left || x > plot.left + plot.width) continue
+      const barDrawW = Math.min(18, Math.max(bw, colW))
       const dualSync = fAsk >= farHigh && fBid >= farHigh
       if (fAsk > farLow) {
         const hr = Math.min(1, Math.sqrt(fAsk / farScale))
         ctx.fillStyle = fAsk >= farHigh ? 'rgba(239, 68, 68, 0.92)' : 'rgba(251, 146, 60, 0.78)'
-        ctx.fillRect(x, topBandY + bandH - bandH * hr, Math.min(12, Math.max(bw, colW)), bandH * hr)
+        ctx.fillRect(x, topBandY + bandH - bandH * hr, barDrawW, bandH * hr)
         if (dualSync) {
           ctx.strokeStyle = '#fde68a'
           ctx.lineWidth = 1
-          ctx.strokeRect(x, topBandY + 1, Math.min(12, Math.max(bw, colW)), bandH - 2)
+          ctx.strokeRect(x, topBandY + 1, barDrawW, bandH - 2)
         }
       }
       if (fBid > farLow) {
         const hr = Math.min(1, Math.sqrt(fBid / farScale))
         ctx.fillStyle = fBid >= farHigh ? 'rgba(239, 68, 68, 0.92)' : 'rgba(251, 146, 60, 0.78)'
-        ctx.fillRect(x, botBandY, Math.min(12, Math.max(bw, colW)), bandH * hr)
+        ctx.fillRect(x, botBandY, barDrawW, bandH * hr)
         if (dualSync) {
           ctx.strokeStyle = '#fde68a'
           ctx.lineWidth = 1
-          ctx.strokeRect(x, botBandY + 1, Math.min(12, Math.max(bw, colW)), bandH - 2)
+          ctx.strokeRect(x, botBandY + 1, barDrawW, bandH - 2)
         }
       }
     }
+    ctx.restore()
 
     // 8. Right Price Axis Labels
     ctx.strokeStyle = '#1e293b'
@@ -847,7 +881,7 @@ export class WorkbenchCanvas {
     ctx.textAlign = 'center'
     ctx.textBaseline = 'top'
     const nTicks = Math.max(4, Math.min(8, Math.floor(plot.width / 110)))
-    const qtyUnit = cal.id === 'US_NASDAQ' ? '股' : '手'
+    const qtyUnit = calUnit(cal)
     for (let t = 0; t <= nTicks; t++) {
       const coord = start + (t / nTicks) * span
       const x = plot.left + (t / nTicks) * plot.width
@@ -857,6 +891,9 @@ export class WorkbenchCanvas {
         lbl = formatSessionUs(coord, dec, t === nTicks && cal.lunchFoldUs > 0 && coord === cal.lunchFoldUs, cal)
       } else if (f.clock === 'event') {
         lbl = `#${Math.round(coord).toLocaleString('en-US')}`
+      } else if (qtyScale > 1) {
+        const v = coord / qtyScale
+        lbl = `${v >= 1000 ? `${(v / 1000).toFixed(1)}k` : v >= 10 ? v.toFixed(0) : v.toFixed(2)}${qtyUnit}`
       } else {
         lbl = `${Math.round(coord / 1000).toLocaleString('en-US')}k${qtyUnit}`
       }
@@ -877,23 +914,51 @@ export class WorkbenchCanvas {
     const plotW = Math.max(1, w - PAD.left - PAD.right)
     const topPad = 10
     const plotH = Math.max(20, h - 18)
-    const { start, end } = f.range
+    const { start, end } = this.activeRange()
     const span = Math.max(1e-6, end - start)
+    const fSpan = Math.max(1e-6, f.range.end - f.range.start)
     const xOf = (c: number) => PAD.left + ((c - start) / span) * plotW
     const cols = f.columns
     const nCols = cols.starts.length
     if (!nCols) return
 
-    const barW = Math.max(1.5, Math.min(9, (plotW / nCols) * 0.72))
+    const visCols = Math.max(1, nCols * (span / fSpan))
+    const barW = Math.max(1.5, Math.min(14, (plotW / visCols) * 0.72))
+    const cal = f.calendar ?? DEFAULT_CN_CALENDAR
+    const qtyScale = cal.qtyScale ?? 1
+    const isCrypto = cal.id.startsWith('CRYPTO_')
     let labelTop = ''
     let labelBot = ''
 
+    // Determine visible column index window [iVis0, iVis1] so Y-axis auto-fits cleanly during 60fps zoom preview
+    let iVis0 = 0
+    let iVis1 = nCols - 1
+    if (this.previewRange) {
+      let lo = nCols
+      let hi = -1
+      for (let i = 0; i < nCols; i++) {
+        if (cols.ends[i] >= start && cols.starts[i] <= end) {
+          if (i < lo) lo = i
+          if (i > hi) hi = i
+        }
+      }
+      if (lo <= hi) {
+        iVis0 = lo
+        iVis1 = hi
+      }
+    }
+
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(PAD.left, 0, plotW, h)
+    ctx.clip()
+
     if (this.subMode === 'cvd') {
-      const base = cols.cvd[0] || 0
+      const base = cols.cvd[iVis0] || 0
       let minV = 0
       let maxV = 0
       let maxVol = 1
-      for (let i = 0; i < nCols; i++) {
+      for (let i = iVis0; i <= iVis1; i++) {
         const rel = cols.cvd[i] - base
         if (rel < minV) minV = rel
         if (rel > maxV) maxV = rel
@@ -903,10 +968,17 @@ export class WorkbenchCanvas {
       const vSpan = Math.max(10, maxV - minV)
       const yOf = (v: number) => topPad + plotH - ((v - minV) / vSpan) * (plotH - 8) - 4
 
-      // Volume + cancel spike bars
-      const cancelSpikeMin = f.calendar?.id === 'US_NASDAQ' ? 800 : 2000
+      // Volume + cancel spike bars (use adaptive p95-like outlier threshold on high-churn Crypto L2)
+      let avgCancel = 0
+      if (isCrypto) {
+        let sumC = 0
+        for (let i = iVis0; i <= iVis1; i++) sumC += cols.cancelVol[i]
+        avgCancel = sumC / Math.max(1, iVis1 - iVis0 + 1)
+      }
+      const cancelSpikeMin = isCrypto ? Math.max(50 * qtyScale, avgCancel * 3.2) : cal.id === 'US_NASDAQ' ? 800 : 2000
       for (let i = 0; i < nCols; i++) {
         const cx = xOf((cols.starts[i] + cols.ends[i]) * 0.5)
+        if (cx + barW < PAD.left || cx - barW > PAD.left + plotW) continue
         const tv = cols.buyVol[i] + cols.sellVol[i]
         if (tv > 0) {
           const bh = (tv / maxVol) * (plotH * 0.55)
@@ -914,7 +986,7 @@ export class WorkbenchCanvas {
           ctx.fillRect(cx - barW / 2, topPad + plotH - bh, barW, bh)
         }
         if (cols.cancelVol[i] > maxVol * 1.4 && cols.cancelVol[i] > cancelSpikeMin) {
-          ctx.fillStyle = 'rgba(239, 68, 68, 0.72)'
+          ctx.fillStyle = 'rgba(239, 68, 68, 0.58)'
           ctx.fillRect(cx - Math.max(1.5, barW * 0.5), topPad + 2, Math.max(3, barW), plotH - 4)
         }
       }
@@ -939,11 +1011,11 @@ export class WorkbenchCanvas {
         else ctx.lineTo(cx, y)
       }
       ctx.stroke()
-      labelTop = (maxV >= 0 ? '+' : '') + Math.round(maxV).toLocaleString('en-US')
-      labelBot = (minV >= 0 ? '+' : '') + Math.round(minV).toLocaleString('en-US')
+      labelTop = fmtQty(maxV, cal, true)
+      labelBot = fmtQty(minV, cal, true)
     } else if (this.subMode === 'ofi') {
       let maxAbs = 1
-      for (const v of cols.ofi) maxAbs = Math.max(maxAbs, Math.abs(v))
+      for (let i = iVis0; i <= iVis1; i++) maxAbs = Math.max(maxAbs, Math.abs(cols.ofi[i]))
       const zy = topPad + plotH / 2
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)'
       ctx.beginPath()
@@ -951,17 +1023,18 @@ export class WorkbenchCanvas {
       ctx.lineTo(PAD.left + plotW, zy)
       ctx.stroke()
       for (let i = 0; i < nCols; i++) {
-        const v = cols.ofi[i]
         const cx = xOf((cols.starts[i] + cols.ends[i]) * 0.5)
+        if (cx + barW < PAD.left || cx - barW > PAD.left + plotW) continue
+        const v = cols.ofi[i]
         const bh = (Math.abs(v) / maxAbs) * (plotH * 0.45)
         ctx.fillStyle = v >= 0 ? 'rgba(255, 98, 122, 0.72)' : 'rgba(38, 212, 174, 0.72)'
         ctx.fillRect(cx - barW / 2, v >= 0 ? zy - bh : zy, barW, bh)
       }
-      labelTop = '+' + Math.round(maxAbs).toLocaleString('en-US')
-      labelBot = '-' + Math.round(maxAbs).toLocaleString('en-US')
+      labelTop = fmtQty(maxAbs, cal, true)
+      labelBot = fmtQty(-maxAbs, cal, true)
     } else if (this.subMode === 'spread') {
       let maxS = 0.02
-      for (const v of cols.spread) if (v > maxS) maxS = v
+      for (let i = iVis0; i <= iVis1; i++) if (cols.spread[i] > maxS) maxS = cols.spread[i]
       const yOf = (v: number) => topPad + plotH - (v / maxS) * (plotH - 8) - 4
       ctx.strokeStyle = '#fbbf24'
       ctx.lineWidth = 1.5
@@ -982,10 +1055,19 @@ export class WorkbenchCanvas {
       const vals = f.alpha.values
       let aMin = Infinity
       let aMax = -Infinity
-      for (const v of vals) {
+      for (let i = iVis0; i <= iVis1; i++) {
+        const v = vals[i]
         if (v !== null && Number.isFinite(v)) {
           if (v < aMin) aMin = v
           if (v > aMax) aMax = v
+        }
+      }
+      if (!Number.isFinite(aMin)) {
+        for (const v of vals) {
+          if (v !== null && Number.isFinite(v)) {
+            if (v < aMin) aMin = v
+            if (v > aMax) aMax = v
+          }
         }
       }
       if (Number.isFinite(aMin)) {
@@ -1028,6 +1110,7 @@ export class WorkbenchCanvas {
           const v = vals[i]
           if (!sg || v === null) continue
           const cx = xOf((cols.starts[i] + cols.ends[i]) * 0.5)
+          if (cx < PAD.left - 4 || cx > PAD.left + plotW + 4) continue
           ctx.fillStyle = sg > 0 ? '#e879f9' : '#f59e0b'
           ctx.beginPath()
           ctx.arc(cx, yOfA(v), 2.8, 0, Math.PI * 2)
@@ -1040,6 +1123,8 @@ export class WorkbenchCanvas {
         }
       }
     }
+
+    ctx.restore()
 
     ctx.fillStyle = '#94a3b8'
     ctx.font = `10px ${FONT_MONO}`
@@ -1071,7 +1156,7 @@ export class WorkbenchCanvas {
       this.tipEl.hidden = true
       return
     }
-    const { start, end } = f.range
+    const { start, end } = this.activeRange()
     const span = Math.max(1e-6, end - start)
     const { low, high } = f.priceBounds
     const pSpan = Math.max(0.01, high - low)
@@ -1104,7 +1189,8 @@ export class WorkbenchCanvas {
     }
 
     const col = this.hoverColIdx
-    const cx = xOf((f.columns.starts[col] + f.columns.ends[col]) * 0.5)
+    const colCx = xOf((f.columns.starts[col] + f.columns.ends[col]) * 0.5)
+    const cx = this.previewRange ? Math.max(plot.left, Math.min(plot.left + plot.width, this.hoverX)) : colCx
     const hy = yOf(this.hoverPrice)
 
     // Crosshairs
@@ -1143,8 +1229,9 @@ export class WorkbenchCanvas {
 
     // Trust-Contract Hover Tooltip disclosing real column compression & flow breakdown
     const cal = f.calendar ?? DEFAULT_CN_CALENDAR
+    const isCrypto = cal.id.startsWith('CRYPTO_')
     const cur = cal.currency
-    const unit = cal.id === 'US_NASDAQ' ? '股' : '手'
+    const unit = calUnit(cal)
     const meta = f.columns.meta[col]
     const hit = this.markerAt(this.hoverX, this.hoverY)
     const rows: [string, string][] = []
@@ -1153,7 +1240,13 @@ export class WorkbenchCanvas {
       const agLabel =
         hit.kind === 1
           ? hit.orderId === 0
-            ? '隐藏冰山'
+            ? isCrypto
+              ? hit.aggressor > 0
+                ? '主买'
+                : hit.aggressor < 0
+                  ? '主卖'
+                  : '成交'
+              : '隐藏冰山'
             : hit.aggressor > 0
               ? '主买'
               : hit.aggressor < 0
@@ -1163,21 +1256,21 @@ export class WorkbenchCanvas {
             ? '买盘'
             : '卖盘'
       rows.push(
-        [`${agLabel} · ${kLabel}`, hit.orderId > 0 ? `#${hit.orderId}` : 'Hidden (Type 5)'],
-        ['价格 × 数量', `${cur}${hit.price.toFixed(2)} × ${hit.qty.toLocaleString('en-US')}${unit}`],
-        ['委托剩余', `${hit.left.toLocaleString('en-US')} ${unit}`],
+        [`${agLabel} · ${kLabel}`, hit.orderId > 0 ? `#${hit.orderId}` : isCrypto ? 'Binance L2' : 'Hidden (Type 5)'],
+        ['价格 × 数量', `${cur}${hit.price.toFixed(2)} × ${fmtQty(hit.qty, cal)}${unit}`],
+        ['委托剩余', `${fmtQty(hit.left, cal)} ${unit}`],
       )
     } else {
       rows.push(
         ['区间事件', `${meta.events.toLocaleString('en-US')} 笔`],
         ['M4 OHLC', `${cur}${f.columns.m4Open[col].toFixed(2)} / ${f.columns.m4High[col].toFixed(2)} / ${f.columns.m4Low[col].toFixed(2)} / ${f.columns.m4Close[col].toFixed(2)}`],
-        ['主买 / 主卖', `${Math.round(f.columns.buyVol[col]).toLocaleString('en-US')} / ${Math.round(f.columns.sellVol[col]).toLocaleString('en-US')}`],
-        ['撤单总量', `${Math.round(f.columns.cancelVol[col]).toLocaleString('en-US')} ${unit}`],
+        ['主买 / 主卖', `${fmtQty(f.columns.buyVol[col], cal)} / ${fmtQty(f.columns.sellVol[col], cal)} ${unit}`],
+        ['撤单总量', `${fmtQty(f.columns.cancelVol[col], cal)} ${unit}`],
       )
       if (f.columns.farCancelAsk[col] > 0 || f.columns.farCancelBid[col] > 0) {
         rows.push([
           '远端净撤 (>10档)',
-          `卖:${Math.round(f.columns.farCancelAsk[col])} 买:${Math.round(f.columns.farCancelBid[col])}`,
+          `卖:${fmtQty(f.columns.farCancelAsk[col], cal)} 买:${fmtQty(f.columns.farCancelBid[col], cal)}`,
         ])
       }
       if (f.alpha && f.alpha.values[col] !== null) {
@@ -1188,7 +1281,7 @@ export class WorkbenchCanvas {
     this.tipEl.innerHTML =
       `<strong>${hit ? hit.timeStr : `${meta.tStart} → ${meta.tEnd}`}</strong>` +
       rows.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join('') +
-      `<em>${hit ? '单击查看委托完整轨迹' : '单击固定盘口 · 双击 6× 放大'}</em>`
+      `<em>${hit ? (hit.orderId > 0 ? '单击查看委托完整轨迹' : '单击固定该时刻盘口') : '单击固定盘口 · 双击 6× 放大'}</em>`
     this.tipEl.hidden = false
     const tipW = this.tipEl.offsetWidth || 210
     const tipH = this.tipEl.offsetHeight || 110
@@ -1332,10 +1425,10 @@ export function drawOrderTrajectory(
   ctx.fillText(`${sidePrefix}1`, padL - 6, padT + 2)
   ctx.fillText(`${sidePrefix}${maxRank}`, padL - 6, padT + plotH - 2)
 
-  const unit = calendar?.id === 'US_NASDAQ' ? '股' : '手'
+  const unit = calUnit(calendar)
   ctx.fillStyle = '#38bdf8'
   ctx.textAlign = 'left'
-  ctx.fillText(`${Math.round(maxAhead).toLocaleString('en-US')}${unit}`, padL + plotW + 6, padT + 2)
+  ctx.fillText(`${fmtQty(maxAhead, calendar)}${unit}`, padL + plotW + 6, padT + 2)
   ctx.fillText('队头 0', padL + plotW + 6, padT + plotH - 2)
 
   ctx.fillStyle = '#94a3b8'
@@ -1364,8 +1457,8 @@ export function drawPriceDeltaStrip(
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   ctx.clearRect(0, 0, w, h)
 
-  const padL = 48
-  const padR = 64
+  const padL = 56
+  const padR = 76
   const padT = 12
   const padB = 20
   const plotW = Math.max(10, w - padL - padR)
@@ -1440,13 +1533,13 @@ export function drawPriceDeltaStrip(
   ctx.textAlign = 'right'
   ctx.textBaseline = 'middle'
   ctx.fillStyle = '#7dd3fc'
-  ctx.fillText(`+${Math.round(maxDelta)}`, padL - 6, padT + 4)
+  ctx.fillText(fmtQty(maxDelta, calendar, true), padL - 6, padT + 4)
   ctx.fillStyle = '#fca5a5'
-  ctx.fillText(`-${Math.round(maxDelta)}`, padL - 6, padT + plotH - 4)
+  ctx.fillText(fmtQty(-maxDelta, calendar, true), padL - 6, padT + plotH - 4)
 
   ctx.textAlign = 'left'
   ctx.fillStyle = '#e2e8f0'
-  ctx.fillText(`余量${Math.round(maxLvl)}`, padL + plotW + 6, padT + 4)
+  ctx.fillText(`余量${fmtQty(maxLvl, calendar)}`, padL + plotW + 6, padT + 4)
   ctx.fillText('0', padL + plotW + 6, padT + plotH - 4)
 
   ctx.fillStyle = '#94a3b8'

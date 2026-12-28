@@ -277,6 +277,23 @@ canvas:focus-visible {
   border-color: #3b82f6;
   color: #fff;
 }
+.pill.slice-pill {
+  font-family: var(--mono);
+  border-color: rgba(245, 158, 11, 0.35);
+  color: #fde68a;
+}
+.pill.slice-pill.active {
+  background: #b45309;
+  border-color: #f59e0b;
+  color: #fffbeb;
+}
+.regime-sep {
+  display: inline-block;
+  width: 1px;
+  height: 16px;
+  background: var(--line-strong);
+  margin: 0 3px;
+}
 
 /* Telemetry Bar */
 .telemetry-bar {
@@ -373,6 +390,15 @@ canvas:focus-visible {
 .seg button.active {
   background: #2563eb;
   color: #fff;
+}
+.ticker-seg button.crypto-btn {
+  border-left: 1px solid var(--line-strong);
+  color: #fcd34d;
+  font-weight: 600;
+}
+.ticker-seg button.crypto-btn.active {
+  background: #b45309;
+  color: #fffbeb;
 }
 .seg.small button {
   padding: 3px 7px;
@@ -715,7 +741,7 @@ canvas:focus-visible {
 .dom-cols-l3,
 .dom-row-l3 {
   display: grid;
-  grid-template-columns: 30px 46px 1fr 48px 44px;
+  grid-template-columns: 30px 62px 1fr 52px 46px;
   align-items: center;
   gap: 4px;
   font: 11px var(--mono);
@@ -724,9 +750,9 @@ canvas:focus-visible {
 .dom-row-l2 {
   position: relative;
   display: grid;
-  grid-template-columns: 34px 52px 1fr 56px;
+  grid-template-columns: 34px 74px 1fr 68px;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   font: 11px var(--mono);
 }
 .dom-cols-l3,

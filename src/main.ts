@@ -28,8 +28,11 @@ import {
   WorkbenchCanvas,
 } from './renderer/workbench_canvas.ts'
 import {
+  calUnit,
   escapeHtml,
   fmtNum,
+  fmtQty,
+  isCryptoCal,
   renderAlphaLab,
   renderAuditPanel,
   renderBatchLab,
@@ -358,8 +361,44 @@ async function refreshSessionDropdown() {
     .join('')
 }
 
+function parseCryptoSliceHours(cal: MarketCalendarInfo): [number, number] | null {
+  const m = /^CRYPTO_UTC_(\d{2})_(\d{2})/.exec(cal.id)
+  if (!m) return null
+  return [Number(m[1]), Number(m[2])]
+}
+
 function renderRegimeBar(cal: MarketCalendarInfo, activeKey: string) {
   const bar = $('regimeBar')
+  if (isCryptoCal(cal)) {
+    const cur = parseCryptoSliceHours(cal) ?? [0, 4]
+    const durH = Math.max(1, cur[1] - cur[0])
+    const slices: [number, number, string][] = [
+      [0, 4, '亚盘早段'],
+      [4, 8, '亚盘午后'],
+      [8, 12, '欧盘开盘'],
+      [12, 16, '欧美重叠'],
+      [16, 20, '美盘主力'],
+      [20, 24, '美盘尾盘'],
+    ]
+    const sliceHtml = slices
+      .map(([h0, h1, desc]) => {
+        const isCur = h0 === cur[0] && h1 === cur[1]
+        const lbl = `${String(h0).padStart(2, '0')}–${String(h1).padStart(2, '0')} UTC`
+        return `<button type="button" data-btc-slice="${h0}:${h1}" class="pill slice-pill${isCur ? ' active' : ''}" title="切换至原始微秒逐笔切片 ${lbl} (${desc})">${lbl}</button>`
+      })
+      .join('')
+    const zooms: [string, string][] = [
+      ['continuous', `全段 ${durH}h`],
+      ['crypto_q1', '前 1/4'],
+      ['crypto_mid', '中段'],
+      ['crypto_q4', '尾 1/4'],
+    ]
+    const zoomHtml = zooms
+      .map(([k, lbl]) => `<button type="button" data-regime="${k}" class="pill${k === activeKey ? ' active' : ''}">${lbl}</button>`)
+      .join('')
+    bar.innerHTML = `${sliceHtml}<span class="regime-sep" aria-hidden="true"></span>${zoomHtml}`
+    return
+  }
   const items: [string, string][] =
     cal.id === 'US_NASDAQ'
       ? [
@@ -404,12 +443,14 @@ function renderSummaryHeader(s: SessionSummary) {
       : cal.hasPriceLimits
         ? '—'
         : '无涨跌停'
-  $('kpiVol').textContent = fmtNum(st.totalVol)
-  $('kpiCvd').textContent = `${st.cvd >= 0 ? '+' : ''}${fmtNum(st.cvd)}`
+  const isCrypto = isCryptoCal(cal)
+  const unit = calUnit(cal)
+  $('kpiVol').textContent = isCrypto ? `${fmtQty(st.totalVol, cal)} ${unit}` : fmtQty(st.totalVol, cal)
+  $('kpiCvd').textContent = isCrypto ? `${fmtQty(st.cvd, cal, true)} ${unit}` : fmtQty(st.cvd, cal, true)
   $('kpiCvd').className = st.cvd >= 0 ? 'bid' : 'ask'
   $('kpiEvents').textContent = fmtNum(st.events)
 
-  const capTxt = `${s.exchange} · ${s.capabilities.hasOrderLifecycle ? '真实 L3' : 'L2'}${s.capabilities.hasAggressor ? '+真主被动' : '+MBP快照'}`
+  const capTxt = `${s.exchange} · ${s.capabilities.hasOrderLifecycle ? '真实 L3' : '真实 L2'}${s.capabilities.hasAggressor ? '+真主被动' : '+MBP快照'}`
   $('badgeExchange').textContent = capTxt
   $('badgeCore').textContent =
     st.engineBackend === 'rust-l3-core' || st.engineBackend === 'rust_l3_core'
@@ -420,10 +461,14 @@ function renderSummaryHeader(s: SessionSummary) {
   document.querySelectorAll<HTMLButtonElement>('[data-lobster]').forEach((b) => {
     b.classList.toggle('active', s.exchange === 'NASDAQ' && b.dataset.lobster === s.symbol)
   })
+  document.querySelectorAll<HTMLButtonElement>('[data-binance]').forEach((b) => {
+    b.classList.toggle('active', s.exchange.startsWith('BINANCE'))
+  })
 
   renderAuditPanel(s.capabilities, s.audit, s.sessionId, $('auditContainer'), st.engineBackend, s.fromCache)
-  const sampleFill =
-    cal.id === 'US_NASDAQ'
+  const sampleFill = isCrypto
+    ? `{"time": "${formatSessionUs(1800 * SECOND, 0, false, cal)}", "side": "B", "price": ${st.close > 0 ? st.close.toFixed(2) : '93576.00'}, "qty": 10000, "label": "Entry#1"}`
+    : cal.id === 'US_NASDAQ'
       ? `{"time": "10:15:30", "side": "B", "price": ${st.close > 0 ? st.close.toFixed(2) : '585.50'}, "qty": 100, "label": "Entry#1"}`
       : `{"time": "09:48:15", "side": "S", "price": ${st.close > 0 ? st.close.toFixed(2) : '25.37'}, "qty": 500, "label": "Entry#1"}`
   $('sdkDialogBody').innerHTML = `
@@ -523,7 +568,10 @@ function redrawMicroTracks() {
   if (state.activeLifecycle && !$('orderTrackPanel').hidden) {
     const range =
       state.frame && state.frame.clock === 'physical'
-        ? { start: state.frame.range.start, end: state.frame.range.end }
+        ? {
+            start: state.viewStart ?? state.frame.range.start,
+            end: state.viewEnd ?? state.frame.range.end,
+          }
         : undefined
     drawOrderTrajectory($<HTMLCanvasElement>('orderTrackCanvas'), state.activeLifecycle, range, cal)
   }
@@ -532,9 +580,33 @@ function redrawMicroTracks() {
   }
 }
 
+function updatePreviewChrome(start: number, end: number) {
+  const f = state.frame
+  if (!f || f.empty) return
+  const cal = f.calendar ?? activeCal()
+  const unit = calUnit(cal)
+  if (f.clock === 'physical') {
+    const span = end - start
+    const dec = span <= 10 * SECOND ? 3 : 0
+    $('rangeText').textContent = `${formatSessionUs(start, dec, false, cal)} → ${formatSessionUs(end, dec, true, cal)} ${cal.tz} · 缩放预览中…`
+    const full = Math.max(1, cal.tradingEndUs)
+    const leftPct = Math.max(0, Math.min(100, (start / full) * 100))
+    const widthPct = Math.max(0.8, Math.min(100 - leftPct, ((end - start) / full) * 100))
+    $('brushSel').style.left = `${leftPct}%`
+    $('brushSel').style.width = `${widthPct}%`
+  } else if (f.clock === 'event') {
+    $('rangeText').textContent = `事件序号 #${fmtNum(start)} → #${fmtNum(end)} · 缩放预览中…`
+  } else {
+    $('rangeText').textContent = `累计成交量 ${fmtQty(start, cal)} → ${fmtQty(end, cal)} ${unit} · 缩放预览中…`
+  }
+  redrawMicroTracks()
+}
+
 async function fetchFrame(refreshTape = true) {
   const s = state.summary
   if (!s) return
+  const reqStart = state.viewStart
+  const reqEnd = state.viewEnd
   frameAbort?.abort()
   frameAbort = new AbortController()
   try {
@@ -542,8 +614,8 @@ async function fetchFrame(refreshTape = true) {
       s.sessionId,
       {
         clock: state.clock,
-        start: state.viewStart,
-        end: state.viewEnd,
+        start: reqStart,
+        end: reqEnd,
         agg: state.agg,
         maxCols: Math.min(640, Math.max(240, Math.round(stage.plotWidth() * 0.75))),
         focusOrderId: state.focusOrderId,
@@ -551,13 +623,26 @@ async function fetchFrame(refreshTape = true) {
       frameAbort.signal,
     )
     state.frame = f
-    if (!f.empty) {
+    const movedAhead =
+      !f.empty &&
+      state.viewStart !== undefined &&
+      state.viewEnd !== undefined &&
+      reqStart !== undefined &&
+      reqEnd !== undefined &&
+      (Math.abs(state.viewStart - reqStart) > 1e-3 || Math.abs(state.viewEnd - reqEnd) > 1e-3)
+
+    if (!f.empty && !movedAhead) {
       state.viewStart = f.range.start
       state.viewEnd = f.range.end
     }
     stage.setFrame(f, s.fills, state.focusOrderId)
-    updateTrustAndRangeUI(f)
-    redrawMicroTracks()
+    if (movedAhead && state.viewStart !== undefined && state.viewEnd !== undefined) {
+      stage.setPreviewRange(state.viewStart, state.viewEnd)
+      updatePreviewChrome(state.viewStart, state.viewEnd)
+    } else {
+      updateTrustAndRangeUI(f)
+      redrawMicroTracks()
+    }
     if (state.activeStripTick !== null && refreshTape) {
       void refreshActivePriceStrip()
     }
@@ -574,17 +659,19 @@ async function fetchFrame(refreshTape = true) {
 
 function updateTrustAndRangeUI(f: FramePayload) {
   const badge = $('badgeFidelity')
+  const cal = f.calendar ?? activeCal()
+  const binTicks = f.heatmap.priceBinTicks ?? 1
+  const binTag = binTicks > 1 ? ` · ${cal.currency}${(binTicks / 100).toFixed(2)}/格` : ''
   if (f.trust.isLossless) {
-    badge.textContent = `1:1 无损逐笔 · ${f.trust.timeStandard}`
+    badge.textContent = `1:1 无损逐笔 · ${f.trust.timeStandard}${binTag}`
     badge.className = 'badge emerald'
   } else {
     const aggName = f.agg === 'tw_avg' ? '均量 TW-Avg' : f.agg === 'max' ? '峰值 Max' : '列末 Last'
-    badge.textContent = `${aggName} · M4极值保真 · ${f.trust.stepLabel}`
+    badge.textContent = `${aggName} · M4极值保真 · ${f.trust.stepLabel}${binTag}`
     badge.className = 'badge amber'
   }
 
-  const cal = f.calendar ?? activeCal()
-  const unit = cal.id === 'US_NASDAQ' ? '股' : '手'
+  const unit = calUnit(cal)
   if (f.clock === 'physical') {
     const span = f.range.end - f.range.start
     const dec = span <= 10 * SECOND ? 3 : 0
@@ -597,7 +684,7 @@ function updateTrustAndRangeUI(f: FramePayload) {
   } else if (f.clock === 'event') {
     $('rangeText').textContent = `事件序号 #${fmtNum(f.range.start)} → #${fmtNum(f.range.end)} · ${fmtNum(f.eventRange.visible)} 笔`
   } else {
-    $('rangeText').textContent = `累计成交量 ${fmtNum(f.range.start)} → ${fmtNum(f.range.end)} ${unit} · ${fmtNum(f.eventRange.visible)} 笔`
+    $('rangeText').textContent = `累计成交量 ${fmtQty(f.range.start, cal)} → ${fmtQty(f.range.end, cal)} ${unit} · ${fmtNum(f.eventRange.visible)} 笔`
   }
 
   const chip = $('focusOrderChip')
@@ -613,7 +700,7 @@ function updateTrustAndRangeUI(f: FramePayload) {
   const netCvd = nC ? cols.cvd[nC - 1] - cols.cvd[0] : 0
   $('subInfo').textContent =
     state.subMode === 'cvd'
-      ? `视口净主动 CVD: ${netCvd >= 0 ? '+' : ''}${fmtNum(netCvd)} ${unit}`
+      ? `视口净主动 CVD: ${fmtQty(netCvd, cal, true)} ${unit}`
       : state.subMode === 'alpha' && f.alpha
         ? `因子: ${f.alpha.name} [${f.alpha.grid || '1s'}] (阈值 ${f.alpha.threshold})`
         : state.subMode === 'ofi'
@@ -669,7 +756,7 @@ async function fetchTape() {
     pageSize: 15,
   })
   state.tapeTotal = pageData.total
-  renderTapeRows(pageData, $('tapeBody'))
+  renderTapeRows(pageData, $('tapeBody'), activeCal())
   const maxP = Math.max(1, Math.ceil(pageData.total / pageData.pageSize))
   $('tapeMeta').textContent = `${fmtNum(pageData.total)} 条 · 第 ${state.tapePage + 1} / ${maxP} 页`
   ;$<HTMLButtonElement>('btnTapePrev').disabled = state.tapePage <= 0
@@ -686,8 +773,13 @@ async function activateSession(summary: SessionSummary, keepRange = false) {
   state.activeStrip = null
   $('orderTrackPanel').hidden = true
   $('priceStripPanel').hidden = true
-  // Sync market-appropriate fee preset automatically
-  $<HTMLSelectElement>('execFeePreset').value = cal.id === 'US_NASDAQ' ? 'us_nasdaq' : 'ashare'
+  // Sync market-appropriate fee preset & DOM mode automatically
+  $<HTMLSelectElement>('execFeePreset').value = isCryptoCal(cal)
+    ? 'binance_spot'
+    : cal.id === 'US_NASDAQ'
+      ? 'us_nasdaq'
+      : 'ashare'
+  state.domMode = summary.capabilities.hasOrderLifecycle ? 'l3' : 'l2'
   readExecConfigFromUI()
   if (!keepRange) {
     state.clock = 'physical'
@@ -723,13 +815,15 @@ function syncButtonGroups() {
   $('btnDomL3').classList.toggle('active', state.domMode === 'l3')
   $('l3Legend').hidden = state.domMode !== 'l3'
   const head = $('domColsHead')
-  const unit = activeCal().id === 'US_NASDAQ' ? '股' : '手'
+  const cal = activeCal()
+  const unit = calUnit(cal)
   if (state.domMode === 'l3') {
     head.className = 'dom-cols-l3'
     head.innerHTML = '<span>档位</span><span>价格</span><span>真实 FIFO 队列砖块</span><span>总量</span><span>Δ上帧</span>'
   } else {
     head.className = 'dom-cols-l2'
-    head.innerHTML = `<span>档位</span><span>价格</span><span>委托数</span><span>挂单(${unit})</span>`
+    const cntCol = isCryptoCal(cal) ? '层级' : '委托数'
+    head.innerHTML = `<span>档位</span><span>价格</span><span>${cntCol}</span><span>挂单(${unit})</span>`
   }
 }
 
@@ -791,6 +885,29 @@ document.querySelectorAll<HTMLButtonElement>('[data-lobster]').forEach((btn) => 
   })
 })
 
+async function loadBinanceSlice(symbol: string, date: string, startHour: number, endHour: number, market = 'spot') {
+  const sLbl = `${String(startHour).padStart(2, '0')}–${String(endHour).padStart(2, '0')} UTC`
+  setLoading(true, `加载真实 Binance ${symbol} (${date} ${sLbl}) 原始微秒逐笔切片（首次下载/Parquet 建索引需数秒）…`)
+  try {
+    const sum = await client.loadBinance({ symbol, date, startHour, endHour, market })
+    await activateSession(sum)
+    toast(
+      `已加载真实 Binance ${symbol} ${sLbl} (${sum.loadMs}ms${sum.fromCache ? ' · mmap 缓存命中' : ''} · ${fmtNum(sum.stats.events)}笔)`,
+    )
+  } catch (err) {
+    toast(`加载 Binance ${symbol} 失败: ${(err as Error).message}`)
+  } finally {
+    setLoading(false)
+  }
+}
+
+document.querySelectorAll<HTMLButtonElement>('[data-binance]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const sym = btn.dataset.binance || 'BTCUSDT'
+    void loadBinanceSlice(sym, '2025-01-01', 0, 4, 'spot')
+  })
+})
+
 $('btnImportDual').addEventListener('click', () => $<HTMLDialogElement>('importDialog').showModal())
 $('btnSdkGuide').addEventListener('click', () => $<HTMLDialogElement>('sdkDialog').showModal())
 
@@ -806,7 +923,12 @@ $('btnInspectPath').addEventListener('click', async () => {
     } else {
       box.textContent = `探测协议: ${info.guessedExchange.toUpperCase()} · 共 ${info.columns.length} 列: ${info.columns.join(', ')}`
     }
-    if (info.guessedExchange === 'szse' || info.guessedExchange === 'sse' || info.guessedExchange === 'lobster') {
+    if (
+      info.guessedExchange === 'szse' ||
+      info.guessedExchange === 'sse' ||
+      info.guessedExchange === 'lobster' ||
+      info.guessedExchange === 'binance'
+    ) {
       $<HTMLSelectElement>('importExchange').value = info.guessedExchange.toUpperCase()
     }
   } catch (err) {
@@ -826,7 +948,7 @@ $('btnLoadPath').addEventListener('click', async () => {
       orderCsv,
       tradeCsv: tradeCsv || undefined,
       exchange: ex === 'MBP' ? 'auto' : ex,
-      mode: ex === 'MBP' ? 'mbp' : ex === 'LOBSTER' ? 'lobster' : 'auto',
+      mode: ex === 'MBP' ? 'mbp' : ex === 'LOBSTER' ? 'lobster' : ex === 'BINANCE' ? 'binance' : 'auto',
       symbol: $<HTMLInputElement>('importSymbol').value.trim() || undefined,
       priceScale: $<HTMLSelectElement>('importPriceScale').value,
     })
@@ -911,8 +1033,19 @@ $('btnUploadLoad').addEventListener('click', async () => {
   }
 })
 
-// Calendar-aware Session Window Quick-Jump Delegation
+// Calendar-aware Session Window Quick-Jump & Binance UTC Slice Switcher Delegation
 function regimeSpanFor(key: string, cal: MarketCalendarInfo): [number, number] | null {
+  if (isCryptoCal(cal)) {
+    const dur = cal.tradingEndUs
+    const map: Record<string, [number, number]> = {
+      continuous: [0, dur],
+      all_day: [0, dur],
+      crypto_q1: [0, Math.round(dur * 0.25)],
+      crypto_mid: [Math.round(dur * 0.25), Math.round(dur * 0.75)],
+      crypto_q4: [Math.round(dur * 0.75), dur],
+    }
+    return map[key] ?? null
+  }
   if (cal.id === 'US_NASDAQ') {
     const map: Record<string, [number, number]> = {
       continuous: [0, cal.tradingEndUs],
@@ -935,6 +1068,15 @@ function regimeSpanFor(key: string, cal: MarketCalendarInfo): [number, number] |
   return map[key] ?? null
 }
 $('regimeBar').addEventListener('click', (e) => {
+  const sliceBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-btc-slice]')
+  if (sliceBtn) {
+    const [h0, h1] = sliceBtn.dataset.btcSlice!.split(':').map(Number)
+    const sym = state.summary?.symbol || 'BTCUSDT'
+    const dt = state.summary?.capabilities.datasetDate || '2025-01-01'
+    const mkt = state.summary?.exchange === 'BINANCE_FUTURES' ? 'futures' : 'spot'
+    void loadBinanceSlice(sym, dt, h0, h1, mkt)
+    return
+  }
   const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-regime]')
   if (!btn) return
   const cal = activeCal()
@@ -1018,10 +1160,16 @@ function zoomBy(factor: number, anchorCoord?: number, usePreview = false) {
   state.viewStart = Math.max(domainMin, ns)
   state.viewEnd = Math.min(domainMax, ne)
   if (usePreview) {
-    // v0.5 Instant 60fps WebGL2 UV transform preview before sharp tile fetch!
+    // Synchronized 60fps preview across WebGL2 heatmap, overlays, subcharts, brush & range bar
     stage.setPreviewRange(state.viewStart, state.viewEnd)
+    updatePreviewChrome(state.viewStart, state.viewEnd)
+    const now = performance.now()
+    if (now - lastDragFetchAt > 140) {
+      lastDragFetchAt = now
+      void fetchFrame(false)
+    }
     clearTimeout(wheelFetchTimer)
-    wheelFetchTimer = window.setTimeout(() => void fetchFrame(true), 70)
+    wheelFetchTimer = window.setTimeout(() => void fetchFrame(true), 80)
   } else {
     void fetchFrame(true)
   }
@@ -1061,7 +1209,12 @@ function wireStageInteraction(stageEl: HTMLElement, isMain: boolean) {
   stageEl.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || !state.frame || state.frame.empty) return
     stageEl.setPointerCapture(e.pointerId)
-    drag = { x: e.clientX, start: state.frame.range.start, end: state.frame.range.end, moved: false }
+    drag = {
+      x: e.clientX,
+      start: state.viewStart ?? state.frame.range.start,
+      end: state.viewEnd ?? state.frame.range.end,
+      moved: false,
+    }
   })
 
   stageEl.addEventListener('pointermove', (e) => {
@@ -1086,11 +1239,12 @@ function wireStageInteraction(stageEl: HTMLElement, isMain: boolean) {
       }
       state.viewStart = Math.max(domainMin, ns)
       state.viewEnd = Math.min(domainMax, ne)
-      // 1) Instant 60fps WebGL2 UV shift on GPU!
+      // 1) Instant 60fps synchronized preview across WebGL2 heatmap + all 2D overlays + subcharts + brush!
       stage.setPreviewRange(state.viewStart, state.viewEnd)
+      updatePreviewChrome(state.viewStart, state.viewEnd)
       // 2) Throttled network fetch so crisp tiles keep up smoothly without spamming
       const now = performance.now()
-      if (now - lastDragFetchAt > 90) {
+      if (now - lastDragFetchAt > 100) {
         lastDragFetchAt = now
         void fetchFrame(false)
       }
@@ -1136,7 +1290,11 @@ function wireStageInteraction(stageEl: HTMLElement, isMain: boolean) {
         void openOrderModal(res.marker.orderId)
       } else {
         void fetchBook(res.marker.idx, Math.max(0, res.marker.idx - 20))
-        toast('该笔为 NASDAQ Type 5 隐藏冰山成交（无公开委托号），已固定该时刻盘口')
+        toast(
+          isCryptoCal(activeCal())
+            ? '该笔为 Binance L2 MBP 真实逐笔成交（无单笔 OrderID），已固定该时刻盘口'
+            : '该笔为 NASDAQ Type 5 隐藏冰山成交（无公开委托号），已固定该时刻盘口',
+        )
       }
     } else {
       const cols = state.frame.columns
@@ -1179,12 +1337,17 @@ ovBox.addEventListener('pointermove', (e) => {
   const lo = Math.min(ovDrag.x0, x1)
   const hi = Math.max(ovDrag.x0, x1)
   if (hi - lo < 5 * SECOND) return
+  const prevClock = state.clock
   state.clock = 'physical'
   state.viewStart = lo
   state.viewEnd = hi
   syncButtonGroups()
+  if (prevClock === 'physical') {
+    stage.setPreviewRange(lo, hi)
+    updatePreviewChrome(lo, hi)
+  }
   const now = performance.now()
-  if (now - lastDragFetchAt > 80) {
+  if (now - lastDragFetchAt > 100) {
     lastDragFetchAt = now
     void fetchFrame(false)
   }
@@ -1501,6 +1664,9 @@ function readExecConfigFromUI(): void {
   if (preset === 'us_nasdaq') {
     state.execConfig.feeBps = 0.3
     state.execConfig.stampDutyBps = 0.0
+  } else if (preset === 'binance_spot') {
+    state.execConfig.feeBps = 2.5
+    state.execConfig.stampDutyBps = 0.0
   } else if (preset === 'ashare') {
     state.execConfig.feeBps = 1.5
     state.execConfig.stampDutyBps = 5.0
@@ -1726,7 +1892,11 @@ $('tapeBody').addEventListener('click', (e) => {
     void openOrderModal(oid)
   } else {
     void fetchBook(idx, Math.max(0, idx - 20))
-    toast('该笔为 NASDAQ Type 5 隐藏冰山成交（无公开委托号），已固定该时刻盘口')
+    toast(
+      isCryptoCal(activeCal())
+        ? '该笔为 Binance L2 MBP 真实逐笔成交（无单笔 OrderID），已固定该时刻盘口'
+        : '该笔为 NASDAQ Type 5 隐藏冰山成交（无公开委托号），已固定该时刻盘口',
+    )
   }
 })
 $('tapeSearchForm').addEventListener('submit', (e) => {
@@ -1745,6 +1915,11 @@ $('tapeSearchForm').addEventListener('submit', (e) => {
           : wall - cal.afternoonWallOffsetS * SECOND
         : wall - cal.morningWallOffsetS * SECOND
     if (us < 0 || us > cal.tradingEndUs) {
+      if (isCryptoCal(cal)) {
+        return toast(
+          `时间超出当前切片 ${formatSessionUs(0, 0, false, cal)}–${formatSessionUs(cal.tradingEndUs, 0, true, cal)} UTC（可在顶部切换其它 4h 切片）`,
+        )
+      }
       return toast(cal.id === 'US_NASDAQ' ? '时间超出 09:30–16:00 EST 交易时段' : '时间超出 09:15–15:00 CST 交易时段')
     }
     state.clock = 'physical'

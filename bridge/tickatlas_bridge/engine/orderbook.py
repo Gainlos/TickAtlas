@@ -445,7 +445,7 @@ class MarketTape:
         depth: int = DEPTH,
         max_bricks_per_level: int = 16,
     ) -> dict[str, Any]:
-        if is_rust_available() and self.n > 0 and self.capabilities.has_order_lifecycle:
+        if is_rust_available() and self.n > 0:
             bids, asks = reconstruct_book_l3_rust(
                 self, event_idx, prev_event_idx=prev_event_idx, depth=depth, max_bricks=max_bricks_per_level
             )
@@ -849,7 +849,14 @@ def build_market_tape(
     cal = get_calendar(stream.calendar)
     ns = cal.day_buffer_end_s
     n100 = ns * 10
-    eff_big_qty = big_qty if big_qty is not None else (1_000 if cal.id == "US_NASDAQ" else BIG_QTY_DEFAULT)
+    if big_qty is not None:
+        eff_big_qty = big_qty
+    elif cal.is_crypto:
+        eff_big_qty = cal.qty_scale  # >= 1.0 base asset (e.g. 1.0 BTC ~ $93k)
+    elif cal.id == "US_NASDAQ":
+        eff_big_qty = 1_000
+    else:
+        eff_big_qty = BIG_QTY_DEFAULT
 
     if cal.has_price_limits:
         limit_pct = infer_a_share_limit_pct(stream.symbol)
@@ -981,6 +988,8 @@ def build_market_tape(
         "engineBackend": "rust-l3-core",
         "calendar": cal.id,
         "currency": cal.currency,
+        "qtyScale": cal.qty_scale,
+        "qtyUnit": cal.qty_unit,
     }
 
     return MarketTape(

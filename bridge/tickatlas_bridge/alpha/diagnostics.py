@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from ..engine.clock import SECOND, format_session_us
+from ..engine.clock import SECOND, format_session_us, get_calendar
 from ..engine.orderbook import MarketTape
 from .grids import build_feature_grid
 from .maker_sim import simulate_maker_fills
@@ -260,7 +260,17 @@ def _compute_regime_breakdown(
         }
 
     # 4 canonical intraday time sessions adapted to market calendar
-    if tape.calendar == "US_NASDAQ":
+    cal = get_calendar(tape.calendar)
+    if cal.is_crypto:
+        q_s = max(60, cal.trading_end_s // 4)
+        time_regimes = []
+        for qi in range(4):
+            a_u = qi * q_s * SECOND
+            b_u = (cal.trading_end_s if qi == 3 else (qi + 1) * q_s) * SECOND
+            t0_s = format_session_us(a_u, 0, calendar=cal.id)[:5]
+            t1_s = format_session_us(b_u, 0, calendar=cal.id)[:5]
+            time_regimes.append((f"crypto_q{qi + 1}", f"切片第{qi + 1}段 ({t0_s}–{t1_s} UTC)", a_u, b_u))
+    elif tape.calendar == "US_NASDAQ":
         time_regimes = [
             ("open_60m", "开盘冲锋 (09:30–10:30)", 0, 3600 * SECOND),
             ("am_mid", "上午主力 (10:30–12:30)", 3600 * SECOND, 10800 * SECOND),

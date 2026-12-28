@@ -33,9 +33,9 @@ US_WALL_OFFSET_S = 9 * 3600 + 30 * 60  # 34,200 (09:30:00 EST)
 
 @dataclass(frozen=True)
 class MarketCalendar:
-    id: str                     # "CN_ASHARE" | "US_NASDAQ"
+    id: str                     # "CN_ASHARE" | "US_NASDAQ" | "CRYPTO_UTC_HH_HH"
     currency: str               # "¥" | "$"
-    tz: str                     # "CST" | "EST"
+    tz: str                     # "CST" | "EST" | "UTC"
     continuous_start_s: int
     close_auction_start_s: int
     trading_end_s: int
@@ -44,6 +44,12 @@ class MarketCalendar:
     morning_wall_offset_s: int
     afternoon_wall_offset_s: int
     has_price_limits: bool
+    qty_scale: int = 1          # Fixed-point divisor (1 for shares/lots, 100_000 for 0.00001 BTC)
+    qty_unit: str = "手"        # "手" | "股" | "BTC"
+
+    @property
+    def is_crypto(self) -> bool:
+        return self.id.startswith("CRYPTO_")
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -58,6 +64,8 @@ class MarketCalendar:
             "morningWallOffsetS": self.morning_wall_offset_s,
             "afternoonWallOffsetS": self.afternoon_wall_offset_s,
             "hasPriceLimits": self.has_price_limits,
+            "qtyScale": self.qty_scale,
+            "qtyUnit": self.qty_unit,
         }
 
 
@@ -74,6 +82,8 @@ CALENDARS: dict[str, MarketCalendar] = {
         morning_wall_offset_s=9 * 3600 + 15 * 60,
         afternoon_wall_offset_s=13 * 3600 - MORNING_END_S,
         has_price_limits=True,
+        qty_scale=1,
+        qty_unit="手",
     ),
     "US_NASDAQ": MarketCalendar(
         id="US_NASDAQ",
@@ -87,12 +97,49 @@ CALENDARS: dict[str, MarketCalendar] = {
         morning_wall_offset_s=US_WALL_OFFSET_S,
         afternoon_wall_offset_s=US_WALL_OFFSET_S,
         has_price_limits=False,
+        qty_scale=1,
+        qty_unit="股",
     ),
 }
 
+_CRYPTO_CAL_RE = re.compile(r"^CRYPTO_UTC_(\d{2})_(\d{2})(?:_([A-Z0-9]+))?$")
+
+
+def make_crypto_calendar_id(start_hour: int, end_hour: int, base_asset: str = "BTC") -> str:
+    h0 = max(0, min(23, int(start_hour)))
+    h1 = max(h0 + 1, min(24, int(end_hour)))
+    unit = re.sub(r"[^A-Z0-9]", "", base_asset.upper()) or "BTC"
+    return f"CRYPTO_UTC_{h0:02d}_{h1:02d}_{unit}"
+
 
 def get_calendar(calendar_id: str | None) -> MarketCalendar:
-    return CALENDARS.get(calendar_id or "CN_ASHARE", CALENDARS["CN_ASHARE"])
+    cid = calendar_id or "CN_ASHARE"
+    if cid in CALENDARS:
+        return CALENDARS[cid]
+    m = _CRYPTO_CAL_RE.match(cid)
+    if m:
+        h0 = int(m.group(1))
+        h1 = max(h0 + 1, min(24, int(m.group(2))))
+        unit = m.group(3) or "BTC"
+        dur_s = (h1 - h0) * 3600
+        cal = MarketCalendar(
+            id=cid,
+            currency="$",
+            tz="UTC",
+            continuous_start_s=0,
+            close_auction_start_s=dur_s,
+            trading_end_s=dur_s,
+            day_buffer_end_s=dur_s + 5,
+            lunch_fold_s=0,
+            morning_wall_offset_s=h0 * 3600,
+            afternoon_wall_offset_s=h0 * 3600,
+            has_price_limits=False,
+            qty_scale=100_000,
+            qty_unit=unit,
+        )
+        CALENDARS[cid] = cal
+        return cal
+    return CALENDARS["CN_ASHARE"]
 
 OPEN_AUCTION_END_US = OPEN_AUCTION_END_S * SECOND
 CONTINUOUS_START_US = CONTINUOUS_START_S * SECOND
@@ -203,14 +250,17 @@ def parse_a_share_time(raw: object) -> int | None:
 
 
 def parse_market_time(raw: object, calendar: str = "CN_ASHARE") -> int | None:
-    """Parse market timestamp into session_us for either CN_ASHARE or US_NASDAQ."""
-    if calendar != "US_NASDAQ":
+    """Parse market timestamp into session_us for CN_ASHARE, US_NASDAQ, or CRYPTO_UTC slices."""
+    cal = get_calendar(calendar)
+    if cal.id == "CN_ASHARE":
         return parse_a_share_time(raw)
     if raw is None:
         return None
     s = str(raw).strip()
     if not s:
         return None
+    max_u = cal.day_buffer_end_s * SECOND
+    wall_off_s = cal.morning_wall_offset_s
     if ":" in s:
         m = _HMS_RE.search(s)
         if not m:
@@ -218,15 +268,15 @@ def parse_market_time(raw: object, calendar: str = "CN_ASHARE") -> int | None:
         hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
         frac = (m.group(4) or "")[:6].ljust(6, "0")
         wall_us = (hh * 3600 + mm * 60 + ss) * SECOND + int(frac)
-        rel = wall_us - US_WALL_OFFSET_S * SECOND
-        if 0 <= rel <= US_DAY_BUFFER_END_S * SECOND:
+        rel = wall_us - wall_off_s * SECOND
+        if 0 <= rel <= max_u:
             return rel
         return None
     try:
         v = float(s)
-        if US_WALL_OFFSET_S <= v <= US_WALL_OFFSET_S + US_DAY_BUFFER_END_S:
-            return int(round((v - US_WALL_OFFSET_S) * SECOND))
-        if 0 <= v <= US_DAY_BUFFER_END_S * SECOND:
+        if wall_off_s <= v <= wall_off_s + cal.day_buffer_end_s:
+            return int(round((v - wall_off_s) * SECOND))
+        if 0 <= v <= max_u:
             return int(v)
     except ValueError:
         pass

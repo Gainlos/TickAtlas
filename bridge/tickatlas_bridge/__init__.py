@@ -163,6 +163,20 @@ class TickAtlasClient:
         s = _http_json(f"{self.base_url}/api/sessions/lobster", {"symbol": symbol})
         return SessionHandle(self.base_url, s["sessionId"], s)
 
+    def load_binance(
+        self,
+        symbol: str = "BTCUSDT",
+        date: str = "2025-01-01",
+        start_hour: int = 0,
+        end_hour: int = 4,
+        market: str = "spot",
+    ) -> SessionHandle:
+        s = _http_json(
+            f"{self.base_url}/api/sessions/binance",
+            {"symbol": symbol, "date": date, "startHour": start_hour, "endHour": end_hour, "market": market},
+        )
+        return SessionHandle(self.base_url, s["sessionId"], s)
+
     def load_demo(self, exchange: str = "SZSE") -> SessionHandle:
         s = _http_json(f"{self.base_url}/api/sessions/demo", {"exchange": exchange})
         return SessionHandle(self.base_url, s["sessionId"], s)

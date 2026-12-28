@@ -13,6 +13,7 @@ import uuid
 import duckdb
 import numpy as np
 
+from ..adapters.binance import BINANCE_CATALOG, ensure_binance_files, load_binance_tardis_slice
 from ..adapters.dual_csv import load_dual_table_csv, load_single_mbo_csv
 from ..adapters.lobster import LOBSTER_CATALOG, ensure_lobster_files, load_lobster_csv
 from ..adapters.mbp_snapshot import load_mbp_snapshot_csv
@@ -226,6 +227,116 @@ class SessionStore:
                 "cached": msg_p.exists() and msg_p.stat().st_size >= 10_000,
             })
         return out
+
+    def list_binance_catalog(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for sym, info in BINANCE_CATALOG.items():
+            bdir = self.cache_dir / "binance" / f"{info['tardis_exchange']}_{sym}_{info['date']}"
+            l2_p = bdir / f"{sym}_{info['date']}_incremental_book_L2.csv.gz"
+            out.append({
+                **info,
+                "cached": l2_p.exists() and l2_p.stat().st_size >= 10_000,
+            })
+        return out
+
+    def load_binance(
+        self,
+        symbol: str = "BTCUSDT",
+        date: str = "2025-01-01",
+        start_hour: int = 0,
+        end_hour: int = 4,
+        market: str = "spot",
+        use_cache: bool = True,
+    ) -> ResearchSession:
+        """Load a raw microsecond UTC slice of genuine Binance L2 + Trades (Tardis free 1st-of-month archive)."""
+        l2_p, tr_p, info = ensure_binance_files(self.cache_dir, symbol=symbol, date=date, market=market)
+        h0 = max(0, min(23, int(start_hour)))
+        h1 = max(h0 + 1, min(24, int(end_hour)))
+        mkt_lbl = "Futures" if info["market"] == "futures" else "Spot"
+        label = f"{info['symbol']} · Binance {mkt_lbl} ({info['date']} {h0:02d}–{h1:02d} UTC)"
+        sess = self.load_binance_paths(
+            str(l2_p),
+            trades_path=str(tr_p),
+            symbol=info["symbol"],
+            dataset_date=info["date"],
+            start_hour=h0,
+            end_hour=h1,
+            market=info["market"],
+            label=label,
+            use_cache=use_cache,
+        )
+        # Pre-evaluate OFI momentum template with Binance Spot/Futures fee preset (2.5bp/side -> 5bp RT)
+        tpl = ALPHA_TEMPLATES["ofi_slope"]
+        self.eval_formula(
+            sess.session_id,
+            factor_id=tpl["id"],
+            name=tpl["name"],
+            code=tpl["code"],
+            grid=tpl["grid"],
+            render=tpl["render"],
+            threshold=tpl["threshold"],
+            signal_mode=tpl["signalMode"],
+            direction=tpl["direction"],
+            fee_bps=2.5,
+            stamp_duty_bps=0.0,
+        )
+        return sess
+
+    def load_binance_paths(
+        self,
+        l2_path: str,
+        trades_path: str | None = None,
+        symbol: str | None = None,
+        dataset_date: str | None = None,
+        start_hour: int = 0,
+        end_hour: int = 4,
+        market: str = "spot",
+        label: str | None = None,
+        use_cache: bool = True,
+    ) -> ResearchSession:
+        t0 = time.perf_counter()
+        fp_paths = [l2_path] + ([trades_path] if trades_path else [])
+        fp = compute_fingerprint(
+            fp_paths,
+            {
+                "adapter": "binance_tardis_l2",
+                "symbol": symbol,
+                "date": dataset_date,
+                "h0": int(start_hour),
+                "h1": int(end_hour),
+                "market": market,
+            },
+        )
+        tape: MarketTape | None = load_tape_cache(self.cache_dir, fp) if use_cache else None
+        from_cache = tape is not None
+        if tape is None:
+            stream = load_binance_tardis_slice(
+                l2_path,
+                trades_path=trades_path,
+                symbol=symbol,
+                dataset_date=dataset_date,
+                start_hour=start_hour,
+                end_hour=end_hour,
+                market=market,
+            )
+            tape = build_market_tape(stream)
+            if use_cache:
+                try:
+                    save_tape_cache(tape, self.cache_dir, fp)
+                except Exception:
+                    pass
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        sid = uuid.uuid4().hex[:10]
+        sess = ResearchSession(
+            session_id=sid,
+            label=label or f"{tape.symbol} (Binance {int(start_hour):02d}–{int(end_hour):02d} UTC)",
+            tape=tape,
+            load_ms=elapsed_ms,
+            from_cache=from_cache,
+            regimes={},
+        )
+        self.sessions[sid] = sess
+        return sess
 
     def load_demo(self, exchange: str = "SZSE", density: str = "standard") -> ResearchSession:
         ex = exchange.upper()

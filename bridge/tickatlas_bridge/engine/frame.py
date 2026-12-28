@@ -29,43 +29,80 @@ PHYSICAL_STEPS_US = [
 ]
 
 
+def _choose_price_bin_ticks(raw_span: int) -> int:
+    if raw_span <= 800:
+        return 1
+    for st in (1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000, 2000, 5000):
+        if (raw_span + st - 1) // st <= 800:
+            return st
+    return max(5000, (raw_span + 799) // 800)
+
+
 def _encode_heatmap_rg8(
     cols_levels: list[dict[tuple[int, int], float]],
     low_tick: int,
     high_tick: int,
     log_cap: float,
-) -> tuple[str, int, int]:
-    """Pack [n_cols x n_ticks] into tightly packed RG8 (2 bytes/texel) base64 for WebGL2.
+) -> tuple[str, int, int, int, int, int]:
+    """Pack [n_cols x n_bins] into tightly packed RG8 (2 bytes/texel) base64 with dynamic price binning.
 
     Byte 0 (R): log-normalized intensity [0..255]
     Byte 1 (G): 255 = Ask, 1 = Bid, 0 = Empty, 128 = Both sides appeared in column
     """
     n_cols = len(cols_levels)
-    n_ticks = max(1, high_tick - low_tick + 1)
-    # Row-major: y=0 is low_tick (bottom in WebGL UV), x=0..n_cols-1
-    tex = np.zeros((n_ticks, n_cols, 2), dtype=np.uint8)
-    inv_log = 255.0 / max(1.0, log_cap)
+    raw_span = max(1, high_tick - low_tick + 1)
+    bin_ticks = _choose_price_bin_ticks(raw_span)
+    if bin_ticks > 1:
+        low_tick = (low_tick // bin_ticks) * bin_ticks
+        high_tick = ((high_tick + bin_ticks - 1) // bin_ticks) * bin_ticks
+    n_bins = max(1, (high_tick - low_tick) // bin_ticks + 1)
+    tex = np.zeros((n_bins, n_cols, 2), dtype=np.uint8)
 
-    for c_idx, cell_map in enumerate(cols_levels):
-        # Track if both sides exist at same tick within aggregated bin
-        per_tick: dict[int, tuple[float, int]] = {}
-        for (sd, tk), qty in cell_map.items():
-            if tk < low_tick or tk > high_tick or qty <= 0:
-                continue
-            prev = per_tick.get(tk)
-            if prev is None:
-                per_tick[tk] = (qty, 255 if sd == ASK else 1)
-            else:
-                per_tick[tk] = (max(prev[0], qty), 128)
-        for tk, (qty, side_code) in per_tick.items():
-            y = tk - low_tick
-            val = int(min(255.0, np.log1p(qty) * inv_log))
-            if val == 0 and qty > 0:
-                val = 1
-            tex[y, c_idx, 0] = val
-            tex[y, c_idx, 1] = side_code
+    if bin_ticks == 1:
+        inv_log = 255.0 / max(1.0, log_cap)
+        for c_idx, cell_map in enumerate(cols_levels):
+            per_tick: dict[int, tuple[float, int]] = {}
+            for (sd, tk), qty in cell_map.items():
+                if tk < low_tick or tk > high_tick or qty <= 0:
+                    continue
+                prev = per_tick.get(tk)
+                if prev is None:
+                    per_tick[tk] = (qty, 255 if sd == ASK else 1)
+                else:
+                    per_tick[tk] = (max(prev[0], qty), 128)
+            for tk, (qty, side_code) in per_tick.items():
+                y = tk - low_tick
+                val = int(min(255.0, np.log1p(qty) * inv_log))
+                if val == 0 and qty > 0:
+                    val = 1
+                tex[y, c_idx, 0] = val
+                tex[y, c_idx, 1] = side_code
+    else:
+        bid_sums = np.zeros((n_bins, n_cols), dtype=np.float64)
+        ask_sums = np.zeros((n_bins, n_cols), dtype=np.float64)
+        for c_idx, cell_map in enumerate(cols_levels):
+            for (sd, tk), qty in cell_map.items():
+                if tk < low_tick or tk > high_tick or qty <= 0:
+                    continue
+                y = (tk - low_tick) // bin_ticks
+                if 0 <= y < n_bins:
+                    if sd == BID:
+                        bid_sums[y, c_idx] += qty
+                    else:
+                        ask_sums[y, c_idx] += qty
+        dom = np.maximum(bid_sums, ask_sums)
+        eff_log_cap = max(1.0, log_cap, float(np.log1p(np.max(dom))) if dom.size else 1.0)
+        inv_log = 255.0 / eff_log_cap
+        has_b = bid_sums > 0
+        has_a = ask_sums > 0
+        has_any = has_b | has_a
+        vals = np.clip(np.log1p(dom) * inv_log, 0, 255).astype(np.uint8)
+        vals = np.where(has_any & (vals == 0), 1, vals)
+        sides = np.where(has_b & has_a, 128, np.where(has_a, 255, np.where(has_b, 1, 0))).astype(np.uint8)
+        tex[:, :, 0] = vals
+        tex[:, :, 1] = sides
 
-    return base64.b64encode(tex.tobytes()).decode("ascii"), n_cols, n_ticks
+    return base64.b64encode(tex.tobytes()).decode("ascii"), n_cols, n_bins, low_tick, high_tick, bin_ticks
 
 
 def compute_frame(
@@ -155,7 +192,7 @@ def compute_frame(
     low_tick = 10**9
     high_tick = -10**9
     step_label = "1:1 逐笔"
-    rust_rg8_result: tuple[str, int, int, int, int] | None = None
+    rust_rg8_result: tuple[str, int, int, int, int, int] | None = None
 
     def _update_tick_bounds(level_map: dict[tuple[int, int], float], tk_a: int = 0, tk_b: int = 0) -> None:
         nonlocal low_tick, high_tick
@@ -434,10 +471,10 @@ def compute_frame(
                         if color_scale_max_qty and color_scale_max_qty > 0
                         else tape.stats["maxLogQty"]
                     )
-                    tex_b64_r, tex_w_r, tex_h_r, lt_r, ht_r, add_a, fill_a, can_a = pyramid_frame_rg8_rust(
+                    tex_b64_r, tex_w_r, tex_h_r, lt_r, ht_r, pbin_r, add_a, fill_a, can_a = pyramid_frame_rg8_rust(
                         pyr, s0_arr, s1_arr, b1_tk, a1_tk, agg, log_cap_fast
                     )
-                    rust_rg8_result = (tex_b64_r, tex_w_r, tex_h_r, lt_r, ht_r)
+                    rust_rg8_result = (tex_b64_r, tex_w_r, tex_h_r, lt_r, ht_r, pbin_r)
                     low_tick, high_tick = lt_r, ht_r
 
                     col_starts = [float(x) for x in grid_starts]
@@ -552,8 +589,10 @@ def compute_frame(
         else:
             v_span = max(1.0, c_end - c_start)
             step_v = v_span / max_cols
-            vol_unit = "股" if cal.id == "US_NASDAQ" else "手"
-            step_label = f"{int(round(step_v)):,} {vol_unit}/列"
+            if cal.qty_scale > 1:
+                step_label = f"{step_v / cal.qty_scale:,.2f} {cal.qty_unit}/列"
+            else:
+                step_label = f"{int(round(step_v)):,} {cal.qty_unit}/列"
             for c_k in range(max_cols):
                 v0 = c_start + c_k * step_v
                 v1 = c_start + (c_k + 1) * step_v
@@ -624,10 +663,11 @@ def compute_frame(
 
     markers.sort(key=lambda m: m["idx"])
 
-    # Encode dynamic-window WebGL2 RG8 texture using locked log color scale
+    # Encode dynamic-window WebGL2 RG8 texture using locked log color scale & dynamic price binning
     log_cap = float(np.log1p(color_scale_max_qty)) if color_scale_max_qty and color_scale_max_qty > 0 else tape.stats["maxLogQty"]
+    price_bin_ticks = 1
     if rust_rg8_result is not None:
-        tex_b64, tex_w, tex_h, low_tick, high_tick = rust_rg8_result
+        tex_b64, tex_w, tex_h, low_tick, high_tick, price_bin_ticks = rust_rg8_result
     else:
         if low_tick > high_tick:
             ref_t = int(round(tape.stats["close"] * 100)) or 2500
@@ -635,7 +675,9 @@ def compute_frame(
         margin = max(2, int(np.ceil((high_tick - low_tick) * 0.08)))
         low_tick = max(1, low_tick - margin)
         high_tick = high_tick + margin
-        tex_b64, tex_w, tex_h = _encode_heatmap_rg8(cols_levels, low_tick, high_tick, log_cap)
+        tex_b64, tex_w, tex_h, low_tick, high_tick, price_bin_ticks = _encode_heatmap_rg8(
+            cols_levels, low_tick, high_tick, log_cap
+        )
 
     # Align active Alpha factor series (supports ANY grid: 1s, 100ms, 500ms, event_bar, volume_bar!)
     alpha_payload = None
@@ -684,6 +726,7 @@ def compute_frame(
         "heatmap": {
             "width": tex_w,
             "height": tex_h,
+            "priceBinTicks": price_bin_ticks,
             "encoding": "rg8_base64",
             "logCap": log_cap,
             "data": tex_b64,

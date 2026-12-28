@@ -129,7 +129,11 @@ def inspect_csv_headers(path: str, preview_rows: int = 3) -> dict[str, Any]:
         trade_map = resolve_columns(cols, TRADE_ALIASES)
         lower_set = {c.lower() for c in cols}
         guess = "mbo"
-        if "_orderbook_" in p.name.lower():
+        if "incremental_book_l2" in p.name.lower() or (
+            {"exchange", "symbol", "timestamp", "is_snapshot", "side", "price", "amount"} <= lower_set
+        ):
+            guess = "binance"
+        elif "_orderbook_" in p.name.lower():
             guess = "lobster_orderbook"
         elif "_message_" in p.name.lower() and len(cols) == 6:
             guess = "lobster"

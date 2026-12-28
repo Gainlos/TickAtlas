@@ -64,6 +64,14 @@ class LobsterReq(BaseModel):
     symbol: str = "AAPL"
 
 
+class BinanceReq(BaseModel):
+    symbol: str = "BTCUSDT"
+    date: str = "2025-01-01"
+    startHour: int = 0
+    endHour: int = 4
+    market: str = "spot"
+
+
 class DemoReq(BaseModel):
     exchange: str = "SZSE"
     density: str = "standard"
@@ -81,12 +89,15 @@ class LoadPathsReq(BaseModel):
     orderCsv: str
     tradeCsv: str | None = None
     exchange: str = "auto"
-    mode: str = "auto"  # "auto" | "dual" | "mbp" | "mbo"
+    mode: str = "auto"  # "auto" | "dual" | "mbp" | "mbo" | "lobster" | "binance"
     symbol: str | None = None
     orderColMap: dict[str, str] | None = None
     tradeColMap: dict[str, str] | None = None
     priceScale: str | float = "auto"
     label: str | None = None
+    startHour: int = 0
+    endHour: int = 4
+    market: str = "spot"
 
 
 class AlphaEvalReq(BaseModel):
@@ -214,6 +225,25 @@ def load_lobster(req: LobsterReq) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.get("/api/datasets/binance")
+def list_binance_datasets() -> dict[str, Any]:
+    return {"datasets": store.list_binance_catalog()}
+
+
+@app.post("/api/sessions/binance")
+def load_binance(req: BinanceReq) -> dict[str, Any]:
+    try:
+        return store.load_binance(
+            symbol=req.symbol,
+            date=req.date,
+            start_hour=req.startHour,
+            end_hour=req.endHour,
+            market=req.market,
+        ).summary()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/sessions")
 def list_sessions() -> dict[str, Any]:
     return {"sessions": store.list_sessions()}
@@ -247,7 +277,17 @@ def inspect_csv(req: InspectCsvReq) -> dict[str, Any]:
 def load_paths(req: LoadPathsReq) -> dict[str, Any]:
     try:
         ex_u = req.exchange.upper()
-        if req.mode == "lobster" or ex_u in ("LOBSTER", "NASDAQ"):
+        if req.mode == "binance" or ex_u in ("BINANCE", "BINANCE_FUTURES", "TARDIS"):
+            sess = store.load_binance_paths(
+                req.orderCsv,
+                trades_path=req.tradeCsv or None,
+                symbol=req.symbol,
+                start_hour=req.startHour,
+                end_hour=req.endHour,
+                market=req.market,
+                label=req.label,
+            )
+        elif req.mode == "lobster" or ex_u in ("LOBSTER", "NASDAQ"):
             sess = store.load_lobster_paths(
                 req.orderCsv,
                 orderbook_csv=req.tradeCsv or None,
@@ -269,7 +309,17 @@ def load_paths(req: LoadPathsReq) -> dict[str, Any]:
             sess = store.load_mbp_snapshot(req.orderCsv, symbol=req.symbol, price_scale=req.priceScale, label=req.label)
         else:
             info = inspect_csv_headers(req.orderCsv)
-            if info["guessedExchange"] == "lobster":
+            if info["guessedExchange"] == "binance":
+                sess = store.load_binance_paths(
+                    req.orderCsv,
+                    trades_path=req.tradeCsv or None,
+                    symbol=req.symbol,
+                    start_hour=req.startHour,
+                    end_hour=req.endHour,
+                    market=req.market,
+                    label=req.label,
+                )
+            elif info["guessedExchange"] == "lobster":
                 sess = store.load_lobster_paths(req.orderCsv, symbol=req.symbol, label=req.label)
             elif info["guessedExchange"] == "mbp":
                 sess = store.load_mbp_snapshot(req.orderCsv, symbol=req.symbol, price_scale=req.priceScale, label=req.label)

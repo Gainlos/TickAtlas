@@ -19,6 +19,31 @@ import type {
 export const fmtNum = (n: number) => Math.round(n).toLocaleString('en-US')
 export const fmtPx = (p: number | null | undefined) => (p !== null && p !== undefined && p > 0 && Number.isFinite(p) ? p.toFixed(2) : '—')
 
+export function isCryptoCal(calendar?: MarketCalendarInfo | null): boolean {
+  return Boolean(calendar?.id?.startsWith('CRYPTO_'))
+}
+
+export function calUnit(calendar?: MarketCalendarInfo | null): string {
+  if (calendar?.qtyUnit) return calendar.qtyUnit
+  return calendar?.id === 'US_NASDAQ' ? '股' : '手'
+}
+
+export function fmtQty(rawQty: number, calendar?: MarketCalendarInfo | null, signed = false): string {
+  const scale = calendar?.qtyScale ?? 1
+  if (scale <= 1) {
+    const rounded = Math.round(rawQty)
+    return `${signed && rounded >= 0 ? '+' : ''}${rounded.toLocaleString('en-US')}`
+  }
+  const v = rawQty / scale
+  const abs = Math.abs(v)
+  const sign = signed && v >= 0 ? '+' : ''
+  if (abs === 0) return signed ? '+0' : '0'
+  if (abs >= 1000) return `${sign}${v.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}`
+  if (abs >= 10) return `${sign}${v.toFixed(2)}`
+  if (abs >= 1) return `${sign}${v.toFixed(3)}`
+  return `${sign}${v.toFixed(4)}`
+}
+
 export function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 }
@@ -44,7 +69,9 @@ export function renderDomPanel(
   calendar?: MarketCalendarInfo | null,
 ): void {
   const cur = calendar?.currency ?? '¥'
-  const unit = calendar?.id === 'US_NASDAQ' ? '股' : '手'
+  const unit = calUnit(calendar)
+  const scale = calendar?.qtyScale ?? 1
+  const isCrypto = isCryptoCal(calendar)
   els.timestamp.textContent = book.timeStr.slice(0, 12)
   els.lastPx.textContent = book.mid ? `${cur}${book.mid.toFixed(2)}` : '—'
   els.spread.textContent = book.spread !== null ? `${cur}${book.spread.toFixed(2)}` : '—'
@@ -52,28 +79,28 @@ export function renderDomPanel(
   const imb = ((book.bidTotal - book.askTotal) / tot) * 100
   els.imb.textContent = `${imb >= 0 ? '+' : ''}${imb.toFixed(0)}%`
   els.imb.className = `metric-val ${imb >= 0 ? 'bid' : 'ask'}`
-  els.bidTotal.textContent = fmtNum(book.bidTotal)
-  els.askTotal.textContent = fmtNum(book.askTotal)
+  els.bidTotal.textContent = fmtQty(book.bidTotal, calendar)
+  els.askTotal.textContent = fmtQty(book.askTotal, calendar)
   els.bidRatioBar.style.width = `${Math.round((book.bidTotal / tot) * 100)}%`
 
   // Far-depth overflow & Limit-Seal cancel radar alert banner
   const fAsk = Math.round(book.farCancelAsk)
   const fBid = Math.round(book.farCancelBid)
   const sealTot = Math.round((book.sealCancelBid ?? 0) + (book.sealCancelAsk ?? 0))
-  const farHigh = calendar?.id === 'US_NASDAQ' ? 1000 : 4000
-  const farLow = calendar?.id === 'US_NASDAQ' ? 200 : 500
-  if (sealTot >= 2000) {
+  const farHigh = isCrypto ? 20 * scale : calendar?.id === 'US_NASDAQ' ? 1000 : 4000
+  const farLow = isCrypto ? 2 * scale : calendar?.id === 'US_NASDAQ' ? 200 : 500
+  if (!isCrypto && sealTot >= 2000) {
     els.deepAlert.className = 'deep-alert danger'
     els.deepTitle.textContent = '⚠ 涨跌停封单撤单加速'
-    els.deepVal.textContent = `涨停封买撤:${fmtNum(book.sealCancelBid ?? 0)} | 跌停封卖撤:${fmtNum(book.sealCancelAsk ?? 0)}`
+    els.deepVal.textContent = `涨停封买撤:${fmtQty(book.sealCancelBid ?? 0, calendar)} | 跌停封卖撤:${fmtQty(book.sealCancelAsk ?? 0, calendar)}`
   } else if (fAsk >= farHigh && fBid >= farHigh) {
     els.deepAlert.className = 'deep-alert danger'
     els.deepTitle.textContent = '⚠ 流动性枯竭预警 · 跨档位同步撤离'
-    els.deepVal.textContent = `>卖10 净撤 ${fmtNum(fAsk)} | <买10 净撤 ${fmtNum(fBid)}`
+    els.deepVal.textContent = `>卖10 净撤 ${fmtQty(fAsk, calendar)} | <买10 净撤 ${fmtQty(fBid, calendar)}`
   } else if (fAsk > farLow || fBid > farLow) {
     els.deepAlert.className = 'deep-alert warn'
     els.deepTitle.textContent = '远端异常净撤单 (>10档)'
-    els.deepVal.textContent = `卖:${fmtNum(fAsk)} | 买:${fmtNum(fBid)}`
+    els.deepVal.textContent = `卖:${fmtQty(fAsk, calendar)} | 买:${fmtQty(fBid, calendar)}`
   } else {
     els.deepAlert.className = 'deep-alert'
     els.deepTitle.textContent = '远端雷达 (>卖10 / <买10)'
@@ -102,29 +129,30 @@ export function renderDomPanel(
         const pxBtn = `<button type="button" class="px-strip-btn ${cls}" data-strip-tick="${row.tick}" title="点击展开 ${cur}${row.price.toFixed(2)} 单价位无损差分带 (+ADD/-FILL/-CANCEL)">${row.price.toFixed(2)}</button>`
         if (domMode === 'l2') {
           const pct = Math.min(100, (row.qty / maxQty) * 100)
+          const cntLbl = isCrypto ? 'L2' : `${row.orderCount}笔`
           return `<div class="dom-row-l2">
             <div class="dom-bar ${cls}" style="width:${pct.toFixed(1)}%"></div>
             <span class="lvl-lbl">${sideLabel}</span>
             ${pxBtn}
-            <span class="ord-cnt">${row.orderCount}笔</span>
-            <span class="qty-col">${fmtNum(row.qty)}</span>
+            <span class="ord-cnt">${cntLbl}</span>
+            <span class="qty-col">${fmtQty(row.qty, calendar)}</span>
           </div>`
         }
         // Real L3 FIFO Queue Bricks + Dashed Previous-Frame Ghost Shadow + Exact Delta
         const prevPct = Math.min(100, (row.prevQty / maxQty) * 100)
-        const ghostDrop = row.delta < -50 ? 'drop' : ''
+        const ghostDrop = row.delta < -(scale > 1 ? Math.round(scale * 0.05) : 50) ? 'drop' : ''
         const bricksHtml = row.bricks
           .map((bk) => {
             const wPct = Math.max(2.2, Math.min(98, (bk.qty / maxQty) * 100))
             const kindCls = bk.isAggregated ? 'tail' : bk.isBig ? `big ${cls}` : `small ${cls}`
             const title = bk.isAggregated
-              ? `队尾合并 ${bk.orderCount} 笔 · 共 ${fmtNum(bk.qty)} ${unit}`
-              : `委托 #${bk.orderId} · 第${bk.rank}位 · ${fmtNum(bk.qty)}${unit} · 入队 ${bk.enterTime}（点击查看轨迹）`
+              ? `队尾合并 ${bk.orderCount} 笔 · 共 ${fmtQty(bk.qty, calendar)} ${unit}`
+              : `委托 #${bk.orderId} · 第${bk.rank}位 · ${fmtQty(bk.qty, calendar)}${unit} · 入队 ${bk.enterTime}（点击查看轨迹）`
             const attr = bk.orderId > 0 ? `data-oid="${bk.orderId}"` : ''
             return `<button type="button" class="l3-brick ${kindCls}" ${attr} style="width:${wPct.toFixed(1)}%" title="${escapeHtml(title)}"></button>`
           })
           .join('')
-        const dStr = row.delta === 0 ? '0' : `${row.delta > 0 ? '+' : ''}${fmtNum(row.delta)}`
+        const dStr = row.delta === 0 ? '0' : fmtQty(row.delta, calendar, true)
         const dCls = row.delta > 0 ? 'bid' : row.delta < 0 ? 'ask' : 'muted'
         return `<div class="dom-row-l3">
           <span class="lvl-lbl">${sideLabel}</span>
@@ -133,7 +161,7 @@ export function renderDomPanel(
             <div class="l3-ghost ${ghostDrop}" style="width:${prevPct.toFixed(1)}%"></div>
             ${bricksHtml}
           </div>
-          <span class="qty-col">${fmtNum(row.qty)}</span>
+          <span class="qty-col">${fmtQty(row.qty, calendar)}</span>
           <span class="delta-col ${dCls}">${dStr}</span>
         </div>`
       })
@@ -171,8 +199,9 @@ export function renderAlphaLab(
 
   // v0.7 Native Rust L3 FIFO Maker v2 + Real Fees + Cancel-Race + Timeout Chase
   const isUs = calendar?.id === 'US_NASDAQ'
-  const mktLabel = isUs ? 'NASDAQ 实盘' : 'A股实盘'
-  const unit = isUs ? '股' : '手'
+  const isCrypto = isCryptoCal(calendar)
+  const mktLabel = isCrypto ? 'Binance 实盘' : isUs ? 'NASDAQ 实盘' : 'A股实盘'
+  const unit = calUnit(calendar)
   const mk = diag.maker
   let makerHtml = ''
   if (mk && mk.available) {
@@ -196,7 +225,7 @@ export function renderAlphaLab(
           <div><small>Maker 费后净收益</small><strong class="${mkAfter >= 0 ? 'bid' : 'ask'}">${mkAfter >= 0 ? '+' : ''}${mkAfter.toFixed(1)} bp</strong></div>
           <div><small>${mk.execConfig?.chaseOnTimeout ? '追单混合 费后' : 'Maker 费前毛收益'}</small><strong class="${(mk.execConfig?.chaseOnTimeout ? hybAfter : mk.makerNetBps) >= 0 ? 'bid' : 'ask'}">${(mk.execConfig?.chaseOnTimeout ? hybAfter : mk.makerNetBps) >= 0 ? '+' : ''}${(mk.execConfig?.chaseOnTimeout ? hybAfter : mk.makerNetBps).toFixed(1)} bp</strong></div>
           <div><small>被动/总执行率</small><strong>${mk.fillRatePct.toFixed(0)}% / ${(mk.totalExecRatePct ?? mk.fillRatePct).toFixed(0)}%</strong></div>
-          <div><small>均排队 / 队前</small><strong>${Math.round(mk.avgWaitMs)}ms · ${fmtNum(mk.avgQueueAhead)}${unit}</strong></div>
+          <div><small>均排队 / 队前</small><strong>${Math.round(mk.avgWaitMs)}ms · ${fmtQty(mk.avgQueueAhead, calendar)}${unit}</strong></div>
           <div><small>1s / 5s 逆向选择</small><strong class="${mk.adverseSel1sBps >= 0 ? 'bid' : 'ask'}">${mk.adverseSel1sBps >= 0 ? '+' : ''}${mk.adverseSel1sBps.toFixed(1)} / ${mk.adverseSel5sBps >= 0 ? '+' : ''}${mk.adverseSel5sBps.toFixed(1)}bp</strong></div>
         </div>
         <div class="maker-breakdown mono">
@@ -204,7 +233,23 @@ export function renderAlphaLab(
         </div>
       </div>`
   } else if (mk && !mk.available) {
-    makerHtml = `<div class="lab-block maker-box"><div class="empty-mini">${escapeHtml(mk.reason || '当前数据源不支持 L3 FIFO 队列模拟')}</div></div>`
+    const rtCost = fs?.roundTripCostBps ?? 0
+    const tkExec = fs?.meanExecBps ?? 0
+    const tkAfter = fs?.takerAfterFeeBps ?? tkExec - rtCost
+    const spBps = fs?.avgSpreadBps ?? 0
+    makerHtml = `
+      <div class="lab-block maker-box">
+        <div class="maker-head">
+          <h4>${mktLabel} 费后核算 (${diag.focusHorizonSec}s · 费率 ${rtCost.toFixed(1)}bp)</h4>
+          <span class="badge sky">L2 Taker</span>
+        </div>
+        <div class="maker-grid">
+          <div><small>Taker 扣点差毛收益</small><strong class="${tkExec >= 0 ? 'bid' : 'ask'}">${tkExec >= 0 ? '+' : ''}${tkExec.toFixed(2)} bp</strong></div>
+          <div><small>Taker 费后净收益</small><strong class="${tkAfter >= 0 ? 'bid' : 'ask'}">${tkAfter >= 0 ? '+' : ''}${tkAfter.toFixed(2)} bp</strong></div>
+          <div><small>平均买卖点差</small><strong>${spBps.toFixed(2)} bp</strong></div>
+        </div>
+        <div class="maker-breakdown muted">${escapeHtml(mk.reason || '当前数据源不含逐笔委托 OrderID，不模拟 L3 FIFO 排队')}</div>
+      </div>`
   }
 
   const horizonRows = diag.horizons
@@ -251,7 +296,7 @@ export function renderAlphaLab(
   const regimes = diag.regimes ?? []
   const regimeHtml = regimes.length
     ? `<div class="lab-block">
-        <h4>${isUs ? '美股' : 'A股'}日内时段 &amp; 波动率归因 (${diag.focusHorizonSec}s)</h4>
+        <h4>${isCrypto ? 'Crypto 切片时段' : isUs ? '美股日内时段' : 'A股日内时段'} &amp; 波动率归因 (${diag.focusHorizonSec}s)</h4>
         <table class="mini-table">
           <thead><tr><th>时段 / 波动环境</th><th>IC</th><th>Mid</th><th>Exec</th><th>次/胜率</th></tr></thead>
           <tbody>
@@ -642,20 +687,31 @@ export function renderLiveMonitor(
   }
 }
 
-export function renderTapeRows(data: EventsPagePayload, tbody: HTMLElement): void {
+export function renderTapeRows(
+  data: EventsPagePayload,
+  tbody: HTMLElement,
+  calendar?: MarketCalendarInfo | null,
+): void {
   if (!data.rows.length) {
     tbody.innerHTML = '<tr><td colspan="9" class="empty-td">当前视口与筛选条件下没有逐笔事件</td></tr>'
     return
   }
+  const isCrypto = isCryptoCal(calendar)
   tbody.innerHTML = data.rows
     .map((r) => {
       const tone = r.kind === 1 ? (r.aggressor > 0 ? 'bid' : r.aggressor < 0 ? 'ask' : 'warn') : r.side > 0 ? 'bid' : 'ask'
       const dirTxt =
         r.kind === 1
           ? r.orderId === 0 && r.buyId === 0 && r.sellId === 0
-            ? r.aggressor > 0
-              ? '隐藏主买'
-              : '隐藏主卖'
+            ? isCrypto
+              ? r.aggressor > 0
+                ? '主买'
+                : r.aggressor < 0
+                  ? '主卖'
+                  : '成交'
+              : r.aggressor > 0
+                ? '隐藏主买'
+                : '隐藏主卖'
             : r.aggressor > 0
               ? '主买'
               : r.aggressor < 0
@@ -666,20 +722,27 @@ export function renderTapeRows(data: EventsPagePayload, tbody: HTMLElement): voi
             : '卖盘'
       const glyph = r.kind === 0 ? (r.side > 0 ? '▲' : '▼') : r.kind === 1 ? '◆' : '×'
       const badge = r.isFarCancel ? '<span class="pill-far">&gt;10档</span>' : ''
-      const oidCell = r.orderId > 0 ? String(r.orderId) : '<span class="muted">Hidden</span>'
+      const oidCell =
+        r.orderId > 0
+          ? String(r.orderId)
+          : isCrypto
+            ? '<span class="muted">L2</span>'
+            : '<span class="muted">Hidden</span>'
       const actionCell =
         r.orderId > 0
           ? `<button type="button" class="link-btn" data-inspect-oid="${r.orderId}">轨迹 ↗</button>`
-          : '<span class="muted">Type 5</span>'
+          : isCrypto
+            ? '<span class="muted">L2 MBP</span>'
+            : '<span class="muted">Type 5</span>'
       return `<tr data-ev-idx="${r.idx}" data-ev-ts="${r.tsUs}" data-oid="${r.orderId}">
         <td>${r.timeStr}</td>
         <td>${oidCell}</td>
         <td><span class="${tone}">${glyph} ${r.kindLabel}</span> ${badge}</td>
         <td class="${tone}">${dirTxt}</td>
         <td class="${tone}">${r.price.toFixed(2)}</td>
-        <td>${fmtNum(r.qty)}</td>
-        <td>${fmtNum(r.left)}</td>
-        <td>${fmtNum(r.levelQty)}</td>
+        <td>${fmtQty(r.qty, calendar)}</td>
+        <td>${fmtQty(r.left, calendar)}</td>
+        <td>${fmtQty(r.levelQty, calendar)}</td>
         <td>${actionCell}</td>
       </tr>`
     })
@@ -732,7 +795,7 @@ export function renderOrderLifecycleModal(
   calendar?: MarketCalendarInfo | null,
 ): void {
   const cur = calendar?.currency ?? '¥'
-  const unit = calendar?.id === 'US_NASDAQ' ? '股' : '手'
+  const unit = calUnit(calendar)
   const tone = lc.side > 0 ? 'bid' : 'ask'
   const dirTxt = lc.side > 0 ? '买盘' : '卖盘'
   const traj = lc.trajectory ?? []
@@ -744,8 +807,8 @@ export function renderOrderLifecycleModal(
       (ev) => `<button type="button" class="lc-row" data-go-us="${ev.tsUs}" data-go-idx="${ev.eventIdx}">
       <span>${ev.timeStr}</span>
       <span>${ev.kindLabel}</span>
-      <span>${fmtNum(ev.qty)}</span>
-      <span>${fmtNum(ev.left)}</span>
+      <span>${fmtQty(ev.qty, calendar)}</span>
+      <span>${fmtQty(ev.left, calendar)}</span>
       <span>${ev.rank ? `${dirTxt[0]}${ev.rank}` : '&gt;20'}</span>
     </button>`,
     )
@@ -754,7 +817,7 @@ export function renderOrderLifecycleModal(
   container.innerHTML = `
     <div class="lc-summary">
       <h3 class="${tone}">${dirTxt} ${cur}${lc.price.toFixed(2)} · 委托 #${lc.orderId}</h3>
-      <p>初始 <b>${fmtNum(lc.initQty)}</b> ${unit} · 成交 <b>${fmtNum(lc.filledQty)}</b> · 撤单 <b>${fmtNum(lc.canceledQty)}</b> · 剩余 <b>${fmtNum(lc.remainingQty)}</b>${traj.length ? ` · 入队排前 <b>${fmtNum(initAhead)}</b> ${unit} · 最高达 <b>${dirTxt[0]}${minRank}</b>` : ''}</p>
+      <p>初始 <b>${fmtQty(lc.initQty, calendar)}</b> ${unit} · 成交 <b>${fmtQty(lc.filledQty, calendar)}</b> · 撤单 <b>${fmtQty(lc.canceledQty, calendar)}</b> · 剩余 <b>${fmtQty(lc.remainingQty, calendar)}</b>${traj.length ? ` · 入队排前 <b>${fmtQty(initAhead, calendar)}</b> ${unit} · 最高达 <b>${dirTxt[0]}${minRank}</b>` : ''}</p>
       <div class="lc-actions">
         <button type="button" class="primary-btn" data-trace-span="${lc.startUs}:${lc.endUs}" data-trace-oid="${lc.orderId}">在主图高亮轨迹 & 展开排队副轨 ↗</button>
       </div>

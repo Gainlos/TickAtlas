@@ -3,6 +3,7 @@ import type {
   AlphaGrid,
   AlphaTemplatesPayload,
   BatchAlphaPayload,
+  BinanceDatasetEntry,
   BookL3Payload,
   CatalogScanPayload,
   ClockMode,
@@ -68,6 +69,30 @@ export class BridgeClient {
     })
   }
 
+  async listBinanceDatasets(): Promise<{ datasets: BinanceDatasetEntry[] }> {
+    return reqJson('/api/datasets/binance')
+  }
+
+  async loadBinance(opts: {
+    symbol?: string
+    date?: string
+    startHour?: number
+    endHour?: number
+    market?: string
+  } = {}): Promise<SessionSummary> {
+    return reqJson('/api/sessions/binance', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        symbol: opts.symbol ?? 'BTCUSDT',
+        date: opts.date ?? '2025-01-01',
+        startHour: opts.startHour ?? 0,
+        endHour: opts.endHour ?? 4,
+        market: opts.market ?? 'spot',
+      }),
+    })
+  }
+
   async loadDemo(exchange: 'SZSE' | 'SSE', density: 'standard' | 'compact' = 'standard'): Promise<SessionSummary> {
     return reqJson('/api/sessions/demo', {
       method: 'POST',
@@ -105,6 +130,9 @@ export class BridgeClient {
     symbol?: string
     priceScale?: string | number
     label?: string
+    startHour?: number
+    endHour?: number
+    market?: string
   }): Promise<SessionSummary> {
     return reqJson('/api/sessions/load-paths', {
       method: 'POST',

@@ -234,11 +234,17 @@ export class HeatmapRenderer {
     ctx.fillRect(0, 0, width, height)
     if (!showHeatmap || !this.rawBytes || !this.texW || !this.texH) return
 
-    const cw = plotRect.width / this.texW
-    const ch = plotRect.height / this.texH
+    const cw = plotRect.width / (this.texW * Math.max(1e-6, uv[0]))
+    const ch = plotRect.height / (this.texH * Math.max(1e-6, uv[2]))
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(plotRect.left, plotRect.top, plotRect.width, plotRect.height)
+    ctx.clip()
     for (let y = 0; y < this.texH; y++) {
-      const py = plotRect.top + plotRect.height - (y + 1) * ch
+      const py = plotRect.top + plotRect.height - ((y + 1) / this.texH - uv[3]) / Math.max(1e-6, uv[2]) * plotRect.height
       for (let x = 0; x < this.texW; x++) {
+        const px = plotRect.left + ((x / this.texW - uv[1]) / Math.max(1e-6, uv[0])) * plotRect.width
+        if (px + cw < plotRect.left || px > plotRect.left + plotRect.width) continue
         const idx = (y * this.texW + x) * 2
         const r = this.rawBytes[idx]
         const g = this.rawBytes[idx + 1]
@@ -252,8 +258,9 @@ export class HeatmapRenderer {
           : isBid
             ? `rgba(255, 98, 122, ${(0.1 + 0.8 * t).toFixed(3)})`
             : `rgba(244, 197, 104, ${(0.15 + 0.75 * t).toFixed(3)})`
-        ctx.fillRect(plotRect.left + x * cw, py, cw + 0.4, ch + 0.4)
+        ctx.fillRect(px, py, cw + 0.4, ch + 0.4)
       }
     }
+    ctx.restore()
   }
 }

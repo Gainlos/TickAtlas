@@ -443,3 +443,124 @@ def test_lobster_nasdaq_l3_adapter_and_us_calendar(tmp_path: Path):
     save_tape_cache(tape, tmp_path / "croot", "corrupt_test")
     (tmp_path / "croot" / "sessions" / "corrupt_test" / "arrays" / "ts_us.npy").unlink()
     assert load_tape_cache(tmp_path / "croot", "corrupt_test") is None
+
+
+def test_binance_btcusdt_raw_slice_and_price_binning(tmp_path: Path) -> None:
+    """Verify Tardis Binance L2 + Trades raw-tick UTC slicing, arg_max opening book,
+    trade-vs-cancel separation, fixed-point BTC qty_scale, and dynamic WebGL2 price binning."""
+    import base64
+
+    from tickatlas_bridge.adapters.binance import load_binance_tardis_slice
+    from tickatlas_bridge.engine.clock import SECOND, format_session_us, parse_market_time
+
+    # 2025-01-01T00:00:00Z in microseconds
+    day0 = 1_735_689_600 * 1_000_000
+    h06 = day0 + 6 * 3600 * 1_000_000
+    h10 = day0 + 10 * 3600 * 1_000_000
+    h12 = day0 + 12 * 3600 * 1_000_000
+
+    l2_csv = tmp_path / "BTCUSDT_2025-01-01_incremental_book_L2.csv"
+    tr_csv = tmp_path / "BTCUSDT_2025-01-01_trades.csv"
+
+    l2_rows = [
+        "exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount",
+        # 00:00 UTC opening snapshot
+        f"binance,BTCUSDT,{day0 + 100},{day0 + 100},true,ask,93576.01,4.10867",
+        f"binance,BTCUSDT,{day0 + 100},{day0 + 100},true,ask,93580.00,2.50000",
+        f"binance,BTCUSDT,{day0 + 100},{day0 + 100},true,bid,93576.00,3.00000",
+        f"binance,BTCUSDT,{day0 + 100},{day0 + 100},true,bid,93570.00,1.20000",
+        # 06:00 UTC: update ask 93576.01 -> 5.00000, add bid 93575.50 -> 2.00000
+        f"binance,BTCUSDT,{h06},{h06},false,ask,93576.01,5.00000",
+        f"binance,BTCUSDT,{h06 + 50},{h06 + 50},false,bid,93575.50,2.00000",
+        # 10:00 UTC: delete old bid 93570.00 -> must NOT appear in 12:00 UTC opening book!
+        f"binance,BTCUSDT,{h10},{h10},false,bid,93570.00,0.0",
+        # --- Inside 12:00–16:00 UTC slice ---
+        # 12:00:01.002: Ask 93576.01 drops by 0.50000 right after 0.50000 buy trade at 12:00:01.000 -> NOT a cancel!
+        f"binance,BTCUSDT,{h12 + 1_002_000},{h12 + 1_002_000},false,ask,93576.01,4.50000",
+        # 12:00:05.000: Un-traded cancel of 1.25000 BTC on Bid 93576.00 (3.00000 -> 1.75000) -> genuine cancel!
+        f"binance,BTCUSDT,{h12 + 5_000_000},{h12 + 5_000_000},false,bid,93576.00,1.75000",
+        # 13:30:00: Price surges +$1,424 to $95,000.00 -> forces dynamic price_bin_ticks > 1 (raw span 142,500 ticks!)
+        f"binance,BTCUSDT,{h12 + 5400 * SECOND},{h12 + 5400 * SECOND},false,ask,93576.01,0.0",
+        f"binance,BTCUSDT,{h12 + 5400 * SECOND + 10},{h12 + 5400 * SECOND + 10},false,ask,93580.00,0.0",
+        f"binance,BTCUSDT,{h12 + 5400 * SECOND + 20},{h12 + 5400 * SECOND + 20},false,bid,94999.00,2.25000",
+        f"binance,BTCUSDT,{h12 + 5400 * SECOND + 30},{h12 + 5400 * SECOND + 30},false,ask,95000.00,3.75000",
+    ]
+    tr_rows = [
+        "exchange,symbol,timestamp,local_timestamp,id,side,price,amount",
+        # Buy trade 0.50000 BTC at 12:00:01.000
+        f"binance,BTCUSDT,{h12 + 1_000_000},{h12 + 1_000_500},1001,buy,93576.01,0.50000",
+        # Sell trade 0.25000 BTC at 13:30:01.000
+        f"binance,BTCUSDT,{h12 + 5401 * SECOND},{h12 + 5401 * SECOND + 500},1002,sell,94999.00,0.25000",
+    ]
+    l2_csv.write_text("\n".join(l2_rows) + "\n", encoding="utf-8")
+    tr_csv.write_text("\n".join(tr_rows) + "\n", encoding="utf-8")
+
+    # Verify Crypto calendar clock formatting & parsing
+    assert format_session_us(0, 0, calendar="CRYPTO_UTC_12_16_BTC") == "12:00:00"
+    assert format_session_us(4 * 3600 * SECOND, 0, calendar="CRYPTO_UTC_12_16_BTC") == "16:00:00"
+    assert parse_market_time("13:30:00", calendar="CRYPTO_UTC_12_16_BTC") == 5400 * SECOND
+
+    stream = load_binance_tardis_slice(str(l2_csv), str(tr_csv), start_hour=12, end_hour=16)
+    assert stream.exchange == "BINANCE"
+    assert stream.symbol == "BTCUSDT"
+    assert stream.calendar == "CRYPTO_UTC_12_16_BTC"
+
+    tape = build_market_tape(stream)
+    assert tape.calendar == "CRYPTO_UTC_12_16_BTC"
+    assert tape.stats["qtyScale"] == 100_000
+    assert tape.stats["qtyUnit"] == "BTC"
+    # Exact fixed-point volume: 0.50000 + 0.25000 = 0.75000 BTC = 75_000 scaled units
+    assert tape.stats["totalVol"] == 75_000
+    assert tape.stats["buyVol"] == 50_000
+    assert tape.stats["sellVol"] == 25_000
+
+    # Zero crossed ticks anywhere on the tape
+    valid_both = (tape.best_bid_tick > 0) & (tape.best_ask_tick > 0)
+    assert int(np.count_nonzero(tape.best_bid_tick[valid_both] >= tape.best_ask_tick[valid_both])) == 0
+
+    # Verify opening book at 12:00 UTC reconstructed exact 06:00 updates and omitted 10:00 deleted 93570.00!
+    bk0 = tape.book_l3_at(tape.after(500_000) - 1, depth=10, max_bricks_per_level=1)
+    assert bk0["asks"][0]["tick"] == 9_357_601 and bk0["asks"][0]["qty"] == 500_000
+    assert bk0["bids"][0]["tick"] == 9_357_600 and bk0["bids"][0]["qty"] == 300_000
+    assert bk0["bids"][1]["tick"] == 9_357_550 and bk0["bids"][1]["qty"] == 200_000
+    assert all(r["tick"] != 9_357_000 for r in bk0["bids"])
+
+    # Verify trade-vs-cancel separation: 0.50000 BTC trade drop was NOT counted as cancel; only 1.25000 BTC was!
+    assert int(tape.primitives.cancel_ask_vol[1]) == 0
+    assert int(tape.primitives.cancel_bid_vol[5]) == 125_000
+
+    # Verify dynamic price binning keeps WebGL2 texture height <= 800 over $1,424 BTC range
+    fr = compute_frame(tape, clock="physical", agg="tw_avg", max_cols=160)
+    assert fr["calendar"]["id"] == "CRYPTO_UTC_12_16_BTC"
+    assert fr["calendar"]["qtyScale"] == 100_000
+    assert fr["heatmap"]["priceBinTicks"] > 1
+    assert 1 <= fr["heatmap"]["height"] <= 800
+    raw_rg8 = np.frombuffer(base64.b64decode(fr["heatmap"]["data"]), dtype=np.uint8)
+    assert raw_rg8.size == fr["heatmap"]["width"] * fr["heatmap"]["height"] * 2
+    assert int(raw_rg8.max()) > 0
+
+    # Verify FastAPI catalog, inspect-csv auto-detect, load-paths & 6-regime Crypto diagnostics
+    client = TestClient(app)
+    cat_b = client.get("/api/datasets/binance")
+    assert cat_b.status_code == 200
+    assert any(d["symbol"] == "BTCUSDT" for d in cat_b.json()["datasets"])
+
+    insp = client.post("/api/sessions/inspect-csv", json={"path": str(l2_csv)})
+    assert insp.status_code == 200
+    assert insp.json()["guessedExchange"] == "binance"
+
+    ld = client.post(
+        "/api/sessions/load-paths",
+        json={"orderCsv": str(l2_csv), "tradeCsv": str(tr_csv), "mode": "binance", "startHour": 12, "endHour": 16},
+    )
+    assert ld.status_code == 200
+    body = ld.json()
+    assert body["exchange"] == "BINANCE"
+    assert body["calendar"]["id"] == "CRYPTO_UTC_12_16_BTC"
+    ev = client.post(
+        f"/api/sessions/{body['sessionId']}/alpha/eval",
+        json={"name": "BTC_OFI", "code": "alpha = cols.ofi_1", "grid": "1s", "threshold": 1.0, "feeBps": 2.5, "stampDutyBps": 0.0},
+    )
+    assert ev.status_code == 200
+    reg_keys = {r["key"] for r in ev.json()["diagnostics"]["regimes"]}
+    assert {"crypto_q1", "crypto_q2", "crypto_q3", "crypto_q4", "high_vol", "low_vol"}.issubset(reg_keys)

@@ -267,6 +267,7 @@ class Rg8MetaOut(ctypes.Structure):
     _fields_ = [
         ("low_tick", ctypes.c_int32),
         ("high_tick", ctypes.c_int32),
+        ("price_bin_ticks", ctypes.c_int32),
         ("width", ctypes.c_uint32),
         ("height", ctypes.c_uint32),
         ("byte_len", ctypes.c_size_t),
@@ -459,6 +460,21 @@ def _bind_rust_lib(path: Path) -> ctypes.CDLL:
     lib.ta_lobster_norm_copy.restype = None
     lib.ta_lobster_norm_free.argtypes = [ctypes.c_void_p]
     lib.ta_lobster_norm_free.restype = None
+
+    lib.ta_normalize_binance_l2.argtypes = [
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_int8),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_int8),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_size_t,
+    ]
+    lib.ta_normalize_binance_l2.restype = ctypes.c_void_p
     return lib
 
 
@@ -524,6 +540,86 @@ def normalize_lobster_rust(
         _ptr(c_tk, ctypes.c_int32),
         _ptr(c_dr, ctypes.c_int8),
         max(0, int(max_keep_levels)),
+    )
+    try:
+        out_len = ctypes.c_size_t(0)
+        out_seed = ctypes.c_size_t(0)
+        out_pruned = ctypes.c_size_t(0)
+        lib.ta_lobster_norm_meta(handle, ctypes.byref(out_len), ctypes.byref(out_seed), ctypes.byref(out_pruned))
+        n = int(out_len.value)
+        ts_us = np.empty(n, dtype=np.int64)
+        raw_kind = np.empty(n, dtype=np.uint8)
+        primary_id = np.empty(n, dtype=np.int64)
+        secondary_id = np.empty(n, dtype=np.int64)
+        side = np.empty(n, dtype=np.int8)
+        tick = np.empty(n, dtype=np.int32)
+        qty = np.empty(n, dtype=np.int64)
+        ord_type = np.empty(n, dtype=np.uint8)
+        if n > 0:
+            lib.ta_lobster_norm_copy(
+                handle,
+                _ptr(ts_us, ctypes.c_int64),
+                _ptr(raw_kind, ctypes.c_uint8),
+                _ptr(primary_id, ctypes.c_int64),
+                _ptr(secondary_id, ctypes.c_int64),
+                _ptr(side, ctypes.c_int8),
+                _ptr(tick, ctypes.c_int32),
+                _ptr(qty, ctypes.c_int64),
+                _ptr(ord_type, ctypes.c_uint8),
+            )
+        return {
+            "ts_us": ts_us,
+            "raw_kind": raw_kind,
+            "primary_id": primary_id,
+            "secondary_id": secondary_id,
+            "side": side,
+            "tick": tick,
+            "qty": qty,
+            "ord_type": ord_type,
+            "n_seed": int(out_seed.value),
+            "n_pruned": int(out_pruned.value),
+        }
+    finally:
+        lib.ta_lobster_norm_free(handle)
+
+
+def normalize_binance_l2_rust(
+    ob_sides: np.ndarray,
+    ob_ticks: np.ndarray,
+    ob_qtys: np.ndarray,
+    ev_ts: np.ndarray,
+    ev_kind: np.ndarray,
+    ev_side: np.ndarray,
+    ev_tick: np.ndarray,
+    ev_qty: np.ndarray,
+    max_keep_levels: int = 40,
+) -> dict[str, Any]:
+    """Normalize Binance Tardis incremental L2 + raw trades into canonical ADD/CANCEL/FILL stream."""
+    lib = get_rust_lib()
+    if lib is None:
+        raise RuntimeError("Rust core library not compiled")
+
+    c_obs = np.ascontiguousarray(ob_sides, dtype=np.int8)
+    c_obt = np.ascontiguousarray(ob_ticks, dtype=np.int32)
+    c_obq = np.ascontiguousarray(ob_qtys, dtype=np.int64)
+    c_ts = np.ascontiguousarray(ev_ts, dtype=np.int64)
+    c_kd = np.ascontiguousarray(ev_kind, dtype=np.uint8)
+    c_sd = np.ascontiguousarray(ev_side, dtype=np.int8)
+    c_tk = np.ascontiguousarray(ev_tick, dtype=np.int32)
+    c_qy = np.ascontiguousarray(ev_qty, dtype=np.int64)
+
+    handle = lib.ta_normalize_binance_l2(
+        len(c_obs),
+        _ptr(c_obs, ctypes.c_int8),
+        _ptr(c_obt, ctypes.c_int32),
+        _ptr(c_obq, ctypes.c_int64),
+        len(c_ts),
+        _ptr(c_ts, ctypes.c_int64),
+        _ptr(c_kd, ctypes.c_uint8),
+        _ptr(c_sd, ctypes.c_int8),
+        _ptr(c_tk, ctypes.c_int32),
+        _ptr(c_qy, ctypes.c_int64),
+        max(12, int(max_keep_levels)),
     )
     try:
         out_len = ctypes.c_size_t(0)
@@ -989,7 +1085,7 @@ def pyramid_frame_rg8_rust(
     col_a1_tick: np.ndarray,
     agg: str,
     log_cap: float,
-) -> tuple[str, int, int, int, int, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[str, int, int, int, int, int, np.ndarray, np.ndarray, np.ndarray]:
     """Native Rust 1s pyramid merger + tight bounds + WebGL2 RG8 texture encoder."""
     lib = get_rust_lib()
     if lib is None:
@@ -1050,7 +1146,17 @@ def pyramid_frame_rg8_rust(
             lib.ta_rg8_copy(handle, _ptr(buf, ctypes.c_uint8))
         raw_bytes = buf[: meta.byte_len].tobytes()
         b64 = base64.b64encode(raw_bytes).decode("ascii")
-        return b64, int(meta.width), int(meta.height), int(meta.low_tick), int(meta.high_tick), out_add, out_fill, out_can
+        return (
+            b64,
+            int(meta.width),
+            int(meta.height),
+            int(meta.low_tick),
+            int(meta.high_tick),
+            int(meta.price_bin_ticks),
+            out_add,
+            out_fill,
+            out_can,
+        )
     finally:
         lib.ta_rg8_free(handle)
 

@@ -26,12 +26,13 @@
         </div>
       </div>
       <div class="top-actions">
-        <div class="seg ticker-seg" role="group" aria-label="真实 NASDAQ TotalView-ITCH L3 数据">
+        <div class="seg ticker-seg" role="group" aria-label="真实 NASDAQ L3 与 Binance L2 标的数据">
           <button type="button" data-lobster="AAPL" class="active" title="Apple Inc. 2012-06-21 真实 NASDAQ TotalView-ITCH L3 (~40万笔)">AAPL</button>
           <button type="button" data-lobster="AMZN" title="Amazon.com 2012-06-21 真实 NASDAQ TotalView-ITCH L3 (~27万笔)">AMZN</button>
           <button type="button" data-lobster="MSFT" title="Microsoft 2012-06-21 真实 NASDAQ TotalView-ITCH L3 (~67万笔)">MSFT</button>
           <button type="button" data-lobster="INTC" title="Intel Corp. 2012-06-21 真实 NASDAQ TotalView-ITCH L3 (~62万笔)">INTC</button>
           <button type="button" data-lobster="GOOG" title="Google Inc. 2012-06-21 真实 NASDAQ TotalView-ITCH L3 (~15万笔)">GOOG</button>
+          <button type="button" data-binance="BTCUSDT" class="crypto-btn" title="Binance 真实 BTCUSDT 2025-01-01 原始微秒逐笔切片 (6×4h UTC · Tardis L2 + Trades)">BTC</button>
         </div>
         <button type="button" id="btnImportDual" class="primary-btn">导入 CSV / 目录</button>
         <button type="button" id="btnSdkGuide" class="outline-btn">Python SDK</button>
@@ -401,6 +402,7 @@
               <div class="lab-exec-bar" aria-label="实盘执行与费率模型参数">
                 <select id="execFeePreset" aria-label="费率模型">
                   <option value="us_nasdaq" selected>美股 NASDAQ (佣0.3bp)</option>
+                  <option value="binance_spot">Binance 现货 (费2.5bp/边)</option>
                   <option value="ashare">A股实盘 (印5+佣1.5bp)</option>
                   <option value="etf">ETF/免印花 (佣1bp)</option>
                   <option value="zero">理论零费率 (0bp)</option>
@@ -474,7 +476,7 @@
     <!-- Data Import & Local Directory / Parquet Catalog Modal -->
     <dialog id="importDialog" closedby="any" aria-labelledby="importTitle">
       <div class="dlg-bar">
-        <h2 id="importTitle">导入真实 L2/L3 行情（A 股深/沪双表 · NASDAQ LOBSTER · MBP · Parquet）</h2>
+        <h2 id="importTitle">导入真实 L2/L3 行情（A 股深/沪双表 · NASDAQ LOBSTER · Binance L2 · MBP · Parquet）</h2>
         <button type="button" data-close aria-label="关闭">✕</button>
       </div>
       <div class="dlg-body">
@@ -493,6 +495,7 @@
               <select id="importExchange">
                 <option value="auto" selected>自动探测</option>
                 <option value="LOBSTER">美股 NASDAQ LOBSTER L3</option>
+                <option value="BINANCE">Binance Tardis L2 + Trades</option>
                 <option value="SZSE">深交所双表 (SZSE)</option>
                 <option value="SSE">上交所双表 (SSE)</option>
                 <option value="MBP">L2 十档快照 (MBP)</option>
