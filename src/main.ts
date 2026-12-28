@@ -1,669 +1,1124 @@
-/// <reference types="vite/client" />
-import DataWorker from './worker.ts?worker&inline'
+import { BridgeClient } from './protocol/client.ts'
+import type {
+  AggMode,
+  AlphaTemplate,
+  ClockMode,
+  DiagnosticsPayload,
+  FactorMeta,
+  FramePayload,
+  SessionSummary,
+  SubchartMode,
+  TapeFilter,
+} from './protocol/types.ts'
+import { formatSessionUs, WorkbenchCanvas } from './renderer/workbench_canvas.ts'
 import {
-  $,
-  action,
-  clearHover,
-  direction,
-  drawOverview,
-  glyphs,
-  hover,
-  layers,
-  markerAt,
-  money,
-  num,
-  paint,
-  plotWidth,
-  timeAt,
-  tone,
-  view,
-} from './chart.ts'
-import {
-  clamp,
-  DAY,
-  MINIMUM,
-  SECOND,
-  parseStamp,
-  stamp,
-  viewport,
-  zoomAt,
-  type WindowRange,
-} from './engine/clock.ts'
-import { sampleCsv } from './engine/csv.ts'
-import { matching, type Filter } from './engine/frame.ts'
-import { after, bookAt, lifecycle, lower, CANCEL, FILL, type Book, type Tape } from './engine/tape.ts'
+  escapeHtml,
+  fmtNum,
+  renderAlphaLab,
+  renderAuditPanel,
+  renderDomPanel,
+  renderOrderLifecycleModal,
+  renderTapeRows,
+} from './ui/panels.ts'
 
-const button = (id: string) => $<HTMLButtonElement>(id)
-const dialog = (id: string) => $<HTMLDialogElement>(id)
-const priceChange = (n: number) => (n > 0 ? 'bid' : n < 0 ? 'ask' : '')
-const label = (id: string, text: string) => ($(id).textContent = text)
-const svg = (id: string) => '<svg aria-hidden="true"><use href="#' + id + '"/></svg>'
-const canvas = $('pointer'),
-  mini = $('overview')
-const PAGE = 12
-let tape: Tape
-let range = viewport(0, DAY),
-  selected: number | null = null,
-  focusIndex = -1
-let filter: Filter = 'all',
-  matches: Uint32Array | null = null,
-  first = 0,
-  last = 0,
-  page = 0
-let loader: Worker | undefined,
-  noticeTimer = 0,
-  raf = 0,
-  hoverRaf = 0
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
+const SECOND = 1_000_000
+const CONTINUOUS_START = 900 * SECOND
+const TRADING_END = 15300 * SECOND
 
-function notice(message: string) {
-  label('notice', message)
-  $('notice').hidden = false
-  clearTimeout(noticeTimer)
-  noticeTimer = window.setTimeout(() => ($('notice').hidden = true), 4400)
-}
-function load(seed: number, file?: File) {
-  loader?.terminate()
-  $('loading').hidden = false
-  const w = new DataWorker()
-  loader = w
-  function done() {
-    $('loading').hidden = true
-    w.terminate()
-  }
-  w.onerror = () => {
-    done()
-    notice('加载失败，请缩小文件后重试')
-  }
-  w.onmessage = ({ data }) => {
-    if (w !== loader) return
-    done()
-    if (data.error) {
-      notice(data.error)
-      return
+const client = new BridgeClient()
+
+const stage = new WorkbenchCanvas({
+  mainStage: $('mainStage'),
+  subStage: $('subStage'),
+  glCanvas: $<HTMLCanvasElement>('glCanvas'),
+  overlayCanvas: $<HTMLCanvasElement>('overlayCanvas'),
+  hudCanvas: $<HTMLCanvasElement>('hudCanvas'),
+  subCanvas: $<HTMLCanvasElement>('subCanvas'),
+  subHudCanvas: $<HTMLCanvasElement>('subHudCanvas'),
+  overviewCanvas: $<HTMLCanvasElement>('overviewCanvas'),
+  tipEl: $('hoverTip'),
+  onTelemetry(snap) {
+    const dot = $('perfDot')
+    const st = $('perfState')
+    if (snap.state === 'idle') {
+      dot.className = 'dot idle'
+      st.textContent = '静止休眠 (0% GPU)'
+      $('perfFps').textContent = 'IDLE'
+      $('perfGl').textContent = '0.00 ms'
+    } else if (snap.state === 'hud_only') {
+      dot.className = 'dot hud'
+      st.textContent = '仅 HUD 脏 (WebGL 零重绘)'
+      $('perfFps').textContent = `${snap.fps} fps`
+      $('perfGl').textContent = '0.00 ms (跳过)'
+    } else {
+      dot.className = 'dot gl'
+      st.textContent = snap.state === 'gl_only' ? 'WebGL 增益重绘' : '全管线重绘 (GL+2D+HUD)'
+      $('perfFps').textContent = `${snap.fps} fps`
+      $('perfGl').textContent = `${snap.glMs.toFixed(2)} ms`
     }
-    tape = data.tape
-    selected = null
-    focusIndex = -1
-    range = viewport(0, DAY)
-    filter = 'all'
-    matches = null
-    const example = document.querySelector('[data-seed="' + seed + '"]')
-    label('asset', file ? file.name.replace(/\.csv$/i, '') : example!.firstChild!.textContent!)
-    label('symbol', file ? 'CSV' : example!.querySelector('small')!.textContent!)
-    label('origin', file ? '本地导入' : '模拟数据')
-    const walk = button('walkthrough')
-    const exampleRow = file
-      ? undefined
-      : tape.big.find((i) => {
-          const cancel = tape.next[i],
-            fill = tape.next[cancel]
-          const duration = tape.time[fill] - tape.time[i]
-          return (
-            tape.kind[cancel] === CANCEL &&
-            tape.kind[fill] === FILL &&
-            !tape.left[fill] &&
-            tape.next[fill] < 0 &&
-            duration > SECOND &&
-            duration < 8 * SECOND
-          )
-        })
-    walk.hidden = exampleRow === undefined
-    if (exampleRow !== undefined) {
-      const id = tape.id[exampleRow]
-      walk.innerHTML = '试一试 · 查看大单 #' + id + ' 部分撤单后的成交轨迹 ' + svg('next')
-      walk.onclick = () => {
-        dialog('guide').close()
-        $<HTMLInputElement>('order').value = String(id)
-        inspect(exampleRow)
-      }
-    } else walk.onclick = null
-    label('provenance', file ? '本地 CSV · 数据未上传' : '合成盘口，仅供技术演示')
-    const st = tape.stats,
-      change = st.close - st.open
-    label('closePrice', money(st.close))
-    label('openPrice', money(st.open))
-    label(
-      'change',
-      st.open
-        ? (change >= 0 ? '+' : '') +
-            (change / 100).toFixed(2) +
-            '  (' +
-            ((change / st.open) * 100).toFixed(2) +
-            '%)'
-        : '无成交',
-    )
-    $('closePrice').parentElement!.className = 'price ' + priceChange(change)
-    label('high', money(st.high))
-    label('low', money(st.low))
-    label('volume', num(st.total))
-    label('count', num(tape.n))
-    button('switch').setAttribute('aria-expanded', 'false')
-    $('choices').hidden = true
-    ;($('order') as HTMLInputElement).value = ''
-    if (file) {
-      const start = tape.time[0],
-        length = tape.time[tape.n - 1] - start
-      if (length < 60 * SECOND)
-        range = viewport(start - MINIMUM / 20, Math.max(MINIMUM, length + MINIMUM / 10))
-    }
-    setFilter('all', false)
-    dialog('trail').close()
-    drawOverview(tape)
-    draw()
-  }
-  w.postMessage({ seed, file })
+    $('perfTotal').textContent = `${snap.frameMs.toFixed(2)} ms`
+    $('perfGlCnt').textContent = `(重绘${snap.glDraws}/跳过${snap.glSkips})`
+    $('perfHud').textContent = `${snap.hudMs.toFixed(2)} ms`
+    $('perfVis').textContent = fmtNum(snap.visibleEvents)
+    $('perfVram').textContent = `${snap.vramKB} KB (${snap.texW}×${snap.texH})`
+    $('badgeEngine').textContent = snap.backend
+  },
+})
+
+const state: {
+  summary: SessionSummary | null
+  frame: FramePayload | null
+  clock: ClockMode
+  agg: AggMode
+  subMode: SubchartMode
+  domMode: 'l2' | 'l3'
+  viewStart: number | undefined
+  viewEnd: number | undefined
+  focusOrderId: number | null
+  pinnedEventIdx: number | null
+  pinnedCoord: number | null
+  tapeFilter: TapeFilter
+  tapePage: number
+  tapeTotal: number
+  templates: Record<string, AlphaTemplate>
+  diagHorizon: number
+  diagLatency: number
+  caseTab: 'worstMisses' | 'bestHits' | 'extremes'
+} = {
+  summary: null,
+  frame: null,
+  clock: 'physical',
+  agg: 'tw_avg',
+  subMode: 'cvd',
+  domMode: 'l3',
+  viewStart: CONTINUOUS_START,
+  viewEnd: TRADING_END,
+  focusOrderId: null,
+  pinnedEventIdx: null,
+  pinnedCoord: null,
+  tapeFilter: 'all',
+  tapePage: 0,
+  tapeTotal: 0,
+  templates: {},
+  diagHorizon: 30,
+  diagLatency: 0,
+  caseTab: 'worstMisses',
 }
 
-function center() {
-  if (selected !== null) return selected
-  // The mathematical center of a full day is the lunch break.
-  if (tape && range.end - range.start === DAY) return tape.time[tape.n - 1]
-  return Math.floor((range.start + range.end) / 2)
-}
-function draw() {
-  if (!tape) return
-  cancelAnimationFrame(raf)
-  cancelAnimationFrame(hoverRaf)
-  raf = 0
-  paint(tape, range, focusIndex)
-  label(
-    'gestures',
-    selected === null
-      ? '滚轮缩放 · 拖动平移 · 双击下钻'
-      : (focusIndex >= 0 ? '#' + tape.id[focusIndex] + ' · ' : '') + stamp(selected, 6) + ' · Esc 取消定位',
-  )
-  clearHover(selected)
-  const idx = selected === null ? view.stop - 1 : focusIndex
-  showBook(idx, selected ?? range.end - 1)
-  first = matches ? lower(matches, view.first) : view.first
-  last = matches ? lower(matches, view.stop) : view.stop
-  const anchor = matches ? lower(matches, idx + 1) : idx + 1
-  page = clamp(Math.floor((last - anchor) / PAGE), 0, maxPage())
-  renderPage()
+let frameAbort: AbortController | null = null
+let bookAbort: AbortController | null = null
+let toastTimer = 0
+let hoverBookTimer = 0
+
+function toast(msg: string) {
+  $('toast').textContent = msg
+  $('toast').hidden = false
+  clearTimeout(toastTimer)
+  toastTimer = window.setTimeout(() => ($('toast').hidden = true), 4200)
 }
 
-function setRange(r: WindowRange) {
-  range = r
-  if (selected !== null && (selected < r.start || selected >= r.end)) {
-    selected = null
-    focusIndex = -1
-  }
-  if (!raf) raf = requestAnimationFrame(draw)
+function setLoading(on: boolean, msg = '正在处理数据…') {
+  $('loadingMsg').textContent = msg
+  $('loadingBanner').hidden = !on
 }
 
-function zoom(size: number, at = center()) {
-  const n = clamp(Math.round(size), MINIMUM, DAY)
-  setRange(viewport(at - n / 2, n))
-}
-
-function pin(i: number, time: number, span?: number) {
-  selected = time
-  focusIndex = i
-  const n = span ?? range.end - range.start
-  if (span || time < range.start || time >= range.end) range = viewport(time - n / 2, n)
-  draw()
-}
-
-function bookLines(book: Book) {
-  const max = Math.max(1, ...book.bids.concat(book.asks).map((x) => x[1]))
-  for (const side of ['bids', 'asks'] as const) {
-    const isBid = side === 'bids'
-    const rows = Array.from({ length: 10 }, (_, idx) => {
-      const [p, q] = book[side][idx] ?? [0, 0]
-      return (
-        '<div class="level"><span>' +
-        (isBid ? '买' : '卖') +
-        (idx + 1) +
-        '</span><span class="' +
-        (isBid ? 'bid' : 'ask') +
-        '">' +
-        money(p) +
-        '</span><span style="--size:' +
-        (q / max) * 100 +
-        '%">' +
-        (q ? num(q) : '—') +
-        '</span></div>'
-      )
+// Dialog light-dismiss fallback for browsers without native closedby support
+for (const dlg of document.querySelectorAll<HTMLDialogElement>('dialog')) {
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    dlg.addEventListener('click', (e) => {
+      if (e.target !== dlg) return
+      const r = dlg.getBoundingClientRect()
+      const inside = r.top <= e.clientY && e.clientY <= r.bottom && r.left <= e.clientX && e.clientX <= r.right
+      if (!inside) dlg.close()
     })
-    $(side).innerHTML = (isBid ? rows : rows.reverse()).join('')
   }
-  const spread = book.asks[0]?.[0] - book.bids[0]?.[0]
-  label('spread', Number.isFinite(spread) ? (spread / 100).toFixed(2) : '—')
-}
-let lastBook = -2,
-  bookTape: Tape,
-  book: Book
-function showBook(i: number, time: number) {
-  if (bookTape !== tape || lastBook !== i) {
-    book = bookAt(tape, i)
-    bookLines(book)
-    bookTape = tape
-    lastBook = i
-  }
-  label('bookTime', stamp(time, 3))
-  return book
+  dlg.querySelector('[data-close]')?.addEventListener('click', () => dlg.close())
 }
 
-function maxPage() {
-  return Math.max(0, Math.ceil((last - first) / PAGE) - 1)
-}
-function renderPage() {
-  const stop = last - page * PAGE,
-    start = Math.max(first, stop - PAGE)
-  let html = ''
-  for (let j = stop - 1; j >= start; j--) {
-    const i = matches ? matches[j] : j
-    const k = tape.kind[i],
-      s = tape.side[i],
-      styled = tone(s)
-    const mark = k === 0 && s === -1 ? '▼' : glyphs[k]
-    html +=
-      '<tr data-index="' +
-      i +
-      '" class="' +
-      (focusIndex === i ? 'active' : '') +
-      '"><td>' +
-      stamp(tape.time[i], 6) +
-      '</td><td>' +
-      tape.id[i] +
-      '</td><td><span class="kind"><i class="' +
-      styled +
-      '">' +
-      mark +
-      '</i>' +
-      action[k] +
-      '</span></td><td class="' +
-      styled +
-      '">' +
-      direction(s) +
-      '盘</td><td class="' +
-      styled +
-      '">' +
-      money(tape.tick[i]) +
-      '</td><td>' +
-      num(tape.qty[i]) +
-      '</td><td>' +
-      num(tape.left[i]) +
-      '</td><td>' +
-      num(tape.level[i]) +
-      '</td><td><button aria-label="查看委托 ' +
-      tape.id[i] +
-      ' 轨迹">查看' +
-      svg('next') +
-      '</button></td></tr>'
+// Accessible tablists (Bottom & Right panels)
+function setupTabs(attrName: 'bpanel' | 'rpanel') {
+  const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>(`[role="tab"][data-${attrName}]`))
+  const activate = (tab: HTMLButtonElement) => {
+    for (const t of tabs) {
+      const sel = t === tab
+      t.setAttribute('aria-selected', String(sel))
+      const panelId = t.dataset[attrName]!
+      $(panelId).hidden = !sel
+    }
   }
-  $('events').innerHTML =
-    html || '<tr><td colspan="9" class="empty">当前时间范围内没有符合条件的事件</td></tr>'
-  label(
-    'matches',
-    last === first
-      ? '0 条事件'
-      : num(last - first) + ' 条事件 · 第 ' + num(page + 1) + ' / ' + num(maxPage() + 1) + ' 页',
-  )
-  button('prev').disabled = !page
-  button('nextPage').disabled = page >= maxPage()
+  for (const t of tabs) {
+    t.addEventListener('click', () => activate(t))
+  }
 }
-function setFilter(name: Filter, render = true) {
-  filter = name
-  matches = matching(tape, name)
-  document.querySelectorAll<HTMLButtonElement>('[data-filter]').forEach((btn) => {
-    const yes = btn.dataset.filter === filter
-    btn.classList.toggle('active', yes)
-    btn.setAttribute('aria-pressed', String(yes))
-  })
-  if (render) draw()
-}
+setupTabs('bpanel')
+setupTabs('rpanel')
 
-function inspect(i: number) {
-  const ids = lifecycle(tape, i)
-  const last = ids.at(-1)!
-  const start = ids[0]
-  let filled = 0,
-    canceled = 0
-  for (const id of ids) {
-    if (tape.kind[id] === 1) filled += tape.qty[id]
-    if (tape.kind[id] === 2) canceled += tape.qty[id]
-  }
-  const offset = clamp(ids.indexOf(i) - 250, 0, Math.max(0, ids.length - 500))
-  const rows = ids
-    .slice(offset, offset + 500)
+async function refreshSessionDropdown() {
+  const { sessions } = await client.listSessions()
+  const sel = $<HTMLSelectElement>('sessionSelect')
+  sel.innerHTML = sessions
     .map(
-      (id) =>
-        '<button class="event ' +
-        (id === i ? 'current' : '') +
-        '" data-go="' +
-        id +
-        '"><span>' +
-        stamp(tape.time[id], 6) +
-        '</span><span>' +
-        action[tape.kind[id]] +
-        '</span><span>' +
-        num(tape.qty[id]) +
-        '</span><span>' +
-        num(tape.left[id]) +
-        '</span>' +
-        svg('next') +
-        '</button>',
+      (s) =>
+        `<option value="${escapeHtml(s.sessionId)}" ${s.sessionId === state.summary?.sessionId ? 'selected' : ''}>${escapeHtml(s.label)} · ${fmtNum(s.events)}笔</option>`,
     )
     .join('')
-  $('history').innerHTML =
-    '<h3><span class="' +
-    tone(tape.side[i]) +
-    '">' +
-    direction(tape.side[i]) +
-    '盘 ' +
-    money(tape.tick[i]) +
-    '</span>　#' +
-    tape.id[i] +
-    '</h3><p>委托 ' +
-    num(tape.qty[start]) +
-    ' 手 · 成交 ' +
-    num(filled) +
-    ' · 撤单 ' +
-    num(canceled) +
-    ' · 剩余 ' +
-    num(tape.left[last]) +
-    '</p><button class="trace-btn" data-order="' +
-    start +
-    '" data-last="' +
-    last +
-    '">定位完整轨迹 ' +
-    svg('next') +
-    '</button><div class="event head"><span>时间</span><span>事件</span><span>手数</span><span>剩余</span></div>' +
-    rows +
-    '<p class="hint">点击事件，在 200 ms 窗口内定位。' +
-    (ids.length > 500 ? '显示所选事件附近 500 笔。' : '') +
-    '</p>'
-  dialog('trail').showModal()
-  dialog('trail').scrollTop = 0
 }
-$('history').onclick = (e) => {
-  const b = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-go],[data-order]')
-  if (!b) return
-  dialog('trail').close()
-  setFilter('all', false)
-  if (b.dataset.order !== undefined) {
-    const i = Number(b.dataset.order),
-      last = Number(b.dataset.last)
-    const duration = tape.time[last] - tape.time[i]
-    const pad = Math.max(10000, Math.ceil(duration * 0.1))
-    const size = Math.max(MINIMUM, duration + 2 * pad)
-    range = viewport(tape.time[i] - (size - duration) / 2, size)
-    pin(i, tape.time[i])
-  } else {
-    const i = Number(b.dataset.go)
-    pin(i, tape.time[i], MINIMUM)
-  }
-  canvas.focus({ preventScroll: true })
-  $('chart').scrollIntoView({ block: 'nearest' })
-}
-$('searchOrder').onsubmit = (e) => {
-  e.preventDefault()
-  if (!tape) return
-  const token = ($('order') as HTMLInputElement).value.trim()
-  if (token.includes(':')) {
-    try {
-      const us = parseStamp(token)
-      setFilter('all', false)
-      pin(after(tape, us) - 1, us, SECOND)
-      canvas.focus({ preventScroll: true })
-      $('chart').scrollIntoView({ block: 'nearest' })
-    } catch (error) {
-      notice((error as Error).message)
-    }
-    return
-  }
-  const id = Number(token)
-  const i = tape.id.indexOf(id)
-  if (!/^\d+$/.test(token) || !id || i < 0 || i >= tape.n) notice('未找到该委托号')
-  else inspect(i)
-}
-$('events').onclick = (e) => {
-  const row = (e.target as HTMLElement).closest<HTMLElement>('[data-index]')
-  if (!row) return
-  const i = Number(row.dataset.index)
-  pin(i, tape.time[i])
-  inspect(i)
-}
-button('prev').onclick = () => {
-  if (!tape || page === 0) return
-  page--
-  renderPage()
-}
-button('nextPage').onclick = () => {
-  if (!tape || page >= maxPage()) return
-  page++
-  renderPage()
-}
-document.querySelectorAll<HTMLButtonElement>('[data-filter]').forEach((btn) => {
-  btn.onclick = () => {
-    if (tape) setFilter(btn.dataset.filter as Filter)
-  }
-})
-document.querySelectorAll<HTMLButtonElement>('[data-layer]').forEach((btn) => {
-  const key = btn.dataset.layer!
-  btn.setAttribute('aria-pressed', 'true')
-  btn.onclick = () => {
-    layers[key] = !layers[key]
-    btn.setAttribute('aria-pressed', String(layers[key]))
-    draw()
-  }
-})
-document.querySelectorAll<HTMLButtonElement>('[data-span]').forEach((btn) => {
-  btn.onclick = () => {
-    if (tape) zoom(Number(btn.dataset.span) * SECOND)
-  }
-})
-function reset() {
-  selected = null
-  focusIndex = -1
-  setRange(viewport(0, DAY))
-}
-function toggleSize() {
-  const expanded = $('workspace').classList.toggle('expanded')
-  const key = expanded ? 'exit' : 'full'
-  const b = button('maximize')
-  b.innerHTML = svg(key)
-  b.title = expanded ? '退出放大 (Esc)' : '放大图表'
-  b.setAttribute('aria-label', b.title)
-}
-button('resetView').onclick = reset
-button('in').onclick = () => zoom((range.end - range.start) / 2)
-button('out').onclick = () => zoom((range.end - range.start) * 2)
-button('maximize').onclick = toggleSize
-button('switch').onclick = () => {
-  $('choices').hidden = !$('choices').hidden
-  button('switch').setAttribute('aria-expanded', String(!$('choices').hidden))
-}
-document.addEventListener('click', (e) => {
-  if (!(e.target as HTMLElement).closest('.identity')) {
-    $('choices').hidden = true
-    button('switch').setAttribute('aria-expanded', 'false')
-  }
-})
-document.querySelectorAll<HTMLButtonElement>('[data-seed]').forEach((btn) => {
-  btn.onclick = () => {
-    button('switch').click()
-    load(Number(btn.dataset.seed))
-  }
-})
-button('guideBtn').setAttribute('aria-label', '使用指南')
-button('guideBtn').onclick = () => dialog('guide').showModal()
-button('importBtn').onclick = () => dialog('importer').showModal()
-button('pickFile').onclick = () => $('file').click()
-button('sample').onclick = () => {
-  const a = document.createElement('a')
-  const url = URL.createObjectURL(new Blob([sampleCsv()], { type: 'text/csv' }))
-  a.href = url
-  a.download = 'tickatlas-sample.csv'
-  a.click()
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
-}
-$('file').onchange = (e) => {
-  const el = e.target as HTMLInputElement
-  if (el.files?.length) {
-    dialog('importer').close()
-    load(0, el.files[0])
-    el.value = ''
-  }
-}
-document
-  .querySelectorAll<HTMLButtonElement>('[data-close]')
-  .forEach((btn) => (btn.onclick = () => btn.closest('dialog')!.close()))
 
-function unhover() {
-  cancelAnimationFrame(hoverRaf)
-  if (!tape) return
-  clearHover(selected)
-  showBook(selected === null ? view.stop - 1 : focusIndex, selected ?? range.end - 1)
-}
-let pan: { x: number; r: WindowRange; moved: boolean } | null = null
-canvas.addEventListener(
-  'wheel',
-  (e) => {
-    if (!tape || e.deltaY === 0) return
-    e.preventDefault()
-    unhover()
-    const x = e.clientX - canvas.getBoundingClientRect().left
-    const ratio = Math.exp(clamp(e.deltaY * (e.deltaMode ? 0.05 : 0.006), -0.85, 0.85))
-    setRange(zoomAt(range, timeAt(x, range), (range.end - range.start) * ratio))
-  },
-  { passive: false },
+function renderSummaryHeader(s: SessionSummary) {
+  const st = s.stats
+  const chg = st.close - st.open
+  const pct = st.open > 0 ? (chg / st.open) * 100 : 0
+  $('kpiClose').textContent = st.close > 0 ? st.close.toFixed(2) : '—'
+  $('kpiClose').className = chg >= 0 ? 'bid' : 'ask'
+  $('kpiChange').textContent = st.open > 0 ? `${chg >= 0 ? '+' : ''}${chg.toFixed(2)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)` : '无成交'
+  $('kpiChange').className = chg >= 0 ? 'bid' : 'ask'
+  $('kpiOpen').textContent = st.open > 0 ? st.open.toFixed(2) : '—'
+  $('kpiHigh').textContent = st.high > 0 ? st.high.toFixed(2) : '—'
+  $('kpiLow').textContent = st.low > 0 ? st.low.toFixed(2) : '—'
+  $('kpiVol').textContent = fmtNum(st.totalVol)
+  $('kpiCvd').textContent = `${st.cvd >= 0 ? '+' : ''}${fmtNum(st.cvd)}`
+  $('kpiCvd').className = st.cvd >= 0 ? 'bid' : 'ask'
+  $('kpiEvents').textContent = fmtNum(st.events)
+
+  const capTxt = `${s.exchange} · ${s.capabilities.hasOrderLifecycle ? 'L3' : 'L2'}${s.capabilities.hasAggressor ? '+真主被动' : '+被动近似'}`
+  $('badgeExchange').textContent = capTxt
+
+  renderAuditPanel(s.capabilities, s.audit, s.sessionId, $('auditContainer'))
+  $('sdkDialogBody').innerHTML = `
+    <p class="muted" style="margin-bottom:10px">在任意 Python 脚本或 Jupyter Notebook 中实时连接当前本地 Bridge（<code>http://127.0.0.1:8765</code>），推送自定义因子、策略成交回报并触发浏览器工作台热更新：</p>
+    <div class="sdk-snippet">
+      <div class="sdk-head">快速联调代码（自动绑定当前会话 ${escapeHtml(s.sessionId)}）</div>
+      <pre>import tickatlas_bridge as ta
+
+client = ta.connect("http://127.0.0.1:8765")
+session = client.attach("${escapeHtml(s.sessionId)}")
+
+# 1. 直接推送外部回测/ML因子（DuckDB ASOF JOIN 严格因果对齐）
+res = session.push_factor(
+    name="LightGBM_Alpha_30s",
+    timestamps=df["time"],
+    values=df["pred"],
+    signals=df["signal"],
+    render="subchart",
+    direction=1,
 )
-canvas.onpointerdown = (e) => {
-  if (!tape || e.button !== 0 || !e.isPrimary) return
-  canvas.setPointerCapture(e.pointerId)
-  pan = { x: e.clientX, r: range, moved: false }
-  unhover()
+print(res["diagnostics"]["focusSummary"])
+
+# 2. 推送策略成交回报做微观滑点归因
+session.push_fills([
+    {"time": "09:48:15", "side": "S", "price": 25.37, "qty": 500, "label": "Entry#1"},
+])</pre>
+    </div>
+  `
+  renderFactorSelector()
+  stage.drawOverview(s)
 }
-canvas.onpointermove = (e) => {
-  if (!tape || !e.isPrimary) return
-  if (pan) {
-    const diff = pan.x - e.clientX
-    if (!pan.moved && Math.abs(diff) < 4) return
-    pan.moved = true
-    const r = pan.r,
-      span = r.end - r.start
-    setRange(viewport(r.start + (span * diff) / plotWidth(), span))
+
+function activeFactor(): FactorMeta | null {
+  const s = state.summary
+  if (!s || !s.activeFactorId) return null
+  return s.factors.find((f) => f.id === s.activeFactorId) ?? null
+}
+
+function renderFactorSelector() {
+  const s = state.summary
+  const sel = $<HTMLSelectElement>('factorSelect')
+  if (!s || !s.factors.length) {
+    sel.innerHTML = '<option value="">无已注册因子</option>'
+    renderAlphaLab(null, null, state.caseTab, $('alphaLabBody'))
     return
   }
-  cancelAnimationFrame(hoverRaf)
-  hoverRaf = requestAnimationFrame(() => {
-    const { left, top } = canvas.getBoundingClientRect(),
-      x = e.clientX - left,
-      y = e.clientY - top
-    const hit = markerAt(x, y)
-    const time = hit < 0 ? timeAt(x) : tape.time[hit]
-    const i = hit < 0 ? after(tape, time) - 1 : hit
-    hover(tape, x, y, showBook(i, time))
+  sel.innerHTML =
+    '<option value="">（不叠加因子）</option>' +
+    s.factors
+      .map(
+        (f) =>
+          `<option value="${escapeHtml(f.id)}" ${f.id === s.activeFactorId ? 'selected' : ''}>${escapeHtml(f.name)} [${f.causality.passed ? '因果✓' : '⚠泄露'}]</option>`,
+      )
+      .join('')
+  const cur = activeFactor()
+  renderAlphaLab(cur, cur?.diagnostics ?? null, state.caseTab, $('alphaLabBody'))
+}
+
+async function fetchFrame(refreshTape = true) {
+  const s = state.summary
+  if (!s) return
+  frameAbort?.abort()
+  frameAbort = new AbortController()
+  try {
+    const f = await client.getFrame(
+      s.sessionId,
+      {
+        clock: state.clock,
+        start: state.viewStart,
+        end: state.viewEnd,
+        agg: state.agg,
+        maxCols: Math.min(640, Math.max(240, Math.round(stage.plotWidth() * 0.75))),
+        focusOrderId: state.focusOrderId,
+      },
+      frameAbort.signal,
+    )
+    state.frame = f
+    if (!f.empty) {
+      state.viewStart = f.range.start
+      state.viewEnd = f.range.end
+    }
+    stage.setFrame(f, s.fills, state.focusOrderId)
+    updateTrustAndRangeUI(f)
+    if (refreshTape) {
+      state.tapePage = 0
+      void fetchTape()
+    }
+    // Refresh DOM for pinned event or window end
+    const targetIdx = state.pinnedEventIdx ?? (f.eventRange.stop > 0 ? f.eventRange.stop - 1 : 0)
+    void fetchBook(targetIdx)
+  } catch (err) {
+    if ((err as Error).name !== 'AbortError') toast(`视窗计算失败: ${(err as Error).message}`)
+  }
+}
+
+function updateTrustAndRangeUI(f: FramePayload) {
+  const badge = $('badgeFidelity')
+  if (f.trust.isLossless) {
+    badge.textContent = `1:1 无损逐笔 · ${f.trust.timeStandard}`
+    badge.className = 'badge emerald'
+  } else {
+    const aggName = f.agg === 'tw_avg' ? '均量 TW-Avg' : f.agg === 'max' ? '峰值 Max' : '列末 Last'
+    badge.textContent = `${aggName} · M4极值保真 · ${f.trust.stepLabel}`
+    badge.className = 'badge amber'
+  }
+
+  if (f.clock === 'physical') {
+    const span = f.range.end - f.range.start
+    const dec = span <= 10 * SECOND ? 3 : 0
+    $('rangeText').textContent = `${formatSessionUs(f.range.start, dec)} → ${formatSessionUs(f.range.end, dec, true)} · ${fmtNum(f.eventRange.visible)} 笔`
+    const full = WorkbenchCanvas.FULL_DAY_US
+    const leftPct = Math.max(0, Math.min(100, (f.range.start / full) * 100))
+    const widthPct = Math.max(0.8, Math.min(100 - leftPct, ((f.range.end - f.range.start) / full) * 100))
+    $('brushSel').style.left = `${leftPct}%`
+    $('brushSel').style.width = `${widthPct}%`
+  } else if (f.clock === 'event') {
+    $('rangeText').textContent = `事件序号 #${fmtNum(f.range.start)} → #${fmtNum(f.range.end)} · ${fmtNum(f.eventRange.visible)} 笔`
+  } else {
+    $('rangeText').textContent = `累计成交量 ${fmtNum(f.range.start)} → ${fmtNum(f.range.end)} 手 · ${fmtNum(f.eventRange.visible)} 笔`
+  }
+
+  const chip = $('focusOrderChip')
+  if (state.focusOrderId) {
+    chip.hidden = false
+    chip.textContent = `追踪委托 #${state.focusOrderId} (Esc 清除)`
+  } else {
+    chip.hidden = true
+  }
+
+  // Update subchart info
+  const cols = f.columns
+  const nC = cols.cvd.length
+  const netCvd = nC ? cols.cvd[nC - 1] - cols.cvd[0] : 0
+  $('subInfo').textContent =
+    state.subMode === 'cvd'
+      ? `视口净主动 CVD: ${netCvd >= 0 ? '+' : ''}${fmtNum(netCvd)} 手`
+      : state.subMode === 'alpha' && f.alpha
+        ? `因子: ${f.alpha.name} (阈值 ${f.alpha.threshold})`
+        : state.subMode === 'ofi'
+          ? 'Cont-Kukanov-Stoikov Level-1 OFI'
+          : '实时买一/卖一价差 (元)'
+}
+
+async function fetchBook(eventIdx: number, prevIdx?: number) {
+  const s = state.summary
+  if (!s) return
+  bookAbort?.abort()
+  bookAbort = new AbortController()
+  try {
+    const bk = await client.getBook(
+      s.sessionId,
+      { eventIdx, prevEventIdx: prevIdx, l3: state.domMode === 'l3' },
+      bookAbort.signal,
+    )
+    renderDomPanel(bk, state.domMode, {
+      timestamp: $('domTime'),
+      lastPx: $('domLastPx'),
+      spread: $('domSpread'),
+      imb: $('domImb'),
+      bidTotal: $('domBidTot'),
+      askTotal: $('domAskTot'),
+      bidRatioBar: $('domBidRatio'),
+      deepAlert: $('domDeepAlert'),
+      deepTitle: $('domDeepTitle'),
+      deepVal: $('domDeepVal'),
+      alphaReadout: $('domAlphaVal'),
+      asks: $('domAsks'),
+      bids: $('domBids'),
+    })
+  } catch {
+    /* ignore abort */
+  }
+}
+
+async function fetchTape() {
+  const s = state.summary
+  const f = state.frame
+  if (!s || !f) return
+  const pageData = await client.getEvents(s.sessionId, {
+    first: f.eventRange.first,
+    stop: f.eventRange.stop,
+    filter: state.tapeFilter,
+    page: state.tapePage,
+    pageSize: 15,
+  })
+  state.tapeTotal = pageData.total
+  renderTapeRows(pageData, $('tapeBody'))
+  const maxP = Math.max(1, Math.ceil(pageData.total / pageData.pageSize))
+  $('tapeMeta').textContent = `${fmtNum(pageData.total)} 条 · 第 ${state.tapePage + 1} / ${maxP} 页`
+  ;$<HTMLButtonElement>('btnTapePrev').disabled = state.tapePage <= 0
+  ;$<HTMLButtonElement>('btnTapeNext').disabled = state.tapePage + 1 >= maxP
+}
+
+async function activateSession(summary: SessionSummary) {
+  state.summary = summary
+  state.clock = 'physical'
+  state.viewStart = CONTINUOUS_START
+  state.viewEnd = TRADING_END
+  state.focusOrderId = null
+  state.pinnedEventIdx = null
+  state.pinnedCoord = null
+  stage.setPinned(null)
+  document.querySelectorAll<HTMLButtonElement>('[data-regime]').forEach((b) =>
+    b.classList.toggle('active', b.dataset.regime === 'continuous'),
+  )
+  syncButtonGroups()
+  renderSummaryHeader(summary)
+  await refreshSessionDropdown()
+  client.subscribe(summary.sessionId, (msg) => {
+    if (msg.type === 'factor_updated' || msg.type === 'active_factor_changed' || msg.type === 'fills_updated') {
+      void client.getSummary(summary.sessionId).then((fresh) => {
+        state.summary = fresh
+        renderSummaryHeader(fresh)
+        void fetchFrame(false)
+        toast(msg.type === 'fills_updated' ? '收到外部推送的策略成交回报，已叠加至主图' : 'Alpha 因子已热更新')
+      })
+    }
+  })
+  await fetchFrame(true)
+}
+
+function syncButtonGroups() {
+  document.querySelectorAll<HTMLButtonElement>('[data-clock]').forEach((b) => b.classList.toggle('active', b.dataset.clock === state.clock))
+  document.querySelectorAll<HTMLButtonElement>('[data-agg]').forEach((b) => b.classList.toggle('active', b.dataset.agg === state.agg))
+  document.querySelectorAll<HTMLButtonElement>('[data-sub]').forEach((b) => b.classList.toggle('active', b.dataset.sub === state.subMode))
+  $('btnDomL2').classList.toggle('active', state.domMode === 'l2')
+  $('btnDomL3').classList.toggle('active', state.domMode === 'l3')
+  $('l3Legend').hidden = state.domMode !== 'l3'
+  const head = $('domColsHead')
+  if (state.domMode === 'l3') {
+    head.className = 'dom-cols-l3'
+    head.innerHTML = '<span>档位</span><span>价格</span><span>真实 FIFO 队列砖块</span><span>总量</span><span>Δ上帧</span>'
+  } else {
+    head.className = 'dom-cols-l2'
+    head.innerHTML = '<span>档位</span><span>价格</span><span>委托数</span><span>挂单(手)</span>'
+  }
+}
+
+async function openOrderModal(oid: number) {
+  const s = state.summary
+  if (!s) return
+  try {
+    const lc = await client.getOrderLifecycle(s.sessionId, oid)
+    state.focusOrderId = oid
+    renderOrderLifecycleModal(lc, $('orderDialogBody'))
+    $<HTMLDialogElement>('orderDialog').showModal()
+    void fetchFrame(false)
+  } catch (err) {
+    toast((err as Error).message)
+  }
+}
+
+// --- Event Bindings ---
+$('sessionSelect').addEventListener('change', async (e) => {
+  const sid = (e.target as HTMLSelectElement).value
+  if (!sid) return
+  setLoading(true, '切换研究会话…')
+  try {
+    await activateSession(await client.getSummary(sid))
+  } finally {
+    setLoading(false)
+  }
+})
+
+$('btnLoadSzse').addEventListener('click', async () => {
+  setLoading(true, '生成并重建深交所双表 CSV 示例…')
+  try {
+    await activateSession(await client.loadDemo('SZSE', 'standard'))
+    toast('已加载深交所 000001.SZ 委托+成交双表示例')
+  } catch (err) {
+    toast((err as Error).message)
+  } finally {
+    setLoading(false)
+  }
+})
+
+$('btnLoadSse').addEventListener('click', async () => {
+  setLoading(true, '生成并重建上交所双表 CSV 示例…')
+  try {
+    await activateSession(await client.loadDemo('SSE', 'standard'))
+    toast('已加载上交所 688981.SH 委托+成交双表示例（含即时缺失主动单容错）')
+  } catch (err) {
+    toast((err as Error).message)
+  } finally {
+    setLoading(false)
+  }
+})
+
+$('btnImportDual').addEventListener('click', () => $<HTMLDialogElement>('importDialog').showModal())
+$('btnSdkGuide').addEventListener('click', () => $<HTMLDialogElement>('sdkDialog').showModal())
+
+$('btnInspectPath').addEventListener('click', async () => {
+  const p = $<HTMLInputElement>('pathOrderCsv').value.trim()
+  if (!p) return toast('请先输入委托 CSV 路径')
+  try {
+    const info = await client.inspectCsv(p)
+    const box = $('inspectPreview')
+    box.hidden = false
+    box.textContent = `探测协议: ${info.guessedExchange.toUpperCase()} · 共 ${info.columns.length} 列: ${info.columns.join(', ')}`
+    if (info.guessedExchange === 'szse' || info.guessedExchange === 'sse') {
+      $<HTMLSelectElement>('importExchange').value = info.guessedExchange.toUpperCase()
+    }
+  } catch (err) {
+    toast((err as Error).message)
+  }
+})
+
+$('btnLoadPath').addEventListener('click', async () => {
+  const orderCsv = $<HTMLInputElement>('pathOrderCsv').value.trim()
+  const tradeCsv = $<HTMLInputElement>('pathTradeCsv').value.trim()
+  if (!orderCsv) return toast('请输入逐笔委托 CSV 路径')
+  $<HTMLDialogElement>('importDialog').close()
+  setLoading(true, 'DuckDB 流式归并并重建 L2/L3 盘口…')
+  try {
+    const sum = await client.loadPaths({
+      orderCsv,
+      tradeCsv: tradeCsv || undefined,
+      exchange: $<HTMLSelectElement>('importExchange').value,
+      symbol: $<HTMLInputElement>('importSymbol').value.trim() || undefined,
+      priceScale: $<HTMLSelectElement>('importPriceScale').value,
+    })
+    await activateSession(sum)
+    toast(`导入成功 (${sum.loadMs} ms · ${fmtNum(sum.stats.events)} 笔标准事件)`)
+  } catch (err) {
+    toast(`导入失败: ${(err as Error).message}`)
+  } finally {
+    setLoading(false)
+  }
+})
+
+$('btnUploadLoad').addEventListener('click', async () => {
+  const oFile = $<HTMLInputElement>('uploadOrderFile').files?.[0]
+  const tFile = $<HTMLInputElement>('uploadTradeFile').files?.[0] ?? null
+  if (!oFile) return toast('请先选择委托表 CSV 文件')
+  $<HTMLDialogElement>('importDialog').close()
+  setLoading(true, '上传并重建 L2/L3 盘口…')
+  try {
+    const sum = await client.loadUpload(
+      oFile,
+      tFile,
+      $<HTMLSelectElement>('importExchange').value,
+      $<HTMLInputElement>('importSymbol').value.trim() || undefined,
+    )
+    await activateSession(sum)
+    toast(`上传解析成功 (${sum.loadMs} ms)`)
+  } catch (err) {
+    toast(`上传失败: ${(err as Error).message}`)
+  } finally {
+    setLoading(false)
+  }
+})
+
+// Regime Quick-Jump Buttons
+const REGIME_SPANS: Record<string, [number, number]> = {
+  continuous: [900 * SECOND, 15300 * SECOND],
+  all_day: [0, 15300 * SECOND],
+  iceberg: [1760 * SECOND, 2500 * SECOND],
+  spoofing: [4180 * SECOND, 4720 * SECOND],
+  mmpull: [8800 * SECOND, 8960 * SECOND],
+  algo: [10750 * SECOND, 13850 * SECOND],
+}
+document.querySelectorAll<HTMLButtonElement>('[data-regime]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const key = btn.dataset.regime!
+    const span = REGIME_SPANS[key]
+    if (!span) return
+    document.querySelectorAll('[data-regime]').forEach((b) => b.classList.toggle('active', b === btn))
+    state.clock = 'physical'
+    state.viewStart = span[0]
+    state.viewEnd = span[1]
+    syncButtonGroups()
+    void fetchFrame(true)
+  })
+})
+
+document.querySelectorAll<HTMLButtonElement>('[data-clock]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const next = btn.dataset.clock as ClockMode
+    if (next === state.clock) return
+    state.clock = next
+    state.viewStart = undefined
+    state.viewEnd = undefined
+    state.pinnedCoord = null
+    stage.setPinned(null)
+    syncButtonGroups()
+    void fetchFrame(true)
+  })
+})
+
+document.querySelectorAll<HTMLButtonElement>('[data-agg]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    state.agg = btn.dataset.agg as AggMode
+    syncButtonGroups()
+    void fetchFrame(false)
+  })
+})
+
+document.querySelectorAll<HTMLButtonElement>('[data-sub]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    state.subMode = btn.dataset.sub as SubchartMode
+    syncButtonGroups()
+    stage.setSubchartMode(state.subMode)
+    if (state.frame) updateTrustAndRangeUI(state.frame)
+  })
+})
+
+document.querySelectorAll<HTMLButtonElement>('[data-layer]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const k = btn.dataset.layer as keyof import('./renderer/workbench_canvas.ts').LayerToggles
+    const next = btn.getAttribute('aria-pressed') !== 'true'
+    btn.setAttribute('aria-pressed', String(next))
+    stage.setLayers({ [k]: next })
+  })
+})
+
+$('gammaSlider').addEventListener('input', (e) => {
+  const g = parseFloat((e.target as HTMLInputElement).value)
+  $('gammaLabel').textContent = `${g.toFixed(1)}x`
+  stage.setGamma(g)
+})
+
+function zoomBy(factor: number, anchorCoord?: number) {
+  const f = state.frame
+  if (!f || f.empty) return
+  const { start, end, domainMin, domainMax } = f.range
+  const curSpan = end - start
+  const minSpan = f.clock === 'physical' ? 200_000 : f.clock === 'event' ? 20 : 100
+  const nextSpan = Math.max(minSpan, Math.min(domainMax - domainMin, curSpan * factor))
+  const anchor = anchorCoord ?? (start + end) / 2
+  const frac = Math.max(0, Math.min(1, (anchor - start) / Math.max(1e-6, curSpan)))
+  let ns = anchor - frac * nextSpan
+  let ne = ns + nextSpan
+  if (ns < domainMin) {
+    ne += domainMin - ns
+    ns = domainMin
+  }
+  if (ne > domainMax) {
+    ns -= ne - domainMax
+    ne = domainMax
+  }
+  state.viewStart = Math.max(domainMin, ns)
+  state.viewEnd = Math.min(domainMax, ne)
+  void fetchFrame(true)
+}
+
+$('btnZoomIn').addEventListener('click', () => zoomBy(0.4))
+$('btnZoomOut').addEventListener('click', () => zoomBy(2.4))
+$('btnZoomReset').addEventListener('click', () => {
+  state.clock = 'physical'
+  state.viewStart = CONTINUOUS_START
+  state.viewEnd = TRADING_END
+  state.focusOrderId = null
+  state.pinnedEventIdx = null
+  state.pinnedCoord = null
+  stage.setPinned(null)
+  document.querySelectorAll<HTMLButtonElement>('[data-regime]').forEach((b) =>
+    b.classList.toggle('active', b.dataset.regime === 'continuous'),
+  )
+  syncButtonGroups()
+  void fetchFrame(true)
+})
+
+// Stage Pointer Navigation (Wheel zoom, Drag pan, Click pin/inspect, Double-click 6x zoom)
+function wireStageInteraction(stageEl: HTMLElement, isMain: boolean) {
+  let drag: { x: number; start: number; end: number; moved: boolean } | null = null
+
+  stageEl.addEventListener(
+    'wheel',
+    (e) => {
+      if (!state.frame || state.frame.empty || e.deltaY === 0) return
+      e.preventDefault()
+      const factor = Math.exp(Math.max(-0.85, Math.min(0.85, e.deltaY * (e.deltaMode ? 0.05 : 0.004))))
+      zoomBy(factor, stage.coordFromClientX(e.clientX))
+    },
+    { passive: false },
+  )
+
+  stageEl.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || !state.frame || state.frame.empty) return
+    stageEl.setPointerCapture(e.pointerId)
+    drag = { x: e.clientX, start: state.frame.range.start, end: state.frame.range.end, moved: false }
+  })
+
+  stageEl.addEventListener('pointermove', (e) => {
+    const f = state.frame
+    if (!f || f.empty) return
+    if (drag) {
+      const dx = drag.x - e.clientX
+      if (!drag.moved && Math.abs(dx) < 4) return
+      drag.moved = true
+      const span = drag.end - drag.start
+      const shift = (dx / stage.plotWidth()) * span
+      const { domainMin, domainMax } = f.range
+      let ns = drag.start + shift
+      let ne = drag.end + shift
+      if (ns < domainMin) {
+        ne += domainMin - ns
+        ns = domainMin
+      }
+      if (ne > domainMax) {
+        ns -= ne - domainMax
+        ne = domainMax
+      }
+      state.viewStart = Math.max(domainMin, ns)
+      state.viewEnd = Math.min(domainMax, ne)
+      void fetchFrame(false)
+      return
+    }
+
+    const res = stage.setHoverFromClient(e.clientX, e.clientY, isMain)
+    if (!res) return
+    // Throttled live DOM replay while hovering (0 WebGL redraws!)
+    clearTimeout(hoverBookTimer)
+    hoverBookTimer = window.setTimeout(() => {
+      const cols = f.columns
+      const idx = res.marker ? res.marker.idx : Math.max(0, (cols.endIdxs[res.colIdx] || 1) - 1)
+      const prevIdx = res.colIdx > 0 ? Math.max(0, (cols.endIdxs[res.colIdx - 1] || 1) - 1) : Math.max(0, idx - 20)
+      void fetchBook(idx, prevIdx)
+    }, 35)
+  })
+
+  stageEl.addEventListener('pointerup', (e) => {
+    if (!drag) return
+    const wasClick = !drag.moved
+    drag = null
+    if (!wasClick) {
+      void fetchTape()
+      return
+    }
+    const res = stage.setHoverFromClient(e.clientX, e.clientY, isMain)
+    if (!res || !state.frame) return
+    if (res.marker) {
+      state.pinnedEventIdx = res.marker.idx
+      state.pinnedCoord = res.marker.x
+      stage.setPinned(res.marker.x)
+      void openOrderModal(res.marker.orderId)
+    } else {
+      const cols = state.frame.columns
+      const idx = Math.max(0, (cols.endIdxs[res.colIdx] || 1) - 1)
+      const prevIdx = res.colIdx > 0 ? Math.max(0, (cols.endIdxs[res.colIdx - 1] || 1) - 1) : Math.max(0, idx - 20)
+      state.pinnedEventIdx = idx
+      state.pinnedCoord = res.coord
+      stage.setPinned(res.coord)
+      void fetchBook(idx, prevIdx)
+    }
+  })
+
+  stageEl.addEventListener('pointerleave', () => {
+    stage.clearHover()
+  })
+
+  stageEl.addEventListener('dblclick', (e) => {
+    zoomBy(1 / 6, stage.coordFromClientX(e.clientX))
   })
 }
-canvas.onpointerleave = unhover
-canvas.onpointercancel = () => {
-  pan = null
-  unhover()
+wireStageInteraction($('mainStage'), true)
+wireStageInteraction($('subStage'), false)
+
+// Overview Brush
+const ovBox = $('overviewBox')
+let ovDrag: { x0: number } | null = null
+const ovTimeAt = (clientX: number) => {
+  const r = ovBox.getBoundingClientRect()
+  const frac = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)))
+  return frac * WorkbenchCanvas.FULL_DAY_US
 }
-canvas.onpointerup = (e) => {
-  if (!pan || !e.isPrimary) return
-  const click = !pan.moved
-  pan = null
-  if (!click) return
-  const { left, top } = canvas.getBoundingClientRect(),
-    x = e.clientX - left,
-    y = e.clientY - top
-  const hit = markerAt(x, y)
-  const time = hit < 0 ? timeAt(x) : tape.time[hit]
-  pin(hit < 0 ? after(tape, time) - 1 : hit, time)
-  if (hit >= 0) inspect(hit)
-}
-canvas.ondblclick = (e) => {
-  if (tape && !dialog('trail').open)
-    zoom((range.end - range.start) / 8, timeAt(e.clientX - canvas.getBoundingClientRect().left))
+ovBox.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return
+  ovBox.setPointerCapture(e.pointerId)
+  ovDrag = { x0: ovTimeAt(e.clientX) }
+})
+ovBox.addEventListener('pointermove', (e) => {
+  if (!ovDrag) return
+  const x1 = ovTimeAt(e.clientX)
+  const lo = Math.min(ovDrag.x0, x1)
+  const hi = Math.max(ovDrag.x0, x1)
+  if (hi - lo < 5 * SECOND) return
+  state.clock = 'physical'
+  state.viewStart = lo
+  state.viewEnd = hi
+  syncButtonGroups()
+  void fetchFrame(false)
+})
+ovBox.addEventListener('pointerup', () => {
+  if (ovDrag) {
+    ovDrag = null
+    void fetchTape()
+  }
+})
+
+// DOM Mode & Brick Click -> Real Order Lifecycle!
+$('btnDomL2').addEventListener('click', () => {
+  state.domMode = 'l2'
+  syncButtonGroups()
+  const idx = state.pinnedEventIdx ?? (state.frame ? state.frame.eventRange.stop - 1 : 0)
+  void fetchBook(idx)
+})
+$('btnDomL3').addEventListener('click', () => {
+  state.domMode = 'l3'
+  syncButtonGroups()
+  const idx = state.pinnedEventIdx ?? (state.frame ? state.frame.eventRange.stop - 1 : 0)
+  void fetchBook(idx)
+})
+for (const sideId of ['domAsks', 'domBids']) {
+  $(sideId).addEventListener('click', (e) => {
+    const brick = (e.target as HTMLElement).closest<HTMLElement>('[data-oid]')
+    if (!brick) return
+    const oid = Number(brick.dataset.oid)
+    if (oid > 0) void openOrderModal(oid)
+  })
 }
 
-let brush: { mode: string; x: number; r: WindowRange } | null = null
-const brushTime = (x: number) =>
-  clamp(((x - mini.getBoundingClientRect().left) / mini.clientWidth) * DAY, 0, DAY)
-mini.onpointerdown = (e) => {
-  if (!tape || !e.isPrimary || e.button !== 0) return
-  mini.setPointerCapture(e.pointerId)
-  const x = brushTime(e.clientX),
-    eps = (9 * DAY) / mini.clientWidth
-  const l = range.start,
-    r = range.end
-  const mode =
-    Math.abs(l - x) < eps && x <= (l + r) / 2
-      ? 'left'
-      : Math.abs(r - x) < eps && x > (l + r) / 2
-        ? 'right'
-        : x > l && x < r && r - l < DAY
-          ? 'pan'
-          : 'box'
-  brush = { x, mode, r: range }
+// Order Lifecycle Modal Navigation
+$('orderDialogBody').addEventListener('click', (e) => {
+  const target = (e.target as HTMLElement).closest<HTMLElement>('[data-go-us],[data-trace-span]')
+  if (!target) return
+  $<HTMLDialogElement>('orderDialog').close()
+  if (target.dataset.traceSpan) {
+    const [a, b] = target.dataset.traceSpan.split(':').map(Number)
+    const dur = Math.max(SECOND, b - a)
+    const pad = Math.max(500_000, Math.round(dur * 0.2))
+    state.clock = 'physical'
+    state.viewStart = Math.max(0, a - pad)
+    state.viewEnd = Math.min(TRADING_END, b + pad)
+    state.focusOrderId = Number(target.dataset.traceOid)
+    syncButtonGroups()
+    void fetchFrame(true)
+  } else {
+    const us = Number(target.dataset.goUs)
+    const idx = Number(target.dataset.goIdx)
+    state.clock = 'physical'
+    state.viewStart = Math.max(0, us - SECOND)
+    state.viewEnd = Math.min(TRADING_END, us + SECOND)
+    state.pinnedEventIdx = idx
+    state.pinnedCoord = us
+    stage.setPinned(us)
+    syncButtonGroups()
+    void fetchFrame(true)
+  }
+})
+
+// Alpha Editor & Diagnostics Controls
+function loadTemplateUI(key: string) {
+  const tpl = state.templates[key]
+  if (!tpl) return
+  $<HTMLTextAreaElement>('alphaCode').value = tpl.code.trim()
+  $<HTMLInputElement>('alphaName').value = tpl.name
+  $<HTMLSelectElement>('alphaRender').value = tpl.render
+  $<HTMLInputElement>('alphaThreshold').value = String(tpl.threshold)
+  $<HTMLSelectElement>('alphaSigMode').value = tpl.signalMode
+  $<HTMLSelectElement>('alphaDirection').value = String(tpl.direction)
+  document.querySelectorAll<HTMLButtonElement>('.tpl-btn').forEach((b) => b.classList.toggle('active', b.dataset.tpl === key))
 }
-mini.onpointermove = (e) => {
-  const x = brushTime(e.clientX)
-  if (!brush) {
-    const edge = Math.min(Math.abs(range.start - x), Math.abs(range.end - x)) < (9 * DAY) / mini.clientWidth
-    mini.style.cursor = edge
-      ? 'ew-resize'
-      : range.end - range.start < DAY && range.start < x && x < range.end
-        ? 'grab'
-        : 'crosshair'
+
+document.querySelectorAll<HTMLButtonElement>('.tpl-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    loadTemplateUI(btn.dataset.tpl!)
+  })
+})
+
+$('btnRunAlpha').addEventListener('click', async () => {
+  const s = state.summary
+  if (!s) return
+  const code = $<HTMLTextAreaElement>('alphaCode').value.trim()
+  if (!code) return toast('请输入 Python/NumPy 因子代码')
+  $('alphaStatus').textContent = '正在运行因果沙盒 + 未来函数检测 + 多视野诊断…'
+  try {
+    const meta = await client.evalAlpha(s.sessionId, {
+      code,
+      name: $<HTMLInputElement>('alphaName').value.trim() || '自定义 Alpha',
+      render: $<HTMLSelectElement>('alphaRender').value as 'marker' | 'subchart',
+      threshold: parseFloat($<HTMLInputElement>('alphaThreshold').value) || 2.0,
+      signalMode: $<HTMLSelectElement>('alphaSigMode').value as 'upper' | 'symmetric',
+      direction: parseInt($<HTMLSelectElement>('alphaDirection').value, 10) || 1,
+      focusHorizon: state.diagHorizon,
+      latencyMs: state.diagLatency,
+    })
+    state.summary = await client.getSummary(s.sessionId)
+    renderFactorSelector()
+    // Automatically reveal Alpha Lab tab so QR sees causality & IC immediately!
+    $('tabAlphaLab').click()
+    if (meta.render === 'subchart') {
+      state.subMode = 'alpha'
+      syncButtonGroups()
+      stage.setSubchartMode('alpha')
+    }
+    await fetchFrame(false)
+    $('alphaStatus').textContent = `${meta.causality.passed ? '✓ 因果通过' : '⚠ 检测到未来函数'} · 编译 ${meta.compileMs}ms · 触发 ${meta.triggerCount} 处`
+    toast(meta.causality.passed ? `因子「${meta.name}」诊断完成` : meta.causality.message)
+  } catch (err) {
+    $('alphaStatus').textContent = `编译错误: ${(err as Error).message}`
+    toast(`公式运行失败: ${(err as Error).message}`)
+  }
+})
+
+$('btnSideloadPath').addEventListener('click', async () => {
+  const s = state.summary
+  const path = $<HTMLInputElement>('sideloadPath').value.trim()
+  if (!s || !path) return toast('请输入外部因子 CSV / Parquet 本地路径')
+  setLoading(true, 'DuckDB ASOF JOIN 因果对齐外部因子…')
+  try {
+    const meta = await client.sideloadAlphaPath(s.sessionId, {
+      path,
+      render: $<HTMLSelectElement>('alphaRender').value as 'marker' | 'subchart',
+      threshold: parseFloat($<HTMLInputElement>('alphaThreshold').value) || 2.0,
+      direction: parseInt($<HTMLSelectElement>('alphaDirection').value, 10) || 1,
+    })
+    state.summary = await client.getSummary(s.sessionId)
+    renderFactorSelector()
+    $('tabAlphaLab').click()
+    await fetchFrame(false)
+    toast(`已侧载外部因子「${meta.name}」`)
+  } catch (err) {
+    toast(`侧载失败: ${(err as Error).message}`)
+  } finally {
+    setLoading(false)
+  }
+})
+
+$('btnSideloadFile').addEventListener('click', () => $('sideloadInput').click())
+$('sideloadInput').addEventListener('change', async (e) => {
+  const s = state.summary
+  const file = (e.target as HTMLInputElement).files?.[0]
+  if (!s || !file) return
+  setLoading(true, '上传并 DuckDB ASOF 对齐外部因子…')
+  try {
+    const meta = await client.sideloadAlphaUpload(s.sessionId, file, {
+      render: $<HTMLSelectElement>('alphaRender').value as 'marker' | 'subchart',
+      threshold: parseFloat($<HTMLInputElement>('alphaThreshold').value) || 2.0,
+      direction: parseInt($<HTMLSelectElement>('alphaDirection').value, 10) || 1,
+    })
+    state.summary = await client.getSummary(s.sessionId)
+    renderFactorSelector()
+    $('tabAlphaLab').click()
+    await fetchFrame(false)
+    toast(`已上传外部因子「${meta.name}」`)
+  } catch (err) {
+    toast(`上传失败: ${(err as Error).message}`)
+  } finally {
+    ;(e.target as HTMLInputElement).value = ''
+    setLoading(false)
+  }
+})
+
+$('factorSelect').addEventListener('change', async (e) => {
+  const s = state.summary
+  if (!s) return
+  const fid = (e.target as HTMLSelectElement).value || null
+  await client.activateFactor(s.sessionId, fid)
+  state.summary = await client.getSummary(s.sessionId)
+  renderFactorSelector()
+  void fetchFrame(false)
+})
+
+$('btnDelFactor').addEventListener('click', async () => {
+  const s = state.summary
+  if (!s || !s.activeFactorId) return
+  await client.deleteFactor(s.sessionId, s.activeFactorId)
+  state.summary = await client.getSummary(s.sessionId)
+  renderFactorSelector()
+  void fetchFrame(false)
+})
+
+async function refreshDiagnostics() {
+  const s = state.summary
+  const f = activeFactor()
+  if (!s || !f) return
+  const diag: DiagnosticsPayload = await client.diagnoseFactor(s.sessionId, f.id, state.diagHorizon, state.diagLatency)
+  f.diagnostics = diag
+  renderAlphaLab(f, diag, state.caseTab, $('alphaLabBody'))
+}
+
+$('diagHorizon').addEventListener('change', (e) => {
+  state.diagHorizon = parseInt((e.target as HTMLSelectElement).value, 10) || 30
+  void refreshDiagnostics()
+})
+$('diagLatency').addEventListener('change', (e) => {
+  state.diagLatency = parseInt((e.target as HTMLSelectElement).value, 10) || 0
+  void refreshDiagnostics()
+})
+
+// Alpha Lab interactive delegation: Latency row click, Case Tab switch, Case Jump-to-Scene!
+$('alphaLabBody').addEventListener('click', (e) => {
+  const target = (e.target as HTMLElement).closest<HTMLElement>('[data-latency],[data-case-tab],[data-jump-us]')
+  if (!target) return
+  if (target.dataset.latency !== undefined) {
+    state.diagLatency = parseInt(target.dataset.latency, 10) || 0
+    $<HTMLSelectElement>('diagLatency').value = String(state.diagLatency)
+    void refreshDiagnostics()
     return
   }
-  const { r, mode, x: anchor } = brush
-  if (mode === 'pan') setRange(viewport(r.start + x - anchor, r.end - r.start))
-  else if (mode === 'box') setRange(viewport(Math.min(x, anchor), Math.abs(anchor - x)))
-  else if (mode === 'left') setRange(viewport(Math.min(x, r.end - MINIMUM), r.end - x))
-  else setRange(viewport(r.start, x - r.start))
-}
-mini.onpointerup = (e) => {
-  if (!brush) return
-  const x = brushTime(e.clientX)
-  if (Math.abs(x - brush.x) < (3 * DAY) / mini.clientWidth && brush.mode === 'box') {
-    zoom(Math.min(brush.r.end - brush.r.start, DAY / 8), x)
+  if (target.dataset.caseTab) {
+    state.caseTab = target.dataset.caseTab as 'worstMisses' | 'bestHits' | 'extremes'
+    const f = activeFactor()
+    renderAlphaLab(f, f?.diagnostics ?? null, state.caseTab, $('alphaLabBody'))
+    return
   }
-  brush = null
-}
-mini.onpointercancel = () => {
-  brush = null
-}
+  if (target.dataset.jumpUs) {
+    const ts = Number(target.dataset.jumpUs)
+    const h = state.diagHorizon * SECOND
+    // Frame from [ts - 15s, ts + max(30s, horizon)] so QR sees setup + trigger + outcome!
+    state.clock = 'physical'
+    state.viewStart = Math.max(0, ts - 15 * SECOND)
+    state.viewEnd = Math.min(TRADING_END, ts + Math.max(30 * SECOND, h))
+    state.pinnedCoord = ts
+    stage.setPinned(ts)
+    syncButtonGroups()
+    void fetchFrame(true)
+    // Also fetch exact L3 book at trigger timestamp
+    if (state.summary) {
+      void client.getBook(state.summary.sessionId, { tsUs: ts, l3: state.domMode === 'l3' }).then((bk) => {
+        state.pinnedEventIdx = bk.eventIdx
+        renderDomPanel(bk, state.domMode, {
+          timestamp: $('domTime'),
+          lastPx: $('domLastPx'),
+          spread: $('domSpread'),
+          imb: $('domImb'),
+          bidTotal: $('domBidTot'),
+          askTotal: $('domAskTot'),
+          bidRatioBar: $('domBidRatio'),
+          deepAlert: $('domDeepAlert'),
+          deepTitle: $('domDeepTitle'),
+          deepVal: $('domDeepVal'),
+          alphaReadout: $('domAlphaVal'),
+          asks: $('domAsks'),
+          bids: $('domBids'),
+        })
+      })
+    }
+    $('mainStage').scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  }
+})
 
+// Tape Table Filters, Pagination, Search, Row click
+document.querySelectorAll<HTMLButtonElement>('[data-tfilter]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    state.tapeFilter = btn.dataset.tfilter as TapeFilter
+    state.tapePage = 0
+    document.querySelectorAll('[data-tfilter]').forEach((b) => b.classList.toggle('active', b === btn))
+    void fetchTape()
+  })
+})
+$('btnTapePrev').addEventListener('click', () => {
+  if (state.tapePage > 0) {
+    state.tapePage--
+    void fetchTape()
+  }
+})
+$('btnTapeNext').addEventListener('click', () => {
+  state.tapePage++
+  void fetchTape()
+})
+$('tapeBody').addEventListener('click', (e) => {
+  const row = (e.target as HTMLElement).closest<HTMLElement>('tr[data-oid]')
+  if (!row) return
+  const oid = Number(row.dataset.oid)
+  const idx = Number(row.dataset.evIdx)
+  const ts = Number(row.dataset.evTs)
+  state.pinnedEventIdx = idx
+  state.pinnedCoord = state.clock === 'physical' ? ts : idx
+  stage.setPinned(state.pinnedCoord)
+  void openOrderModal(oid)
+})
+$('tapeSearchForm').addEventListener('submit', (e) => {
+  e.preventDefault()
+  const raw = $<HTMLInputElement>('tapeSearchInput').value.trim()
+  if (!raw) return
+  if (raw.includes(':')) {
+    const m = /^(\d{1,2}):([0-5]\d):([0-5]\d)(?:\.(\d{1,6}))?$/.exec(raw)
+    if (!m) return toast('时间格式应为 HH:MM:SS 或 HH:MM:SS.fff')
+    const wall = (+m[1] * 3600 + +m[2] * 60 + +m[3]) * SECOND + +(m[4] ?? '').padEnd(6, '0')
+    const us = wall < 12 * 3600 * SECOND ? wall - 33300 * SECOND : wall - 38700 * SECOND
+    if (us < 0 || us > TRADING_END) return toast('时间超出 09:15–15:00 交易时段')
+    state.clock = 'physical'
+    state.viewStart = Math.max(0, us - 3 * SECOND)
+    state.viewEnd = Math.min(TRADING_END, us + 3 * SECOND)
+    state.pinnedCoord = us
+    stage.setPinned(us)
+    syncButtonGroups()
+    void fetchFrame(true)
+  } else if (/^\d+$/.test(raw)) {
+    void openOrderModal(Number(raw))
+  } else {
+    toast('请输入委托号或 HH:MM:SS')
+  }
+})
+
+// Keyboard shortcuts
 document.addEventListener('keydown', (e) => {
   if (
-    !tape ||
     e.ctrlKey ||
     e.metaKey ||
     e.altKey ||
     e.target instanceof HTMLInputElement ||
+    e.target instanceof HTMLTextAreaElement ||
+    e.target instanceof HTMLSelectElement ||
     document.querySelector('dialog[open]')
   )
     return
+  if (e.key === '0') $('btnZoomReset').click()
+  if (e.key === '+' || e.key === '=') $('btnZoomIn').click()
+  if (e.key === '-' || e.key === '_') $('btnZoomOut').click()
   if (e.key === 'Escape') {
-    if (!$('choices').hidden) button('switch').click()
-    else if ($('workspace').classList.contains('expanded')) toggleSize()
-    else {
-      selected = null
-      focusIndex = -1
-      draw()
-    }
-  }
-  if (e.key === '0') reset()
-  if (e.key === '-' || e.key === '_') button('out').click()
-  if (e.key === '+' || e.key === '=') button('in').click()
-  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-    e.preventDefault()
-    const current = selected === null ? view.stop - 1 : focusIndex
-    const i = clamp(current + (e.key === 'ArrowLeft' ? -1 : 1), 0, tape.n - 1)
-    if (filter !== 'all') setFilter('all', false)
-    pin(i, tape.time[i])
+    state.focusOrderId = null
+    state.pinnedEventIdx = null
+    state.pinnedCoord = null
+    stage.setPinned(null)
+    void fetchFrame(false)
   }
 })
+
 new ResizeObserver(() => {
-  if (tape) {
-    drawOverview(tape)
-    draw()
+  stage.resize()
+  if (state.summary) stage.drawOverview(state.summary)
+}).observe($('mainStage'))
+
+// Boot sequence
+async function boot() {
+  stage.resize()
+  setLoading(true, '连接本地 Python/DuckDB Bridge 并加载深交所双表示例…')
+  try {
+    await client.health()
+    const tplPayload = await client.getAlphaTemplates()
+    state.templates = tplPayload.templates
+    loadTemplateUI('absorb')
+    const { sessions } = await client.listSessions()
+    if (sessions.length > 0) {
+      await activateSession(await client.getSummary(sessions[0].sessionId))
+    } else {
+      await activateSession(await client.loadDemo('SZSE', 'standard'))
+    }
+  } catch (err) {
+    toast(`无法连接本地 Bridge (127.0.0.1:8765): ${(err as Error).message}。请先运行 npm run dev 或 npm run dev:bridge`)
+  } finally {
+    setLoading(false)
   }
-}).observe($('canvasBox'))
-load(741)
+}
+
+void boot()

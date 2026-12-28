@@ -1,0 +1,543 @@
+"""FastAPI + WebSocket local research bridge server for TickAtlas v2."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+import tempfile
+from typing import Any
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import uvicorn
+
+from .adapters.dual_csv import inspect_csv_headers
+from .adapters.schema import KIND_ADD, KIND_CANCEL, KIND_FILL
+from .alpha.diagnostics import diagnose_factor
+from .alpha.runtime import ALPHA_TEMPLATES
+from .alpha.store import SessionStore
+from .engine.clock import format_session_us
+from .engine.frame import compute_frame
+
+app = FastAPI(title="TickAtlas Python/DuckDB Bridge", version="0.2.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+store = SessionStore()
+ws_clients: dict[str, set[WebSocket]] = {}
+
+
+async def _broadcast(session_id: str, payload: dict[str, Any]) -> None:
+    peers = list(ws_clients.get(session_id, set()))
+    dead: list[WebSocket] = []
+    for ws in peers:
+        try:
+            await ws.send_json(payload)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        ws_clients.get(session_id, set()).discard(ws)
+
+
+# --- Pydantic Request Schemas ---
+class DemoReq(BaseModel):
+    exchange: str = "SZSE"
+    density: str = "standard"
+
+
+class InspectCsvReq(BaseModel):
+    path: str
+
+
+class LoadPathsReq(BaseModel):
+    orderCsv: str
+    tradeCsv: str | None = None
+    exchange: str = "auto"
+    symbol: str | None = None
+    orderColMap: dict[str, str] | None = None
+    tradeColMap: dict[str, str] | None = None
+    priceScale: str | float = "auto"
+    label: str | None = None
+
+
+class AlphaEvalReq(BaseModel):
+    code: str
+    name: str = "自定义 Alpha"
+    factorId: str | None = None
+    render: str = "subchart"
+    threshold: float = 2.0
+    signalMode: str = "upper"
+    direction: int = 1
+    focusHorizon: int = 30
+    latencyMs: int = 0
+
+
+class AlphaPushReq(BaseModel):
+    name: str
+    timestamps: list[Any]
+    values: list[float]
+    signals: list[int] | None = None
+    factorId: str | None = None
+    render: str = "subchart"
+    threshold: float = 2.0
+    signalMode: str = "symmetric"
+    direction: int = 1
+    focusHorizon: int = 30
+    latencyMs: int = 0
+
+
+class AlphaSideloadPathReq(BaseModel):
+    path: str
+    timeCol: str | None = None
+    valueCol: str | None = None
+    signalCol: str | None = None
+    name: str | None = None
+    render: str = "subchart"
+    threshold: float = 2.0
+    signalMode: str = "symmetric"
+    direction: int = 1
+
+
+class FillsPushReq(BaseModel):
+    fills: list[dict[str, Any]]
+
+
+class ActivateFactorReq(BaseModel):
+    factorId: str | None = None
+
+
+# --- Endpoints ---
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {"ok": True, "version": "0.2.0", "engine": "python-duckdb", "sessions": len(store.sessions)}
+
+
+@app.get("/api/sessions")
+def list_sessions() -> dict[str, Any]:
+    return {"sessions": store.list_sessions()}
+
+
+@app.post("/api/sessions/demo")
+def load_demo(req: DemoReq) -> dict[str, Any]:
+    try:
+        sess = store.load_demo(exchange=req.exchange, density=req.density)
+        return sess.summary()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/sessions/inspect-csv")
+def inspect_csv(req: InspectCsvReq) -> dict[str, Any]:
+    try:
+        return inspect_csv_headers(req.path)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/sessions/load-paths")
+def load_paths(req: LoadPathsReq) -> dict[str, Any]:
+    try:
+        if req.tradeCsv:
+            sess = store.load_dual_csv(
+                req.orderCsv,
+                req.tradeCsv,
+                exchange=req.exchange,
+                symbol=req.symbol,
+                order_col_map=req.orderColMap,
+                trade_col_map=req.tradeColMap,
+                price_scale=req.priceScale,
+                label=req.label,
+            )
+        else:
+            sess = store.load_single_mbo(req.orderCsv, symbol=req.symbol, label=req.label)
+        return sess.summary()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/sessions/load-upload")
+async def load_upload(
+    order_file: UploadFile = File(...),
+    trade_file: UploadFile | None = File(None),
+    exchange: str = Form("auto"),
+    symbol: str | None = Form(None),
+) -> dict[str, Any]:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="tickatlas_upload_"))
+    order_path = tmp_dir / (order_file.filename or "orders.csv")
+    order_path.write_bytes(await order_file.read())
+    try:
+        if trade_file is not None:
+            trade_path = tmp_dir / (trade_file.filename or "trades.csv")
+            trade_path.write_bytes(await trade_file.read())
+            sess = store.load_dual_csv(str(order_path), str(trade_path), exchange=exchange, symbol=symbol or None)
+        else:
+            sess = store.load_single_mbo(str(order_path), symbol=symbol or None)
+        return sess.summary()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/sessions/{sid}/summary")
+def session_summary(sid: str) -> dict[str, Any]:
+    try:
+        return store.get(sid).summary()
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/sessions/{sid}/frame")
+def get_frame(
+    sid: str,
+    clock: str = Query("physical"),
+    start: float | None = Query(None),
+    end: float | None = Query(None),
+    agg: str = Query("tw_avg"),
+    max_cols: int = Query(600),
+    focus_order_id: int | None = Query(None),
+    color_max_qty: float | None = Query(None),
+) -> dict[str, Any]:
+    try:
+        sess = store.get(sid)
+        return compute_frame(
+            sess.tape,
+            clock=clock,
+            start=start,
+            end=end,
+            agg=agg,
+            max_cols=max_cols,
+            focus_order_id=focus_order_id,
+            color_scale_max_qty=color_max_qty,
+            alpha_series=sess.active_factor_payload(),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/sessions/{sid}/book")
+def get_book(
+    sid: str,
+    event_idx: int | None = Query(None),
+    ts_us: int | None = Query(None),
+    prev_event_idx: int | None = Query(None),
+    l3: bool = Query(True),
+) -> dict[str, Any]:
+    try:
+        sess = store.get(sid)
+        tape = sess.tape
+        if event_idx is None:
+            if ts_us is not None:
+                event_idx = max(0, tape.after(ts_us) - 1)
+            else:
+                event_idx = max(0, tape.n - 1)
+        if prev_event_idx is None:
+            prev_event_idx = max(0, event_idx - 25)
+        if l3:
+            res = tape.book_l3_at(event_idx, prev_event_idx=prev_event_idx)
+        else:
+            res = tape.book_l3_at(event_idx, prev_event_idx=prev_event_idx, max_bricks_per_level=1)
+        # Attach active Alpha readout at this timestamp
+        if sess.active_factor_id and sess.active_factor_id in sess.factors:
+            f = sess.factors[sess.active_factor_id]
+            sec = min(len(f.values) - 1, max(0, res["tsUs"] // 1_000_000))
+            v = float(f.values[sec])
+            res["alphaReadout"] = {
+                "name": f.name,
+                "value": round(v, 4) if v == v else None,
+                "signal": int(f.signals[sec]),
+            }
+        else:
+            res["alphaReadout"] = None
+        return res
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/sessions/{sid}/events")
+def get_events(
+    sid: str,
+    first: int = Query(0),
+    stop: int | None = Query(None),
+    filter_kind: str = Query("all"),
+    page: int = Query(0),
+    page_size: int = Query(15),
+) -> dict[str, Any]:
+    try:
+        tape = store.get(sid).tape
+        lo = max(0, min(tape.n, first))
+        hi = tape.n if stop is None else max(lo, min(tape.n, stop))
+
+        if filter_kind == "all":
+            total = hi - lo
+            end_i = hi - page * page_size
+            start_i = max(lo, end_i - page_size)
+            idxs = list(range(end_i - 1, start_i - 1, -1))
+        else:
+            if filter_kind == "big_add":
+                arr = tape.big_adds
+                a0 = int(arr.searchsorted(lo, side="left"))
+                a1 = int(arr.searchsorted(hi, side="left"))
+                sub = arr[a0:a1]
+            elif filter_kind == "big_cancel":
+                arr = tape.big_cancels
+                a0 = int(arr.searchsorted(lo, side="left"))
+                a1 = int(arr.searchsorted(hi, side="left"))
+                sub = arr[a0:a1]
+            elif filter_kind == "far_cancel":
+                arr = tape.far_cancels
+                a0 = int(arr.searchsorted(lo, side="left"))
+                a1 = int(arr.searchsorted(hi, side="left"))
+                sub = arr[a0:a1]
+            else:
+                kmap = {"add": KIND_ADD, "fill": KIND_FILL, "cancel": KIND_CANCEL}
+                target_k = kmap.get(filter_kind, KIND_FILL)
+                # Slice fast in numpy
+                local = (tape.kind[lo:hi] == target_k).nonzero()[0] + lo
+                sub = local
+            total = len(sub)
+            end_p = total - page * page_size
+            start_p = max(0, end_p - page_size)
+            idxs = [int(sub[j]) for j in range(end_p - 1, start_p - 1, -1)]
+
+        rows = []
+        for idx in idxs:
+            kd = int(tape.kind[idx])
+            rows.append({
+                "idx": idx,
+                "tsUs": int(tape.ts_us[idx]),
+                "timeStr": format_session_us(int(tape.ts_us[idx]), 6),
+                "orderId": int(tape.order_id[idx]),
+                "buyId": int(tape.buy_id[idx]),
+                "sellId": int(tape.sell_id[idx]),
+                "kind": kd,
+                "kindLabel": ("新增", "成交", "撤单")[kd],
+                "side": int(tape.side[idx]),
+                "aggressor": int(tape.aggressor[idx]),
+                "price": int(tape.tick[idx]) / 100.0,
+                "qty": int(tape.qty[idx]),
+                "left": int(tape.order_left[idx]),
+                "levelQty": max(0, int(tape.level_qty[idx])),
+                "isFarCancel": bool(tape.is_far_cancel[idx]),
+            })
+        return {"total": total, "page": page, "pageSize": page_size, "rows": rows}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/sessions/{sid}/order/{oid}")
+def get_order_lifecycle(sid: str, oid: int) -> dict[str, Any]:
+    try:
+        tape = store.get(sid).tape
+        lc = tape.order_lifecycle(oid)
+        if lc is None:
+            raise HTTPException(status_code=404, detail=f"未找到委托号 {oid}")
+        return lc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/alpha/templates")
+def get_alpha_templates() -> dict[str, Any]:
+    return {
+        "templates": ALPHA_TEMPLATES,
+        "columns": [
+            "mid", "micro_price", "spread", "vwap", "twap",
+            "bid1_qty", "ask1_qty", "bid5_qty", "ask5_qty", "bid10_qty", "ask10_qty",
+            "buy_vol", "sell_vol", "total_vol", "cvd",
+            "add_bid_vol", "add_ask_vol", "cancel_bid_vol", "cancel_ask_vol", "cancel_vol",
+            "ofi_1", "ofi_5", "depth_imb_1", "depth_imb_5", "depth_imb_10",
+            "absorb_ratio", "far_cancel_ask", "far_cancel_bid",
+        ],
+        "ops": [
+            "ops.rolling_sum(x, w)", "ops.rolling_mean(x, w)", "ops.rolling_std(x, w)",
+            "ops.rolling_max(x, w)", "ops.rolling_min(x, w)", "ops.diff(x, lag)",
+            "ops.shift(x, lag>=0)", "ops.ema(x, span)", "ops.zscore(x, w)", "ops.where(c, a, b)",
+            "ops.log1p(x)", "ops.clip(x, lo, hi)",
+        ],
+    }
+
+
+@app.post("/api/sessions/{sid}/alpha/eval")
+async def eval_alpha(sid: str, req: AlphaEvalReq) -> dict[str, Any]:
+    try:
+        rec = store.eval_formula(
+            sid,
+            code=req.code,
+            name=req.name,
+            factor_id=req.factorId,
+            render=req.render,
+            threshold=req.threshold,
+            signal_mode=req.signalMode,
+            direction=req.direction,
+            focus_horizon=req.focusHorizon,
+            latency_ms=req.latencyMs,
+        )
+        meta = rec.to_meta()
+        await _broadcast(sid, {"type": "factor_updated", "factor": meta, "activeFactorId": rec.id})
+        return meta
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/sessions/{sid}/alpha/push")
+async def push_alpha(sid: str, req: AlphaPushReq) -> dict[str, Any]:
+    try:
+        rec = store.register_external_factor(
+            sid,
+            name=req.name,
+            timestamps=req.timestamps,
+            values=req.values,
+            signals=req.signals,
+            factor_id=req.factorId,
+            render=req.render,
+            threshold=req.threshold,
+            signal_mode=req.signalMode,
+            direction=req.direction,
+            provenance="python_sdk",
+            focus_horizon=req.focusHorizon,
+            latency_ms=req.latencyMs,
+        )
+        meta = rec.to_meta()
+        await _broadcast(sid, {"type": "factor_updated", "factor": meta, "activeFactorId": rec.id})
+        return meta
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/sessions/{sid}/alpha/sideload-path")
+async def sideload_alpha_path(sid: str, req: AlphaSideloadPathReq) -> dict[str, Any]:
+    try:
+        rec = store.sideload_factor_file(
+            sid,
+            file_path=req.path,
+            time_col=req.timeCol,
+            value_col=req.valueCol,
+            signal_col=req.signalCol,
+            name=req.name,
+            render=req.render,
+            threshold=req.threshold,
+            signal_mode=req.signalMode,
+            direction=req.direction,
+        )
+        meta = rec.to_meta()
+        await _broadcast(sid, {"type": "factor_updated", "factor": meta, "activeFactorId": rec.id})
+        return meta
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/sessions/{sid}/alpha/sideload-upload")
+async def sideload_alpha_upload(
+    sid: str,
+    file: UploadFile = File(...),
+    name: str | None = Form(None),
+    render: str = Form("subchart"),
+    threshold: float = Form(2.0),
+    direction: int = Form(1),
+) -> dict[str, Any]:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="tickatlas_factor_"))
+    p = tmp_dir / (file.filename or "factor.csv")
+    p.write_bytes(await file.read())
+    try:
+        rec = store.sideload_factor_file(
+            sid,
+            file_path=str(p),
+            name=name or None,
+            render=render,
+            threshold=threshold,
+            direction=direction,
+        )
+        meta = rec.to_meta()
+        await _broadcast(sid, {"type": "factor_updated", "factor": meta, "activeFactorId": rec.id})
+        return meta
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/sessions/{sid}/alpha/activate")
+async def activate_factor(sid: str, req: ActivateFactorReq) -> dict[str, Any]:
+    try:
+        sess = store.get(sid)
+        if req.factorId and req.factorId not in sess.factors:
+            raise HTTPException(status_code=404, detail="因子不存在")
+        sess.active_factor_id = req.factorId
+        await _broadcast(sid, {"type": "active_factor_changed", "activeFactorId": req.factorId})
+        return {"activeFactorId": sess.active_factor_id}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/sessions/{sid}/alpha/{fid}/diagnose")
+def diagnose_alpha(
+    sid: str,
+    fid: str,
+    focus_horizon: int = Query(30),
+    latency_ms: int = Query(0),
+    direction: int | None = Query(None),
+) -> dict[str, Any]:
+    try:
+        sess = store.get(sid)
+        if fid not in sess.factors:
+            raise HTTPException(status_code=404, detail="因子不存在")
+        rec = sess.factors[fid]
+        d = rec.direction if direction is None else direction
+        diag = diagnose_factor(
+            sess.tape,
+            rec.values,
+            rec.signals,
+            focus_horizon=focus_horizon,
+            latency_ms=latency_ms,
+            direction=d,
+        )
+        rec.diagnostics = diag
+        return diag
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.delete("/api/sessions/{sid}/alpha/{fid}")
+async def delete_alpha(sid: str, fid: str) -> dict[str, Any]:
+    try:
+        sess = store.get(sid)
+        sess.factors.pop(fid, None)
+        if sess.active_factor_id == fid:
+            sess.active_factor_id = next(iter(sess.factors), None)
+        await _broadcast(sid, {"type": "active_factor_changed", "activeFactorId": sess.active_factor_id})
+        return {"ok": True, "activeFactorId": sess.active_factor_id}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/sessions/{sid}/fills/push")
+async def push_fills(sid: str, req: FillsPushReq) -> dict[str, Any]:
+    try:
+        fills = store.push_fills(sid, req.fills)
+        await _broadcast(sid, {"type": "fills_updated", "fills": fills[:500]})
+        return {"count": len(fills), "fills": fills[:500]}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.websocket("/ws/{sid}")
+async def ws_session(websocket: WebSocket, sid: str) -> None:
+    await websocket.accept()
+    ws_clients.setdefault(sid, set()).add(websocket)
+    try:
+        while True:
+            # Keepalive / optional ping
+            _ = await asyncio.wait_for(websocket.receive_text(), timeout=60.0)
+    except (WebSocketDisconnect, asyncio.TimeoutError, Exception):
+        ws_clients.get(sid, set()).discard(websocket)
+
+
+def main() -> None:
+    uvicorn.run("tickatlas_bridge.server:app", host="127.0.0.1", port=8765, reload=False)
+
+
+if __name__ == "__main__":
+    main()

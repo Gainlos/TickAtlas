@@ -1,0 +1,1086 @@
+import type { ExecutionFill, FrameMarker, FramePayload, SessionSummary, SubchartMode } from '../protocol/types.ts'
+import { HeatmapRenderer } from './gl_heatmap.ts'
+
+export interface LayerToggles {
+  heatmap: boolean
+  bid: boolean
+  ask: boolean
+  m4: boolean
+  vwap: boolean
+  markers: boolean
+  alpha: boolean
+}
+
+export interface TelemetrySnapshot {
+  state: 'idle' | 'gl_full' | 'gl_only' | 'hud_only'
+  fps: number | null
+  frameMs: number
+  glMs: number
+  hudMs: number
+  glDraws: number
+  glSkips: number
+  visibleEvents: number
+  texW: number
+  texH: number
+  vramKB: number
+  backend: string
+}
+
+const PAD = { left: 10, right: 66, top: 26, bottom: 44 }
+const HALF_SESSION_US = 8100 * 1_000_000
+const FULL_DAY_US = 15300 * 1_000_000
+const FONT_MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+
+export function formatSessionUs(us: number, decimals = 0, closing = false): string {
+  const t = Math.max(0, Math.min(15305 * 1_000_000, Math.round(us)))
+  const offset = t < HALF_SESSION_US || (t === HALF_SESSION_US && closing) ? 33300 : 38700
+  const sec = Math.floor(t / 1_000_000) + offset
+  const rem = t % 1_000_000
+  const hh = String(Math.floor(sec / 3600)).padStart(2, '0')
+  const mm = String(Math.floor((sec % 3600) / 60)).padStart(2, '0')
+  const ss = String(sec % 60).padStart(2, '0')
+  const base = `${hh}:${mm}:${ss}`
+  if (decimals <= 0) return base
+  return `${base}.${String(rem).padStart(6, '0').slice(0, decimals)}`
+}
+
+export class WorkbenchCanvas {
+  readonly heatmap: HeatmapRenderer
+  private mainStage: HTMLElement
+  private subStage: HTMLElement
+  private glCanvas: HTMLCanvasElement
+  private overlayCanvas: HTMLCanvasElement
+  private hudCanvas: HTMLCanvasElement
+  private subCanvas: HTMLCanvasElement
+  private subHudCanvas: HTMLCanvasElement
+  private overviewCanvas: HTMLCanvasElement
+  private tipEl: HTMLElement
+
+  private frame: FramePayload | null = null
+  private fills: ExecutionFill[] = []
+  private focusOrderId: number | null = null
+  private subMode: SubchartMode = 'cvd'
+  private gamma = 1.1
+  private layers: LayerToggles = {
+    heatmap: true,
+    bid: true,
+    ask: true,
+    m4: true,
+    vwap: true,
+    markers: true,
+    alpha: true,
+  }
+
+  private hoverColIdx = -1
+  private hoverPrice = 0
+  private hoverX = 0
+  private hoverY = 0
+  private isHovering = false
+  private pinnedCoord: number | null = null
+  private renderedMarkers: { x: number; y: number; r: number; marker: FrameMarker }[] = []
+
+  // Three-tier dirty flags + rAF coalescing + IDLE sleep
+  private dirty = { gl: false, data: false, hover: false }
+  private rafId = 0
+  private idleTimer = 0
+  private glDraws = 0
+  private glSkips = 0
+  private lastGlMs = 0
+  private lastHudMs = 0
+  private lastFrameMs = 0
+  private frameTs: number[] = []
+  private onTelemetry?: (snap: TelemetrySnapshot) => void
+
+  constructor(els: {
+    mainStage: HTMLElement
+    subStage: HTMLElement
+    glCanvas: HTMLCanvasElement
+    overlayCanvas: HTMLCanvasElement
+    hudCanvas: HTMLCanvasElement
+    subCanvas: HTMLCanvasElement
+    subHudCanvas: HTMLCanvasElement
+    overviewCanvas: HTMLCanvasElement
+    tipEl: HTMLElement
+    onTelemetry?: (snap: TelemetrySnapshot) => void
+  }) {
+    this.mainStage = els.mainStage
+    this.subStage = els.subStage
+    this.glCanvas = els.glCanvas
+    this.overlayCanvas = els.overlayCanvas
+    this.hudCanvas = els.hudCanvas
+    this.subCanvas = els.subCanvas
+    this.subHudCanvas = els.subHudCanvas
+    this.overviewCanvas = els.overviewCanvas
+    this.tipEl = els.tipEl
+    this.onTelemetry = els.onTelemetry
+    this.heatmap = new HeatmapRenderer(this.glCanvas)
+  }
+
+  get currentFrame(): FramePayload | null {
+    return this.frame
+  }
+
+  setFrame(frame: FramePayload, fills: ExecutionFill[], focusOrderId: number | null): void {
+    this.frame = frame
+    this.fills = fills
+    this.focusOrderId = focusOrderId
+    if (!frame.empty) {
+      this.heatmap.upload(frame.heatmap.width, frame.heatmap.height, frame.heatmap.data)
+    }
+    this.schedule(true, true, true)
+  }
+
+  setGamma(g: number): void {
+    this.gamma = g
+    // Only GL layer dirty: zero data redraw, zero texture re-upload!
+    this.schedule(true, false, false)
+  }
+
+  setLayers(next: Partial<LayerToggles>): void {
+    const glChanged =
+      (next.heatmap !== undefined && next.heatmap !== this.layers.heatmap) ||
+      (next.bid !== undefined && next.bid !== this.layers.bid) ||
+      (next.ask !== undefined && next.ask !== this.layers.ask)
+    Object.assign(this.layers, next)
+    this.schedule(glChanged, true, false)
+  }
+
+  setSubchartMode(mode: SubchartMode): void {
+    this.subMode = mode
+    this.schedule(false, true, true)
+  }
+
+  setPinned(coord: number | null): void {
+    this.pinnedCoord = coord
+    this.schedule(false, false, true)
+  }
+
+  setHoverFromClient(clientX: number, clientY: number, isMain: boolean): { colIdx: number; coord: number; marker: FrameMarker | null } | null {
+    if (!this.frame || this.frame.empty) return null
+    const stage = isMain ? this.mainStage : this.subStage
+    const rect = stage.getBoundingClientRect()
+    const plotW = Math.max(1, rect.width - PAD.left - PAD.right)
+    const plotH = Math.max(1, rect.height - PAD.top - PAD.bottom)
+    const x = clientX - rect.left
+    const y = clientY - rect.top
+    const relX = Math.max(0, Math.min(1, (x - PAD.left) / plotW))
+    const { start, end } = this.frame.range
+    const coord = start + relX * (end - start)
+
+    // Find column index cleanly
+    const nCols = this.frame.columns.starts.length
+    const colIdx = Math.max(0, Math.min(nCols - 1, Math.floor(relX * nCols)))
+    this.hoverColIdx = colIdx
+    this.hoverX = x
+    this.hoverY = y
+    this.isHovering = true
+
+    let hitMarker: FrameMarker | null = null
+    if (isMain) {
+      const relY = Math.max(0, Math.min(1, (y - PAD.top) / plotH))
+      const { low, high } = this.frame.priceBounds
+      this.hoverPrice = high - relY * (high - low)
+      hitMarker = this.markerAt(x, y)
+    } else {
+      this.hoverPrice = this.frame.columns.mid[colIdx] || this.frame.columns.m4Close[colIdx] || 0
+    }
+
+    // Only HUD dirty: WebGL heatmap skipped (0.00 ms)!
+    this.schedule(false, false, true)
+    return { colIdx, coord, marker: hitMarker }
+  }
+
+  clearHover(): void {
+    this.isHovering = false
+    this.tipEl.hidden = true
+    this.schedule(false, false, true)
+  }
+
+  markerAt(x: number, y: number): FrameMarker | null {
+    let bestD = Infinity
+    let found: FrameMarker | null = null
+    for (const item of this.renderedMarkers) {
+      const dx = item.x - x
+      const dy = item.y - y
+      const d2 = dx * dx + dy * dy
+      const rad = item.r + 5
+      if (d2 < bestD && d2 <= rad * rad) {
+        bestD = d2
+        found = item.marker
+      }
+    }
+    return found
+  }
+
+  plotWidth(): number {
+    return Math.max(1, this.mainStage.clientWidth - PAD.left - PAD.right)
+  }
+
+  coordFromClientX(clientX: number): number {
+    if (!this.frame) return 0
+    const rect = this.mainStage.getBoundingClientRect()
+    const plotW = Math.max(1, rect.width - PAD.left - PAD.right)
+    const relX = Math.max(0, Math.min(1, (clientX - rect.left - PAD.left) / plotW))
+    return this.frame.range.start + relX * (this.frame.range.end - this.frame.range.start)
+  }
+
+  resize(): void {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const w = Math.max(320, this.mainStage.clientWidth)
+    const h = Math.max(260, this.mainStage.clientHeight)
+    for (const c of [this.glCanvas, this.overlayCanvas, this.hudCanvas]) {
+      c.width = Math.round(w * dpr)
+      c.height = Math.round(h * dpr)
+    }
+    const sw = Math.max(320, this.subStage.clientWidth)
+    const sh = Math.max(100, this.subStage.clientHeight)
+    for (const c of [this.subCanvas, this.subHudCanvas]) {
+      c.width = Math.round(sw * dpr)
+      c.height = Math.round(sh * dpr)
+    }
+    this.schedule(true, true, true)
+  }
+
+  drawOverview(summary: SessionSummary): void {
+    const c = this.overviewCanvas
+    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const w = Math.max(200, c.clientWidth)
+    const h = Math.max(36, c.clientHeight)
+    c.width = Math.round(w * dpr)
+    c.height = Math.round(h * dpr)
+    const ctx = c.getContext('2d')
+    if (!ctx) return
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, w, h)
+
+    const prices = summary.overview.prices
+    const far = summary.overview.farCancels
+    let minP = Infinity
+    let maxP = -Infinity
+    for (const p of prices) {
+      if (p > 0) {
+        if (p < minP) minP = p
+        if (p > maxP) maxP = p
+      }
+    }
+    if (!Number.isFinite(minP)) return
+    const spanP = Math.max(0.01, maxP - minP)
+
+    // Pre-open call auction shading (09:15 - 09:30)
+    const contX = (900 / 15300) * w
+    ctx.fillStyle = 'rgba(245, 158, 11, 0.08)'
+    ctx.fillRect(0, 0, contX, h)
+
+    // Far-depth pull vertical highlights on overview
+    for (let i = 0; i < far.length; i++) {
+      if (far[i] > 3000) {
+        const x = (i / Math.max(1, far.length - 1)) * w
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.45)'
+        ctx.fillRect(x - 1, 0, 2.5, h)
+      }
+    }
+
+    // Price curve + gradient fill
+    ctx.beginPath()
+    for (let i = 0; i < prices.length; i++) {
+      const x = (i / Math.max(1, prices.length - 1)) * w
+      const p = prices[i] || minP
+      const y = h - 5 - ((p - minP) / spanP) * (h - 10)
+      if (i === 0) ctx.moveTo(x, y)
+      else ctx.lineTo(x, y)
+    }
+    ctx.lineWidth = 1.3
+    ctx.strokeStyle = '#60a5fa'
+    ctx.stroke()
+    ctx.lineTo(w, h)
+    ctx.lineTo(0, h)
+    ctx.closePath()
+    ctx.fillStyle = 'rgba(59, 130, 246, 0.16)'
+    ctx.fill()
+
+    // Lunch break divider (11:30 / 13:00 at 8100 / 15300)
+    const noonX = (8100 / 15300) * w
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)'
+    ctx.setLineDash([2, 3])
+    ctx.beginPath()
+    ctx.moveTo(noonX, 0)
+    ctx.lineTo(noonX, h)
+    ctx.stroke()
+    ctx.setLineDash([])
+  }
+
+  private schedule(gl: boolean, data: boolean, hover: boolean): void {
+    if (gl) this.dirty.gl = true
+    if (data) this.dirty.data = true
+    if (hover) this.dirty.hover = true
+    if (!this.rafId) {
+      this.rafId = requestAnimationFrame(() => this.flush())
+    }
+  }
+
+  private flush(): void {
+    this.rafId = 0
+    const t0 = performance.now()
+    const needGL = this.dirty.gl
+    const needData = this.dirty.data
+    const needHover = this.dirty.hover
+    this.dirty.gl = false
+    this.dirty.data = false
+    this.dirty.hover = false
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const w = this.mainStage.clientWidth || 640
+    const h = this.mainStage.clientHeight || 380
+    const plotRect = {
+      left: PAD.left,
+      top: PAD.top,
+      width: Math.max(1, w - PAD.left - PAD.right),
+      height: Math.max(1, h - PAD.top - PAD.bottom),
+    }
+
+    if (needGL) {
+      const tGl = performance.now()
+      this.heatmap.render({
+        width: w,
+        height: h,
+        dpr,
+        plotRect,
+        gamma: this.gamma,
+        showHeatmap: this.layers.heatmap,
+        showBid: this.layers.bid,
+        showAsk: this.layers.ask,
+      })
+      this.lastGlMs = performance.now() - tGl
+      this.glDraws++
+    } else if (needHover) {
+      this.glSkips++
+    }
+
+    if (needData) {
+      this.drawOverlay(w, h, dpr, plotRect)
+      this.drawSubchart(dpr)
+    }
+
+    if (needHover || needData) {
+      const tHud = performance.now()
+      this.drawHud(w, h, dpr, plotRect)
+      this.lastHudMs = performance.now() - tHud
+    }
+
+    this.lastFrameMs = performance.now() - t0
+    this.emitTelemetry(needGL, needData, needHover)
+  }
+
+  private emitTelemetry(ranGL: boolean, ranData: boolean, ranHover: boolean): void {
+    if (!this.onTelemetry) return
+    const now = performance.now()
+    this.frameTs.push(now)
+    while (this.frameTs.length && now - this.frameTs[0] > 1000) this.frameTs.shift()
+    const [texW, texH] = this.heatmap.textureDims
+    const snap: TelemetrySnapshot = {
+      state: ranGL ? (ranData ? 'gl_full' : 'gl_only') : ranHover ? 'hud_only' : 'idle',
+      fps: this.frameTs.length,
+      frameMs: this.lastFrameMs,
+      glMs: ranGL ? this.lastGlMs : 0,
+      hudMs: this.lastHudMs,
+      glDraws: this.glDraws,
+      glSkips: this.glSkips,
+      visibleEvents: this.frame?.eventRange.visible ?? 0,
+      texW,
+      texH,
+      vramKB: Math.round(this.heatmap.vramBytes / 1024),
+      backend: this.heatmap.backend,
+    }
+    this.onTelemetry(snap)
+    clearTimeout(this.idleTimer)
+    this.idleTimer = window.setTimeout(() => {
+      this.onTelemetry?.({ ...snap, state: 'idle', fps: null, glMs: 0 })
+    }, 450)
+  }
+
+  private drawOverlay(
+    w: number,
+    h: number,
+    dpr: number,
+    plot: { left: number; top: number; width: number; height: number },
+  ): void {
+    const ctx = this.overlayCanvas.getContext('2d')
+    if (!ctx) return
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, w, h)
+    this.renderedMarkers = []
+
+    const f = this.frame
+    if (!f || f.empty) return
+
+    const { start, end } = f.range
+    const span = Math.max(1e-6, end - start)
+    const { low, high } = f.priceBounds
+    const pSpan = Math.max(0.01, high - low)
+    const xOf = (c: number) => plot.left + ((c - start) / span) * plot.width
+    const yOf = (p: number) => plot.top + plot.height - ((p - low) / pSpan) * plot.height
+
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(plot.left, plot.top, plot.width, plot.height)
+    ctx.clip()
+
+    // 1. Price horizontal grid
+    const pxPerTick = plot.height / Math.max(1, f.priceBounds.highTick - f.priceBounds.lowTick)
+    const rawTickStep = Math.max(1, Math.ceil(36 / Math.max(0.5, pxPerTick)))
+    const mag = 10 ** Math.floor(Math.log10(rawTickStep))
+    const tickStep = ([1, 2, 5, 10].find((k) => k * mag >= rawTickStep) ?? 10) * mag
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.11)'
+    ctx.lineWidth = 0.75
+    for (let tk = Math.ceil(f.priceBounds.lowTick / tickStep) * tickStep; tk <= f.priceBounds.highTick; tk += tickStep) {
+      const y = Math.round(yOf(tk / 100)) + 0.5
+      ctx.beginPath()
+      ctx.moveTo(plot.left, y)
+      ctx.lineTo(plot.left + plot.width, y)
+      ctx.stroke()
+    }
+
+    // Lunch break divider when in physical clock
+    if (f.clock === 'physical' && start < HALF_SESSION_US && end > HALF_SESSION_US) {
+      const nx = Math.round(xOf(HALF_SESSION_US)) + 0.5
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.42)'
+      ctx.setLineDash([4, 4])
+      ctx.beginPath()
+      ctx.moveTo(nx, plot.top)
+      ctx.lineTo(nx, plot.top + plot.height)
+      ctx.stroke()
+      ctx.setLineDash([])
+    }
+
+    const cols = f.columns
+    const nCols = cols.starts.length
+
+    // 2. Genuine M4 Price Extremum Band (High-Low Wick + Close/Mid Trajectory)
+    if (this.layers.m4 && nCols > 0) {
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.28)'
+      ctx.lineWidth = Math.max(1, Math.min(3, (plot.width / nCols) * 0.45))
+      for (let i = 0; i < nCols; i++) {
+        const hi = cols.m4High[i]
+        const lo = cols.m4Low[i]
+        if (hi > lo && hi > 0 && lo > 0) {
+          const cx = xOf((cols.starts[i] + cols.ends[i]) * 0.5)
+          ctx.beginPath()
+          ctx.moveTo(cx, yOf(hi))
+          ctx.lineTo(cx, yOf(lo))
+          ctx.stroke()
+        }
+      }
+
+      // Best Bid & Best Ask boundary lines
+      for (const [arr, color, show] of [
+        [cols.bestBid, 'rgba(255, 101, 124, 0.8)', this.layers.bid],
+        [cols.bestAsk, 'rgba(47, 209, 174, 0.8)', this.layers.ask],
+      ] as const) {
+        if (!show) continue
+        ctx.strokeStyle = color
+        ctx.lineWidth = 1.0
+        ctx.beginPath()
+        let gap = true
+        for (let i = 0; i < nCols; i++) {
+          const v = arr[i]
+          if (!v || v <= 0) {
+            gap = true
+            continue
+          }
+          const x0 = xOf(cols.starts[i])
+          const x1 = xOf(cols.ends[i])
+          const y = yOf(v)
+          if (gap) ctx.moveTo(x0, y)
+          else ctx.lineTo(x0, y)
+          ctx.lineTo(x1, y)
+          gap = false
+        }
+        ctx.stroke()
+      }
+
+      // Mid / M4 Close trajectory
+      ctx.strokeStyle = 'rgba(241, 245, 249, 0.92)'
+      ctx.lineWidth = 1.35
+      ctx.beginPath()
+      let gap = true
+      for (let i = 0; i < nCols; i++) {
+        const v = cols.m4Close[i] || cols.mid[i]
+        if (!v || v <= 0) {
+          gap = true
+          continue
+        }
+        const cx = xOf((cols.starts[i] + cols.ends[i]) * 0.5)
+        if (gap) ctx.moveTo(cx, yOf(v))
+        else ctx.lineTo(cx, yOf(v))
+        gap = false
+      }
+      ctx.stroke()
+    }
+
+    // 3. VWAP & TWAP Reference Lines
+    if (this.layers.vwap && nCols > 0) {
+      ctx.strokeStyle = '#fbbf24'
+      ctx.lineWidth = 1.5
+      ctx.setLineDash([5, 3])
+      ctx.beginPath()
+      let gap = true
+      for (let i = 0; i < nCols; i++) {
+        const v = cols.vwap[i]
+        if (!v || !Number.isFinite(v)) {
+          gap = true
+          continue
+        }
+        const cx = xOf((cols.starts[i] + cols.ends[i]) * 0.5)
+        if (gap) ctx.moveTo(cx, yOf(v))
+        else ctx.lineTo(cx, yOf(v))
+        gap = false
+      }
+      ctx.stroke()
+      ctx.setLineDash([])
+    }
+
+    // 4. Foreground Discrete Events (Trades, Cancels, Big Adds, Focus Order Lifeline)
+    if (this.layers.markers) {
+      const focusedPts: { x: number; y: number; r: number }[] = []
+      for (const m of f.markers) {
+        const x = xOf(m.x)
+        const y = yOf(m.price)
+        if (x < plot.left - 10 || x > plot.left + plot.width + 10) continue
+        const isFocus = this.focusOrderId !== null && m.orderId === this.focusOrderId
+        const r =
+          m.kind === 1
+            ? Math.max(2.6, Math.min(10, 1.8 + Math.sqrt(m.qty) * 0.14))
+            : m.kind === 2
+              ? Math.max(3.5, Math.min(9.5, 2.5 + Math.sqrt(m.qty) * 0.08))
+              : Math.max(3.2, Math.min(8, 2.2 + Math.sqrt(m.qty) * 0.05))
+
+        if (m.kind === 1) {
+          // FILL: bubble colored by real aggressor (+1 Buy = red-pink, -1 Sell = teal, 0 Auction = amber)
+          ctx.beginPath()
+          ctx.arc(x, y, r, 0, Math.PI * 2)
+          if (m.aggressor > 0) {
+            ctx.fillStyle = 'rgba(255, 98, 122, 0.68)'
+            ctx.strokeStyle = '#fecdd3'
+          } else if (m.aggressor < 0) {
+            ctx.fillStyle = 'rgba(38, 212, 174, 0.68)'
+            ctx.strokeStyle = '#a7f3d0'
+          } else {
+            ctx.fillStyle = 'rgba(251, 191, 36, 0.72)'
+            ctx.strokeStyle = '#fef3c7'
+          }
+          ctx.lineWidth = 1
+          ctx.fill()
+          ctx.stroke()
+        } else if (m.kind === 2) {
+          // CANCEL: hollow ring + X on major cancels (distinct from solid fills!)
+          const major = m.tag === 'big_cancel' || m.qty >= 5000
+          ctx.beginPath()
+          ctx.arc(x, y, r, 0, Math.PI * 2)
+          ctx.strokeStyle = major ? '#ff3b3b' : m.side > 0 ? '#fda4af' : '#6ee7b7'
+          ctx.lineWidth = major ? 2.1 : 1.2
+          ctx.stroke()
+          if (major) {
+            const cr = r * 0.55
+            ctx.beginPath()
+            ctx.moveTo(x - cr, y - cr)
+            ctx.lineTo(x + cr, y + cr)
+            ctx.moveTo(x + cr, y - cr)
+            ctx.lineTo(x - cr, y + cr)
+            ctx.stroke()
+          }
+        } else {
+          // ADD: directional triangle (big adds or raw mode)
+          const dir = m.side > 0 ? 1 : -1
+          ctx.beginPath()
+          ctx.moveTo(x, y - dir * r)
+          ctx.lineTo(x + r * 0.9, y + dir * r * 0.8)
+          ctx.lineTo(x - r * 0.9, y + dir * r * 0.8)
+          ctx.closePath()
+          ctx.fillStyle = m.tag === 'big_add' ? '#7dd3fc' : m.side > 0 ? '#ff657c' : '#2fd1ae'
+          ctx.strokeStyle = '#0a111d'
+          ctx.lineWidth = 0.9
+          ctx.fill()
+          ctx.stroke()
+        }
+
+        if (isFocus) focusedPts.push({ x, y, r })
+        this.renderedMarkers.push({ x, y, r, marker: m })
+      }
+
+      // Draw Focus Order Lifeline connecting all visible events of the selected order
+      if (focusedPts.length > 0) {
+        ctx.strokeStyle = '#fef08a'
+        ctx.lineWidth = 1.8
+        if (focusedPts.length > 1) {
+          ctx.setLineDash([4, 3])
+          ctx.beginPath()
+          ctx.moveTo(focusedPts[0].x, focusedPts[0].y)
+          for (let i = 1; i < focusedPts.length; i++) ctx.lineTo(focusedPts[i].x, focusedPts[i].y)
+          ctx.stroke()
+          ctx.setLineDash([])
+        }
+        for (const p of focusedPts) {
+          ctx.beginPath()
+          ctx.arc(p.x, p.y, p.r + 3.5, 0, Math.PI * 2)
+          ctx.stroke()
+        }
+      }
+    }
+
+    // 5. Strategy Execution Fills (from Jupyter SDK / backtest sideload)
+    if (this.fills.length > 0 && f.clock === 'physical') {
+      for (const fl of this.fills) {
+        if (fl.tsUs < start || fl.tsUs > end) continue
+        const x = xOf(fl.tsUs)
+        const y = yOf(fl.price)
+        ctx.fillStyle = fl.side > 0 ? '#38bdf8' : '#f472b6'
+        ctx.strokeStyle = '#ffffff'
+        ctx.lineWidth = 1.4
+        ctx.beginPath()
+        ctx.moveTo(x, y - 6.5)
+        ctx.lineTo(x + 6.5, y)
+        ctx.lineTo(x, y + 6.5)
+        ctx.lineTo(x - 6.5, y)
+        ctx.closePath()
+        ctx.fill()
+        ctx.stroke()
+      }
+    }
+
+    // 6. Active Alpha Trigger Markers (when render === 'marker')
+    if (this.layers.alpha && f.alpha && f.alpha.render === 'marker') {
+      const sigs = f.alpha.signals
+      for (let i = 0; i < nCols; i++) {
+        const sg = sigs[i]
+        if (!sg) continue
+        const cx = xOf((cols.starts[i] + cols.ends[i]) * 0.5)
+        const refP = cols.mid[i] || cols.m4Close[i]
+        if (!refP) continue
+        const cy = yOf(refP) + (sg > 0 ? 12 : -12)
+        ctx.fillStyle = sg > 0 ? '#c084fc' : '#f59e0b'
+        ctx.strokeStyle = '#faf5ff'
+        ctx.lineWidth = 1.1
+        ctx.beginPath()
+        ctx.moveTo(cx, cy - 5)
+        ctx.lineTo(cx + 4.5, cy)
+        ctx.lineTo(cx, cy + 5)
+        ctx.lineTo(cx - 4.5, cy)
+        ctx.closePath()
+        ctx.fill()
+        ctx.stroke()
+      }
+    }
+
+    ctx.restore()
+
+    // 7. Top (>Ask10) & Bottom (<Bid10) Far-Depth Net Cancellation Overflow Radar Bands
+    const topBandY = 4
+    const botBandY = plot.top + plot.height + 4
+    const bandH = 16
+
+    ctx.fillStyle = 'rgba(13, 20, 34, 0.94)'
+    ctx.strokeStyle = 'rgba(51, 65, 85, 0.72)'
+    ctx.lineWidth = 1
+    ctx.fillRect(plot.left, topBandY, plot.width, bandH)
+    ctx.strokeRect(plot.left, topBandY, plot.width, bandH)
+    ctx.fillRect(plot.left, botBandY, plot.width, bandH)
+    ctx.strokeRect(plot.left, botBandY, plot.width, bandH)
+
+    ctx.fillStyle = '#94a3b8'
+    ctx.font = `10px ${FONT_MONO}`
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'middle'
+    ctx.fillText('>卖10', plot.left + plot.width + 6, topBandY + bandH / 2)
+    ctx.fillText('<买10', plot.left + plot.width + 6, botBandY + bandH / 2)
+
+    const colW = Math.max(2.5, plot.width / Math.max(1, nCols))
+    for (let i = 0; i < nCols; i++) {
+      const fAsk = cols.farCancelAsk[i]
+      const fBid = cols.farCancelBid[i]
+      const x = xOf(cols.starts[i])
+      const bw = Math.max(2.5, xOf(cols.ends[i]) - x)
+      const dualSync = fAsk >= 4000 && fBid >= 4000
+      if (fAsk > 200) {
+        const hr = Math.min(1, Math.sqrt(fAsk / 12000))
+        ctx.fillStyle = fAsk >= 4000 ? 'rgba(239, 68, 68, 0.92)' : 'rgba(251, 146, 60, 0.78)'
+        ctx.fillRect(x, topBandY + bandH - bandH * hr, Math.min(12, Math.max(bw, colW)), bandH * hr)
+        if (dualSync) {
+          ctx.strokeStyle = '#fde68a'
+          ctx.lineWidth = 1
+          ctx.strokeRect(x, topBandY + 1, Math.min(12, Math.max(bw, colW)), bandH - 2)
+        }
+      }
+      if (fBid > 200) {
+        const hr = Math.min(1, Math.sqrt(fBid / 12000))
+        ctx.fillStyle = fBid >= 4000 ? 'rgba(239, 68, 68, 0.92)' : 'rgba(251, 146, 60, 0.78)'
+        ctx.fillRect(x, botBandY, Math.min(12, Math.max(bw, colW)), bandH * hr)
+        if (dualSync) {
+          ctx.strokeStyle = '#fde68a'
+          ctx.lineWidth = 1
+          ctx.strokeRect(x, botBandY + 1, Math.min(12, Math.max(bw, colW)), bandH - 2)
+        }
+      }
+    }
+
+    // 8. Right Price Axis Labels
+    ctx.strokeStyle = '#1e293b'
+    ctx.lineWidth = 1
+    ctx.beginPath()
+    ctx.moveTo(plot.left + plot.width, plot.top)
+    ctx.lineTo(plot.left + plot.width, plot.top + plot.height)
+    ctx.stroke()
+
+    ctx.fillStyle = '#94a3b8'
+    ctx.font = `11px ${FONT_MONO}`
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'middle'
+    for (let tk = Math.ceil(f.priceBounds.lowTick / tickStep) * tickStep; tk <= f.priceBounds.highTick; tk += tickStep) {
+      const y = yOf(tk / 100)
+      if (y < plot.top + 6 || y > plot.top + plot.height - 6) continue
+      ctx.fillText((tk / 100).toFixed(2), plot.left + plot.width + 6, y)
+    }
+
+    // 9. Bottom Active Clock Axis
+    ctx.fillStyle = '#94a3b8'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'top'
+    const nTicks = Math.max(4, Math.min(8, Math.floor(plot.width / 110)))
+    for (let t = 0; t <= nTicks; t++) {
+      const coord = start + (t / nTicks) * span
+      const x = plot.left + (t / nTicks) * plot.width
+      let lbl = ''
+      if (f.clock === 'physical') {
+        const dec = span <= 10 * 1_000_000 ? 2 : 0
+        lbl = formatSessionUs(coord, dec, t === nTicks && coord === HALF_SESSION_US)
+      } else if (f.clock === 'event') {
+        lbl = `#${Math.round(coord).toLocaleString('en-US')}`
+      } else {
+        lbl = `${Math.round(coord / 1000).toLocaleString('en-US')}k手`
+      }
+      ctx.fillText(lbl, Math.max(plot.left + 32, Math.min(plot.left + plot.width - 32, x)), plot.top + plot.height + 25)
+    }
+  }
+
+  private drawSubchart(dpr: number): void {
+    const ctx = this.subCanvas.getContext('2d')
+    if (!ctx) return
+    const w = this.subStage.clientWidth || 640
+    const h = this.subStage.clientHeight || 126
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, w, h)
+
+    const f = this.frame
+    if (!f || f.empty) return
+    const plotW = Math.max(1, w - PAD.left - PAD.right)
+    const topPad = 10
+    const plotH = Math.max(20, h - 18)
+    const { start, end } = f.range
+    const span = Math.max(1e-6, end - start)
+    const xOf = (c: number) => PAD.left + ((c - start) / span) * plotW
+    const cols = f.columns
+    const nCols = cols.starts.length
+    if (!nCols) return
+
+    const barW = Math.max(1.5, Math.min(9, (plotW / nCols) * 0.72))
+    let labelTop = ''
+    let labelBot = ''
+
+    if (this.subMode === 'cvd') {
+      const base = cols.cvd[0] || 0
+      let minV = 0
+      let maxV = 0
+      let maxVol = 1
+      for (let i = 0; i < nCols; i++) {
+        const rel = cols.cvd[i] - base
+        if (rel < minV) minV = rel
+        if (rel > maxV) maxV = rel
+        const tv = cols.buyVol[i] + cols.sellVol[i]
+        if (tv > maxVol) maxVol = tv
+      }
+      const vSpan = Math.max(10, maxV - minV)
+      const yOf = (v: number) => topPad + plotH - ((v - minV) / vSpan) * (plotH - 8) - 4
+
+      // Volume + cancel spike bars
+      for (let i = 0; i < nCols; i++) {
+        const cx = xOf((cols.starts[i] + cols.ends[i]) * 0.5)
+        const tv = cols.buyVol[i] + cols.sellVol[i]
+        if (tv > 0) {
+          const bh = (tv / maxVol) * (plotH * 0.55)
+          ctx.fillStyle = cols.buyVol[i] >= cols.sellVol[i] ? 'rgba(255, 98, 122, 0.36)' : 'rgba(38, 212, 174, 0.36)'
+          ctx.fillRect(cx - barW / 2, topPad + plotH - bh, barW, bh)
+        }
+        if (cols.cancelVol[i] > maxVol * 1.4 && cols.cancelVol[i] > 2000) {
+          ctx.fillStyle = 'rgba(239, 68, 68, 0.72)'
+          ctx.fillRect(cx - Math.max(1.5, barW * 0.5), topPad + 2, Math.max(3, barW), plotH - 4)
+        }
+      }
+      // Zero line
+      const zy = yOf(0)
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)'
+      ctx.setLineDash([2, 3])
+      ctx.beginPath()
+      ctx.moveTo(PAD.left, zy)
+      ctx.lineTo(PAD.left + plotW, zy)
+      ctx.stroke()
+      ctx.setLineDash([])
+
+      // CVD line
+      ctx.strokeStyle = '#38bdf8'
+      ctx.lineWidth = 1.7
+      ctx.beginPath()
+      for (let i = 0; i < nCols; i++) {
+        const cx = xOf((cols.starts[i] + cols.ends[i]) * 0.5)
+        const y = yOf(cols.cvd[i] - base)
+        if (i === 0) ctx.moveTo(cx, y)
+        else ctx.lineTo(cx, y)
+      }
+      ctx.stroke()
+      labelTop = (maxV >= 0 ? '+' : '') + Math.round(maxV).toLocaleString('en-US')
+      labelBot = (minV >= 0 ? '+' : '') + Math.round(minV).toLocaleString('en-US')
+    } else if (this.subMode === 'ofi') {
+      let maxAbs = 1
+      for (const v of cols.ofi) maxAbs = Math.max(maxAbs, Math.abs(v))
+      const zy = topPad + plotH / 2
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)'
+      ctx.beginPath()
+      ctx.moveTo(PAD.left, zy)
+      ctx.lineTo(PAD.left + plotW, zy)
+      ctx.stroke()
+      for (let i = 0; i < nCols; i++) {
+        const v = cols.ofi[i]
+        const cx = xOf((cols.starts[i] + cols.ends[i]) * 0.5)
+        const bh = (Math.abs(v) / maxAbs) * (plotH * 0.45)
+        ctx.fillStyle = v >= 0 ? 'rgba(255, 98, 122, 0.72)' : 'rgba(38, 212, 174, 0.72)'
+        ctx.fillRect(cx - barW / 2, v >= 0 ? zy - bh : zy, barW, bh)
+      }
+      labelTop = '+' + Math.round(maxAbs).toLocaleString('en-US')
+      labelBot = '-' + Math.round(maxAbs).toLocaleString('en-US')
+    } else if (this.subMode === 'spread') {
+      let maxS = 0.02
+      for (const v of cols.spread) if (v > maxS) maxS = v
+      const yOf = (v: number) => topPad + plotH - (v / maxS) * (plotH - 8) - 4
+      ctx.strokeStyle = '#fbbf24'
+      ctx.lineWidth = 1.5
+      ctx.beginPath()
+      for (let i = 0; i < nCols; i++) {
+        const cx = xOf((cols.starts[i] + cols.ends[i]) * 0.5)
+        const y = yOf(cols.spread[i])
+        if (i === 0) ctx.moveTo(cx, y)
+        else ctx.lineTo(cx, y)
+      }
+      ctx.stroke()
+      labelTop = maxS.toFixed(2)
+      labelBot = '0.00'
+    }
+
+    // Draw Active Alpha Curve on subchart whenever mode === 'alpha' OR active factor targets 'subchart'
+    if (this.layers.alpha && f.alpha && (this.subMode === 'alpha' || f.alpha.render === 'subchart')) {
+      const vals = f.alpha.values
+      let aMin = Infinity
+      let aMax = -Infinity
+      for (const v of vals) {
+        if (v !== null && Number.isFinite(v)) {
+          if (v < aMin) aMin = v
+          if (v > aMax) aMax = v
+        }
+      }
+      if (Number.isFinite(aMin)) {
+        const aSpan = Math.max(1e-5, aMax - aMin)
+        const yOfA = (v: number) => topPad + plotH - ((v - aMin) / aSpan) * (plotH - 12) - 6
+
+        // Threshold dashed line
+        if (f.alpha.threshold >= aMin && f.alpha.threshold <= aMax) {
+          const ty = yOfA(f.alpha.threshold)
+          ctx.strokeStyle = 'rgba(192, 132, 252, 0.45)'
+          ctx.setLineDash([4, 3])
+          ctx.beginPath()
+          ctx.moveTo(PAD.left, ty)
+          ctx.lineTo(PAD.left + plotW, ty)
+          ctx.stroke()
+          ctx.setLineDash([])
+        }
+
+        ctx.strokeStyle = '#c084fc'
+        ctx.lineWidth = this.subMode === 'alpha' ? 2.0 : 1.5
+        ctx.beginPath()
+        let gap = true
+        for (let i = 0; i < nCols; i++) {
+          const v = vals[i]
+          if (v === null || !Number.isFinite(v)) {
+            gap = true
+            continue
+          }
+          const cx = xOf((cols.starts[i] + cols.ends[i]) * 0.5)
+          const y = yOfA(v)
+          if (gap) ctx.moveTo(cx, y)
+          else ctx.lineTo(cx, y)
+          gap = false
+        }
+        ctx.stroke()
+
+        // Highlight triggered points
+        for (let i = 0; i < nCols; i++) {
+          const sg = f.alpha.signals[i]
+          const v = vals[i]
+          if (!sg || v === null) continue
+          const cx = xOf((cols.starts[i] + cols.ends[i]) * 0.5)
+          ctx.fillStyle = sg > 0 ? '#e879f9' : '#f59e0b'
+          ctx.beginPath()
+          ctx.arc(cx, yOfA(v), 2.8, 0, Math.PI * 2)
+          ctx.fill()
+        }
+
+        if (this.subMode === 'alpha') {
+          labelTop = aMax.toFixed(2)
+          labelBot = aMin.toFixed(2)
+        }
+      }
+    }
+
+    ctx.fillStyle = '#94a3b8'
+    ctx.font = `10px ${FONT_MONO}`
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(labelTop, PAD.left + plotW + 6, topPad + 8)
+    ctx.fillText(labelBot, PAD.left + plotW + 6, topPad + plotH - 6)
+  }
+
+  private drawHud(
+    w: number,
+    h: number,
+    dpr: number,
+    plot: { left: number; top: number; width: number; height: number },
+  ): void {
+    const ctx = this.hudCanvas.getContext('2d')
+    const sCtx = this.subHudCanvas.getContext('2d')
+    if (!ctx || !sCtx) return
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, w, h)
+
+    const sw = this.subStage.clientWidth || 640
+    const sh = this.subStage.clientHeight || 126
+    sCtx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    sCtx.clearRect(0, 0, sw, sh)
+
+    const f = this.frame
+    if (!f || f.empty) {
+      this.tipEl.hidden = true
+      return
+    }
+    const { start, end } = f.range
+    const span = Math.max(1e-6, end - start)
+    const { low, high } = f.priceBounds
+    const pSpan = Math.max(0.01, high - low)
+    const xOf = (c: number) => plot.left + ((c - start) / span) * plot.width
+    const yOf = (p: number) => plot.top + plot.height - ((p - low) / pSpan) * plot.height
+
+    // Pinned vertical line
+    if (this.pinnedCoord !== null && this.pinnedCoord >= start && this.pinnedCoord <= end) {
+      const px = xOf(this.pinnedCoord)
+      ctx.strokeStyle = '#60a5fa'
+      ctx.lineWidth = 1.25
+      ctx.beginPath()
+      ctx.moveTo(px, plot.top)
+      ctx.lineTo(px, plot.top + plot.height)
+      ctx.stroke()
+      ctx.fillStyle = '#60a5fa'
+      ctx.fillRect(px - 3, plot.top, 6, 6)
+
+      sCtx.strokeStyle = '#60a5fa'
+      sCtx.lineWidth = 1.1
+      sCtx.beginPath()
+      sCtx.moveTo(px, 8)
+      sCtx.lineTo(px, sh - 8)
+      sCtx.stroke()
+    }
+
+    if (!this.isHovering || this.hoverColIdx < 0 || this.hoverColIdx >= f.columns.starts.length) {
+      this.tipEl.hidden = true
+      return
+    }
+
+    const col = this.hoverColIdx
+    const cx = xOf((f.columns.starts[col] + f.columns.ends[col]) * 0.5)
+    const hy = yOf(this.hoverPrice)
+
+    // Crosshairs
+    ctx.strokeStyle = 'rgba(226, 232, 240, 0.55)'
+    ctx.lineWidth = 1
+    ctx.setLineDash([3, 3])
+    ctx.beginPath()
+    ctx.moveTo(cx, plot.top)
+    ctx.lineTo(cx, plot.top + plot.height)
+    if (hy >= plot.top && hy <= plot.top + plot.height) {
+      ctx.moveTo(plot.left, hy)
+      ctx.lineTo(plot.left + plot.width, hy)
+    }
+    ctx.stroke()
+    ctx.setLineDash([])
+
+    // Right price pill
+    const tagY = Math.max(plot.top + 9, Math.min(plot.top + plot.height - 9, hy))
+    ctx.fillStyle = '#2563eb'
+    ctx.fillRect(plot.left + plot.width + 2, tagY - 9, PAD.right - 4, 18)
+    ctx.fillStyle = '#ffffff'
+    ctx.font = `11px ${FONT_MONO}`
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(this.hoverPrice.toFixed(2), plot.left + plot.width + 6, tagY)
+
+    // Synced subchart crosshair
+    sCtx.strokeStyle = 'rgba(226, 232, 240, 0.55)'
+    sCtx.lineWidth = 1
+    sCtx.setLineDash([3, 3])
+    sCtx.beginPath()
+    sCtx.moveTo(cx, 8)
+    sCtx.lineTo(cx, sh - 8)
+    sCtx.stroke()
+    sCtx.setLineDash([])
+
+    // Trust-Contract Hover Tooltip disclosing real column compression & flow breakdown
+    const meta = f.columns.meta[col]
+    const hit = this.markerAt(this.hoverX, this.hoverY)
+    const rows: [string, string][] = []
+    if (hit) {
+      const kLabel = ['新增', '成交', '撤单'][hit.kind]
+      const agLabel = hit.kind === 1 ? (hit.aggressor > 0 ? '主买' : hit.aggressor < 0 ? '主卖' : '竞价') : hit.side > 0 ? '买盘' : '卖盘'
+      rows.push(
+        [`${agLabel} · ${kLabel}`, `#${hit.orderId}`],
+        ['价格 × 手数', `${hit.price.toFixed(2)} × ${hit.qty.toLocaleString('en-US')}`],
+        ['委托剩余', `${hit.left.toLocaleString('en-US')} 手`],
+      )
+    } else {
+      rows.push(
+        ['区间事件', `${meta.events.toLocaleString('en-US')} 笔`],
+        ['M4 OHLC', `${f.columns.m4Open[col].toFixed(2)} / ${f.columns.m4High[col].toFixed(2)} / ${f.columns.m4Low[col].toFixed(2)} / ${f.columns.m4Close[col].toFixed(2)}`],
+        ['主买 / 主卖', `${Math.round(f.columns.buyVol[col]).toLocaleString('en-US')} / ${Math.round(f.columns.sellVol[col]).toLocaleString('en-US')}`],
+        ['撤单总量', `${Math.round(f.columns.cancelVol[col]).toLocaleString('en-US')} 手`],
+      )
+      if (f.columns.farCancelAsk[col] > 0 || f.columns.farCancelBid[col] > 0) {
+        rows.push([
+          '远端净撤 (>10档)',
+          `卖:${Math.round(f.columns.farCancelAsk[col])} 买:${Math.round(f.columns.farCancelBid[col])}`,
+        ])
+      }
+      if (f.alpha && f.alpha.values[col] !== null) {
+        rows.push([f.alpha.name.slice(0, 12), Number(f.alpha.values[col]).toFixed(3)])
+      }
+    }
+
+    this.tipEl.innerHTML =
+      `<strong>${hit ? hit.timeStr : `${meta.tStart} → ${meta.tEnd}`}</strong>` +
+      rows.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join('') +
+      `<em>${hit ? '单击查看委托完整轨迹' : '单击固定盘口 · 双击 6× 放大'}</em>`
+    this.tipEl.hidden = false
+    const tipW = this.tipEl.offsetWidth || 210
+    const tipH = this.tipEl.offsetHeight || 110
+    const lx = cx + tipW + 24 < w ? cx + 14 : Math.max(4, cx - tipW - 14)
+    const ly = Math.max(4, Math.min(h - tipH - 4, this.hoverY - tipH / 2))
+    this.tipEl.style.left = `${lx}px`
+    this.tipEl.style.top = `${ly}px`
+  }
+
+  static get FULL_DAY_US(): number {
+    return FULL_DAY_US
+  }
+}

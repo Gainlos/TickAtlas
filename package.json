@@ -1,16 +1,20 @@
 {
   "name": "tickatlas",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "engines": {
     "node": ">=22.18"
   },
   "scripts": {
-    "dev": "vite --host 127.0.0.1 --port 5186",
+    "dev": "node scripts/dev.mjs",
+    "dev:web": "vite --host 127.0.0.1 --port 5186",
+    "dev:bridge": "cd bridge && uv run tickatlas-bridge",
     "test": "node --test tests/*.test.mjs",
+    "test:bridge": "cd bridge && uv run pytest -v",
+    "test:all": "npm test && npm run test:bridge",
     "check": "tsc --noEmit",
-    "build": "npm run check && vite build --base ./ && node scripts/standalone.mjs",
+    "build": "npm run check && vite build --base ./",
     "preview": "vite preview --host 127.0.0.1 --port 4186",
     "bench": "node scripts/benchmark.mjs",
     "format": "prettier --write src tests scripts index.html"
