@@ -1,4 +1,6 @@
-"""Session & Factor store with DuckDB ASOF JOIN external factor/fill sideloading."""
+"""Session & Factor store with Fingerprinted NPZ/Parquet Cache, Multi-Grid Alpha,
+MBP Snapshot ingestion, Batch Multi-Day Runner, and DuckDB ASOF JOIN sideloading.
+"""
 
 from __future__ import annotations
 
@@ -12,24 +14,31 @@ import duckdb
 import numpy as np
 
 from ..adapters.dual_csv import load_dual_table_csv, load_single_mbo_csv
+from ..adapters.mbp_snapshot import load_mbp_snapshot_csv
 from ..demo_a_share import generate_a_share_dual_csv
+from ..engine.cache import compute_fingerprint, load_tape_cache, save_tape_cache
 from ..engine.clock import DAY_BUFFER_END_S, SECOND, format_session_us, parse_a_share_time
 from ..engine.orderbook import MarketTape, build_market_tape
-from .diagnostics import diagnose_factor
-from .runtime import ALPHA_TEMPLATES, evaluate_alpha_formula
+from .batch import run_batch_alpha
+from .diagnostics import compare_factors_ab, diagnose_factor
+from .runtime import ALPHA_TEMPLATES, evaluate_alpha_formula, export_factor_module
 
 
 @dataclass
 class FactorRecord:
     id: str
     name: str
+    grid: str                  # "1s" | "100ms" | "500ms" | "event_bar" | "volume_bar"
     render: str                # "marker" | "subchart"
     threshold: float
     signal_mode: str           # "upper" | "symmetric"
     direction: int             # +1 | -1
     provenance: str            # "sandbox" | "sidecar_file" | "python_sdk"
-    values: np.ndarray         # float64[n_bars]
-    signals: np.ndarray        # int8[n_bars]
+    ts_us: np.ndarray          # int64[M]
+    is_continuous: np.ndarray  # bool[M]
+    bar_sec_approx: float
+    values: np.ndarray         # float64[M]
+    signals: np.ndarray        # int8[M]
     code: str = ""
     compile_ms: float = 0.0
     causality: dict[str, Any] = field(default_factory=dict)
@@ -39,6 +48,7 @@ class FactorRecord:
         return {
             "id": self.id,
             "name": self.name,
+            "grid": self.grid,
             "render": self.render,
             "threshold": self.threshold,
             "signalMode": self.signal_mode,
@@ -47,7 +57,7 @@ class FactorRecord:
             "code": self.code,
             "compileMs": self.compile_ms,
             "causality": self.causality,
-            "triggerCount": int(np.count_nonzero(self.signals)),
+            "triggerCount": int(np.count_nonzero(self.signals[self.is_continuous])) if len(self.signals) else 0,
             "diagnostics": self.diagnostics,
         }
 
@@ -58,6 +68,7 @@ class ResearchSession:
     label: str
     tape: MarketTape
     load_ms: float
+    from_cache: bool = False
     regimes: dict[str, str] = field(default_factory=dict)
     factors: dict[str, FactorRecord] = field(default_factory=dict)
     active_factor_id: str | None = None
@@ -70,25 +81,30 @@ class ResearchSession:
         return {
             "id": f.id,
             "name": f.name,
+            "grid": f.grid,
             "render": f.render,
             "threshold": f.threshold,
+            "ts_us": f.ts_us,
             "values": f.values,
             "signals": f.signals,
         }
 
     def summary(self) -> dict[str, Any]:
         prim = self.tape.primitives
-        # Downsample overview curve to 640 points across 09:15-15:00
         step = max(1, prim.n_bars // 640)
         ov_px = [round(float(prim.m4_close[i]), 3) for i in range(0, prim.n_bars, step)]
         ov_vol = [float(np.sum(prim.total_vol[i : i + step])) for i in range(0, prim.n_bars, step)]
-        ov_far = [float(np.sum(prim.far_cancel_ask[i : i + step] + prim.far_cancel_bid[i : i + step])) for i in range(0, prim.n_bars, step)]
+        ov_far = [
+            float(np.sum(prim.far_cancel_ask[i : i + step] + prim.far_cancel_bid[i : i + step]))
+            for i in range(0, prim.n_bars, step)
+        ]
         return {
             "sessionId": self.session_id,
             "label": self.label,
             "symbol": self.tape.symbol,
             "exchange": self.tape.exchange,
             "loadMs": round(self.load_ms, 1),
+            "fromCache": self.from_cache,
             "stats": self.tape.stats,
             "capabilities": self.tape.capabilities.to_dict(),
             "audit": self.tape.audit.to_dict(),
@@ -102,7 +118,7 @@ class ResearchSession:
 
 
 class SessionStore:
-    """In-memory store of active research sessions backed by DuckDB & cache dir."""
+    """In-memory store of active research sessions backed by Rust L3 Core + DuckDB + Parquet/NPZ cache."""
 
     def __init__(self, cache_dir: str | Path | None = None):
         self.cache_dir = Path(cache_dir) if cache_dir else Path(__file__).resolve().parents[2] / "cache"
@@ -124,6 +140,7 @@ class SessionStore:
                 "exchange": s.tape.exchange,
                 "events": s.tape.n,
                 "factors": len(s.factors),
+                "fromCache": s.from_cache,
             }
             for s in self.sessions.values()
         ]
@@ -136,21 +153,50 @@ class SessionStore:
             order_p, trade_p, regimes = generate_a_share_dual_csv(demo_dir, exchange=ex, density=density)
             self._demo_paths[key] = (order_p, trade_p, regimes)
         order_p, trade_p, regimes = self._demo_paths[key]
-        label = f"{'澜芯科技 000001.SZ (深交所双表)' if ex == 'SZSE' else '星图精工 688981.SH (上交所双表)'}"
-        sess = self.load_dual_csv(str(order_p), str(trade_p), exchange=ex, label=label, regimes=regimes)
-        # Pre-evaluate default template ("absorb") so QR immediately sees a working Alpha Lab
-        tpl = ALPHA_TEMPLATES["absorb"]
-        self.eval_formula(
-            sess.session_id,
-            factor_id=tpl["id"],
-            name=tpl["name"],
-            code=tpl["code"],
-            render=tpl["render"],
-            threshold=tpl["threshold"],
-            signal_mode=tpl["signalMode"],
-            direction=tpl["direction"],
+        label = (
+            "澜芯科技 000001.SZ (深交所双表)"
+            if ex == "SZSE"
+            else "星图精工 688981.SH (上交所双表)"
         )
+        sess = self.load_dual_csv(str(order_p), str(trade_p), exchange=ex, label=label, regimes=regimes)
+        # Pre-evaluate 2 default templates so QR can immediately test Alpha Lab & A/B Compare!
+        for k_tpl in ("ofi_slope", "absorb"):
+            tpl = ALPHA_TEMPLATES[k_tpl]
+            self.eval_formula(
+                sess.session_id,
+                factor_id=tpl["id"],
+                name=tpl["name"],
+                code=tpl["code"],
+                grid=tpl["grid"],
+                render=tpl["render"],
+                threshold=tpl["threshold"],
+                signal_mode=tpl["signalMode"],
+                direction=tpl["direction"],
+            )
         return sess
+
+    def ensure_multiday_batch_sessions(self, days: int = 4) -> list[str]:
+        """Ensure a multi-day A-share batch dataset exists in store for instant cross-day ICIR testing."""
+        batch_dir = self.cache_dir / "batch_demos"
+        sids: list[str] = []
+        existing_labels = {s.label: s.session_id for s in self.sessions.values()}
+        specs = [
+            ("2026-12-22", "000001.SZ", "SZSE", 20261222),
+            ("2026-12-23", "000001.SZ", "SZSE", 20261223),
+            ("2026-12-24", "688981.SH", "SSE", 20261224),
+            ("2026-12-25", "688981.SH", "SSE", 20261225),
+        ][: max(2, min(4, days))]
+        for date_s, sym, ex, seed in specs:
+            lbl = f"[{date_s}] {sym} ({ex})"
+            if lbl in existing_labels:
+                sids.append(existing_labels[lbl])
+                continue
+            o_p, t_p, regs = generate_a_share_dual_csv(
+                batch_dir / date_s, exchange=ex, symbol=sym, seed=seed, density="compact"
+            )
+            sess = self.load_dual_csv(str(o_p), str(t_p), exchange=ex, symbol=sym, label=lbl, regimes=regs)
+            sids.append(sess.session_id)
+        return sids
 
     def load_dual_csv(
         self,
@@ -163,18 +209,31 @@ class SessionStore:
         price_scale: str | float = "auto",
         label: str | None = None,
         regimes: dict[str, str] | None = None,
+        use_cache: bool = True,
     ) -> ResearchSession:
         t0 = time.perf_counter()
-        stream = load_dual_table_csv(
-            order_csv,
-            trade_csv,
-            exchange=exchange,
-            symbol=symbol,
-            order_col_map=order_col_map,
-            trade_col_map=trade_col_map,
-            price_scale=price_scale,
+        fp = compute_fingerprint(
+            [order_csv, trade_csv],
+            {"exchange": exchange, "symbol": symbol, "omap": order_col_map, "tmap": trade_col_map, "scale": price_scale},
         )
-        tape = build_market_tape(stream)
+        tape: MarketTape | None = load_tape_cache(self.cache_dir, fp) if use_cache else None
+        from_cache = tape is not None
+        if tape is None:
+            stream = load_dual_table_csv(
+                order_csv,
+                trade_csv,
+                exchange=exchange,
+                symbol=symbol,
+                order_col_map=order_col_map,
+                trade_col_map=trade_col_map,
+                price_scale=price_scale,
+            )
+            tape = build_market_tape(stream)
+            if use_cache:
+                try:
+                    save_tape_cache(tape, self.cache_dir, fp)
+                except Exception:
+                    pass
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         sid = uuid.uuid4().hex[:10]
         sess = ResearchSession(
@@ -182,7 +241,29 @@ class SessionStore:
             label=label or f"{tape.symbol} ({tape.exchange} 双表)",
             tape=tape,
             load_ms=elapsed_ms,
+            from_cache=from_cache,
             regimes=regimes or {},
+        )
+        self.sessions[sid] = sess
+        return sess
+
+    def load_mbp_snapshot(
+        self,
+        snapshot_csv: str,
+        symbol: str | None = None,
+        price_scale: str | float = "auto",
+        label: str | None = None,
+    ) -> ResearchSession:
+        t0 = time.perf_counter()
+        stream = load_mbp_snapshot_csv(snapshot_csv, symbol=symbol, price_scale=price_scale)
+        tape = build_market_tape(stream)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        sid = uuid.uuid4().hex[:10]
+        sess = ResearchSession(
+            session_id=sid,
+            label=label or f"{tape.symbol} (L2 十档快照)",
+            tape=tape,
+            load_ms=elapsed_ms,
         )
         self.sessions[sid] = sess
         return sess
@@ -208,6 +289,7 @@ class SessionStore:
         code: str,
         name: str = "自定义 Alpha",
         factor_id: str | None = None,
+        grid: str = "1s",
         render: str = "subchart",
         threshold: float = 2.0,
         signal_mode: str = "upper",
@@ -217,8 +299,9 @@ class SessionStore:
     ) -> FactorRecord:
         sess = self.get(session_id)
         res = evaluate_alpha_formula(
-            sess.tape.primitives,
+            sess.tape,
             code=code,
+            grid=grid,
             threshold=threshold,
             signal_mode=signal_mode,
             direction=direction,
@@ -229,6 +312,10 @@ class SessionStore:
             sess.tape,
             res["values"],
             res["signals"],
+            ts_us=res["ts_us"],
+            is_continuous=res["is_continuous"],
+            grid=res["grid"],
+            bar_sec_approx=res["bar_sec_approx"],
             focus_horizon=focus_horizon,
             latency_ms=latency_ms,
             direction=direction,
@@ -236,11 +323,15 @@ class SessionStore:
         rec = FactorRecord(
             id=fid,
             name=name,
+            grid=res["grid"],
             render=render if render in ("marker", "subchart") else "subchart",
             threshold=float(threshold),
             signal_mode=signal_mode,
             direction=direction,
             provenance="sandbox",
+            ts_us=res["ts_us"],
+            is_continuous=res["is_continuous"],
+            bar_sec_approx=res["bar_sec_approx"],
             values=res["values"],
             signals=res["signals"],
             code=code,
@@ -270,7 +361,8 @@ class SessionStore:
     ) -> FactorRecord:
         """Align external QR timestamps to 1s bars via strictly causal DuckDB ASOF JOIN."""
         sess = self.get(session_id)
-        n_bars = sess.tape.primitives.n_bars
+        prim = sess.tape.primitives
+        n_bars = prim.n_bars
 
         ts_list: list[int] = []
         val_list: list[float] = []
@@ -293,7 +385,6 @@ class SessionStore:
         if not ts_list:
             raise ValueError("外部因子中没有处于 A 股交易时段 (09:15–15:00) 的有效时间戳")
 
-        # Causal DuckDB ASOF JOIN: each 1s bar takes the latest external value with ext.ts_us <= bar.ts_us
         import pyarrow as pa
 
         ext_tbl = pa.table({
@@ -334,6 +425,9 @@ class SessionStore:
             sess.tape,
             aligned_vals,
             aligned_sigs,
+            ts_us=prim.ts_us,
+            is_continuous=prim.is_continuous,
+            grid="1s",
             focus_horizon=focus_horizon,
             latency_ms=latency_ms,
             direction=direction,
@@ -342,11 +436,15 @@ class SessionStore:
         rec = FactorRecord(
             id=fid,
             name=name,
+            grid="1s",
             render=render if render in ("marker", "subchart") else "subchart",
             threshold=float(threshold),
             signal_mode=signal_mode,
             direction=direction,
             provenance=provenance,
+            ts_us=prim.ts_us,
+            is_continuous=prim.is_continuous,
+            bar_sec_approx=1.0,
             values=aligned_vals,
             signals=aligned_sigs,
             causality={
@@ -376,10 +474,7 @@ class SessionStore:
         p = Path(file_path).expanduser().resolve()
         con = duckdb.connect(":memory:")
         try:
-            if p.suffix.lower() == ".parquet":
-                rel = con.read_parquet(str(p))
-            else:
-                rel = con.read_csv(str(p), header=True, sample_size=-1)
+            rel = con.read_parquet(str(p)) if p.suffix.lower() == ".parquet" else con.read_csv(str(p), header=True, sample_size=-1)
             cols = list(rel.columns)
             lower = {c.lower(): c for c in cols}
             t_col = time_col or next((lower[k] for k in ("ts_us", "time", "timestamp", "transacttime", "ticktime", "datetime", "ts") if k in lower), cols[0])
@@ -402,6 +497,63 @@ class SessionStore:
             provenance="sidecar_file",
         )
 
+    def compare_factors(
+        self,
+        session_id: str,
+        factor_a: str,
+        factor_b: str,
+        focus_horizon: int = 30,
+        latency_ms: int = 0,
+    ) -> dict[str, Any]:
+        sess = self.get(session_id)
+        if factor_a not in sess.factors or factor_b not in sess.factors:
+            raise KeyError("待对比因子不存在")
+        return compare_factors_ab(
+            sess.tape, sess.factors[factor_a], sess.factors[factor_b], focus_horizon=focus_horizon, latency_ms=latency_ms
+        )
+
+    def export_factor(self, session_id: str, factor_id: str, fmt: str = "polars") -> dict[str, Any]:
+        sess = self.get(session_id)
+        if factor_id not in sess.factors:
+            raise KeyError("因子不存在")
+        rec = sess.factors[factor_id]
+        src = export_factor_module(
+            rec.name,
+            rec.code or "# External factor (pushed/sideloaded)\nalpha = cols.ofi_1",
+            rec.grid,
+            rec.threshold,
+            rec.signal_mode,
+            rec.direction,
+            fmt=fmt,
+        )
+        return {"factorId": rec.id, "name": rec.name, "format": fmt, "filename": f"{rec.id}_{fmt}.py", "code": src}
+
+    def batch_eval(
+        self,
+        session_ids: list[str] | None,
+        code: str,
+        name: str = "跨日批量 Alpha",
+        grid: str = "1s",
+        threshold: float = 2.0,
+        signal_mode: str = "upper",
+        direction: int = 1,
+        focus_horizon: int = 30,
+        latency_ms: int = 0,
+    ) -> dict[str, Any]:
+        sids = session_ids if session_ids else self.ensure_multiday_batch_sessions(4)
+        return run_batch_alpha(
+            self,
+            sids,
+            code=code,
+            name=name,
+            grid=grid,
+            threshold=threshold,
+            signal_mode=signal_mode,
+            direction=direction,
+            focus_horizon=focus_horizon,
+            latency_ms=latency_ms,
+        )
+
     def push_fills(self, session_id: str, fills: list[dict[str, Any]]) -> list[dict[str, Any]]:
         sess = self.get(session_id)
         normalized: list[dict[str, Any]] = []
@@ -417,7 +569,6 @@ class SessionStore:
             sd = 1 if sd_raw in ("B", "BUY", "1", "+1") else -1
             px = float(f.get("price", 0))
             qty = int(f.get("qty", 0))
-            # Measure execution slippage vs contemporaneous mid price!
             ev_i = max(0, sess.tape.before(t_us + 1))
             mid_ref = float(sess.tape.mid_tick[min(ev_i, sess.tape.n - 1)]) / 100.0 if sess.tape.n else px
             slip_bps = ((px - mid_ref) / mid_ref * 10_000.0 * sd) if mid_ref > 0 else 0.0

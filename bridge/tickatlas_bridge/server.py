@@ -1,4 +1,4 @@
-"""FastAPI + WebSocket local research bridge server for TickAtlas v2."""
+"""FastAPI + WebSocket local research bridge server for TickAtlas v0.3–v0.6."""
 
 from __future__ import annotations
 
@@ -12,15 +12,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import uvicorn
 
+from .adapters.catalog import scan_local_catalog
 from .adapters.dual_csv import inspect_csv_headers
 from .adapters.schema import KIND_ADD, KIND_CANCEL, KIND_FILL
 from .alpha.diagnostics import diagnose_factor
+from .alpha.grids import VALID_GRIDS
 from .alpha.runtime import ALPHA_TEMPLATES
 from .alpha.store import SessionStore
 from .engine.clock import format_session_us
 from .engine.frame import compute_frame
+from .engine.rust_backend import is_rust_available
+from .live.stream import LiveMonitorHub
 
-app = FastAPI(title="TickAtlas Python/DuckDB Bridge", version="0.2.0")
+app = FastAPI(title="TickAtlas Rust + DuckDB Research Bridge", version="0.6.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -31,21 +35,31 @@ app.add_middleware(
 
 store = SessionStore()
 ws_clients: dict[str, set[WebSocket]] = {}
+live_ws_clients: set[WebSocket] = set()
 
 
 async def _broadcast(session_id: str, payload: dict[str, Any]) -> None:
     peers = list(ws_clients.get(session_id, set()))
-    dead: list[WebSocket] = []
     for ws in peers:
         try:
             await ws.send_json(payload)
         except Exception:
-            dead.append(ws)
-    for ws in dead:
-        ws_clients.get(session_id, set()).discard(ws)
+            ws_clients.get(session_id, set()).discard(ws)
 
 
-# --- Pydantic Request Schemas ---
+async def _broadcast_live(payload: dict[str, Any]) -> None:
+    peers = list(live_ws_clients)
+    for ws in peers:
+        try:
+            await ws.send_json(payload)
+        except Exception:
+            live_ws_clients.discard(ws)
+
+
+live_hub = LiveMonitorHub(store.cache_dir, _broadcast_live)
+
+
+# --- Request Models ---
 class DemoReq(BaseModel):
     exchange: str = "SZSE"
     density: str = "standard"
@@ -55,10 +69,15 @@ class InspectCsvReq(BaseModel):
     path: str
 
 
+class CatalogScanReq(BaseModel):
+    directory: str
+
+
 class LoadPathsReq(BaseModel):
     orderCsv: str
     tradeCsv: str | None = None
     exchange: str = "auto"
+    mode: str = "auto"  # "auto" | "dual" | "mbp" | "mbo"
     symbol: str | None = None
     orderColMap: dict[str, str] | None = None
     tradeColMap: dict[str, str] | None = None
@@ -70,6 +89,7 @@ class AlphaEvalReq(BaseModel):
     code: str
     name: str = "自定义 Alpha"
     factorId: str | None = None
+    grid: str = "1s"
     render: str = "subchart"
     threshold: float = 2.0
     signalMode: str = "upper"
@@ -104,6 +124,25 @@ class AlphaSideloadPathReq(BaseModel):
     direction: int = 1
 
 
+class AlphaCompareReq(BaseModel):
+    factorA: str
+    factorB: str
+    focusHorizon: int = 30
+    latencyMs: int = 0
+
+
+class BatchAlphaReq(BaseModel):
+    sessionIds: list[str] | None = None
+    code: str
+    name: str = "跨日批量 Alpha"
+    grid: str = "1s"
+    threshold: float = 2.0
+    signalMode: str = "upper"
+    direction: int = 1
+    focusHorizon: int = 30
+    latencyMs: int = 0
+
+
 class FillsPushReq(BaseModel):
     fills: list[dict[str, Any]]
 
@@ -112,10 +151,28 @@ class ActivateFactorReq(BaseModel):
     factorId: str | None = None
 
 
-# --- Endpoints ---
+class LiveControlReq(BaseModel):
+    speed: float | None = None
+
+
+class LiveIngestReq(BaseModel):
+    symbol: str
+    exchange: str = "SZSE"
+    name: str | None = None
+    events: list[dict[str, Any]]
+
+
+# --- Core & Ingestion Endpoints ---
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "version": "0.2.0", "engine": "python-duckdb", "sessions": len(store.sessions)}
+    return {
+        "ok": True,
+        "version": "0.6.0",
+        "engine": "rust-l3-core" if is_rust_available() else "python-duckdb",
+        "rustAccelerated": is_rust_available(),
+        "sessions": len(store.sessions),
+        "liveRunning": live_hub.running,
+    }
 
 
 @app.get("/api/sessions")
@@ -126,8 +183,15 @@ def list_sessions() -> dict[str, Any]:
 @app.post("/api/sessions/demo")
 def load_demo(req: DemoReq) -> dict[str, Any]:
     try:
-        sess = store.load_demo(exchange=req.exchange, density=req.density)
-        return sess.summary()
+        return store.load_demo(exchange=req.exchange, density=req.density).summary()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/catalog/scan")
+def catalog_scan(req: CatalogScanReq) -> dict[str, Any]:
+    try:
+        return scan_local_catalog(req.directory)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -143,7 +207,7 @@ def inspect_csv(req: InspectCsvReq) -> dict[str, Any]:
 @app.post("/api/sessions/load-paths")
 def load_paths(req: LoadPathsReq) -> dict[str, Any]:
     try:
-        if req.tradeCsv:
+        if req.tradeCsv and req.mode != "mbp":
             sess = store.load_dual_csv(
                 req.orderCsv,
                 req.tradeCsv,
@@ -154,8 +218,14 @@ def load_paths(req: LoadPathsReq) -> dict[str, Any]:
                 price_scale=req.priceScale,
                 label=req.label,
             )
+        elif req.mode == "mbp" or req.exchange.upper() == "MBP":
+            sess = store.load_mbp_snapshot(req.orderCsv, symbol=req.symbol, price_scale=req.priceScale, label=req.label)
         else:
-            sess = store.load_single_mbo(req.orderCsv, symbol=req.symbol, label=req.label)
+            info = inspect_csv_headers(req.orderCsv)
+            if info["guessedExchange"] == "mbp":
+                sess = store.load_mbp_snapshot(req.orderCsv, symbol=req.symbol, price_scale=req.priceScale, label=req.label)
+            else:
+                sess = store.load_single_mbo(req.orderCsv, symbol=req.symbol, label=req.label)
         return sess.summary()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -176,6 +246,8 @@ async def load_upload(
             trade_path = tmp_dir / (trade_file.filename or "trades.csv")
             trade_path.write_bytes(await trade_file.read())
             sess = store.load_dual_csv(str(order_path), str(trade_path), exchange=exchange, symbol=symbol or None)
+        elif exchange.upper() == "MBP" or inspect_csv_headers(str(order_path))["guessedExchange"] == "mbp":
+            sess = store.load_mbp_snapshot(str(order_path), symbol=symbol or None)
         else:
             sess = store.load_single_mbo(str(order_path), symbol=symbol or None)
         return sess.summary()
@@ -231,29 +303,41 @@ def get_book(
         sess = store.get(sid)
         tape = sess.tape
         if event_idx is None:
-            if ts_us is not None:
-                event_idx = max(0, tape.after(ts_us) - 1)
-            else:
-                event_idx = max(0, tape.n - 1)
+            event_idx = max(0, tape.after(ts_us) - 1) if ts_us is not None else max(0, tape.n - 1)
         if prev_event_idx is None:
             prev_event_idx = max(0, event_idx - 25)
-        if l3:
-            res = tape.book_l3_at(event_idx, prev_event_idx=prev_event_idx)
-        else:
-            res = tape.book_l3_at(event_idx, prev_event_idx=prev_event_idx, max_bricks_per_level=1)
-        # Attach active Alpha readout at this timestamp
+        use_l3 = l3 and tape.capabilities.has_order_lifecycle
+        res = tape.book_l3_at(event_idx, prev_event_idx=prev_event_idx, max_bricks_per_level=16 if use_l3 else 1)
         if sess.active_factor_id and sess.active_factor_id in sess.factors:
             f = sess.factors[sess.active_factor_id]
-            sec = min(len(f.values) - 1, max(0, res["tsUs"] // 1_000_000))
-            v = float(f.values[sec])
-            res["alphaReadout"] = {
-                "name": f.name,
-                "value": round(v, 4) if v == v else None,
-                "signal": int(f.signals[sec]),
-            }
+            pos = int(f.ts_us.searchsorted(res["tsUs"], side="right")) - 1
+            if pos >= 0:
+                v = float(f.values[pos])
+                res["alphaReadout"] = {
+                    "name": f.name,
+                    "grid": f.grid,
+                    "value": round(v, 4) if v == v else None,
+                    "signal": int(f.signals[pos]),
+                }
+            else:
+                res["alphaReadout"] = None
         else:
             res["alphaReadout"] = None
         return res
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/sessions/{sid}/price-strip")
+def get_price_strip(
+    sid: str,
+    tick: int = Query(...),
+    start_us: int = Query(...),
+    end_us: int = Query(...),
+    max_bins: int = Query(240),
+) -> dict[str, Any]:
+    try:
+        return store.get(sid).tape.price_delta_strip(tick=tick, start_us=start_us, end_us=end_us, max_bins=max_bins)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -280,25 +364,16 @@ def get_events(
         else:
             if filter_kind == "big_add":
                 arr = tape.big_adds
-                a0 = int(arr.searchsorted(lo, side="left"))
-                a1 = int(arr.searchsorted(hi, side="left"))
-                sub = arr[a0:a1]
+                sub = arr[int(arr.searchsorted(lo, side="left")) : int(arr.searchsorted(hi, side="left"))]
             elif filter_kind == "big_cancel":
                 arr = tape.big_cancels
-                a0 = int(arr.searchsorted(lo, side="left"))
-                a1 = int(arr.searchsorted(hi, side="left"))
-                sub = arr[a0:a1]
+                sub = arr[int(arr.searchsorted(lo, side="left")) : int(arr.searchsorted(hi, side="left"))]
             elif filter_kind == "far_cancel":
                 arr = tape.far_cancels
-                a0 = int(arr.searchsorted(lo, side="left"))
-                a1 = int(arr.searchsorted(hi, side="left"))
-                sub = arr[a0:a1]
+                sub = arr[int(arr.searchsorted(lo, side="left")) : int(arr.searchsorted(hi, side="left"))]
             else:
                 kmap = {"add": KIND_ADD, "fill": KIND_FILL, "cancel": KIND_CANCEL}
-                target_k = kmap.get(filter_kind, KIND_FILL)
-                # Slice fast in numpy
-                local = (tape.kind[lo:hi] == target_k).nonzero()[0] + lo
-                sub = local
+                sub = (tape.kind[lo:hi] == kmap.get(filter_kind, KIND_FILL)).nonzero()[0] + lo
             total = len(sub)
             end_p = total - page * page_size
             start_p = max(0, end_p - page_size)
@@ -332,8 +407,7 @@ def get_events(
 @app.get("/api/sessions/{sid}/order/{oid}")
 def get_order_lifecycle(sid: str, oid: int) -> dict[str, Any]:
     try:
-        tape = store.get(sid).tape
-        lc = tape.order_lifecycle(oid)
+        lc = store.get(sid).tape.order_lifecycle(oid)
         if lc is None:
             raise HTTPException(status_code=404, detail=f"未找到委托号 {oid}")
         return lc
@@ -341,17 +415,19 @@ def get_order_lifecycle(sid: str, oid: int) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+# --- QR Alpha Runtime, A/B Compare, Export & Cross-Day Batch Endpoints ---
 @app.get("/api/alpha/templates")
 def get_alpha_templates() -> dict[str, Any]:
     return {
         "templates": ALPHA_TEMPLATES,
+        "grids": list(VALID_GRIDS),
         "columns": [
             "mid", "micro_price", "spread", "vwap", "twap",
             "bid1_qty", "ask1_qty", "bid5_qty", "ask5_qty", "bid10_qty", "ask10_qty",
             "buy_vol", "sell_vol", "total_vol", "cvd",
-            "add_bid_vol", "add_ask_vol", "cancel_bid_vol", "cancel_ask_vol", "cancel_vol",
-            "ofi_1", "ofi_5", "depth_imb_1", "depth_imb_5", "depth_imb_10",
-            "absorb_ratio", "far_cancel_ask", "far_cancel_bid",
+            "cancel_bid_vol", "cancel_ask_vol", "cancel_vol",
+            "ofi_1", "ofi_5", "depth_imb_1", "depth_imb_5",
+            "absorb_ratio", "far_cancel_ask", "far_cancel_bid", "seal_cancel_bid", "seal_cancel_ask",
         ],
         "ops": [
             "ops.rolling_sum(x, w)", "ops.rolling_mean(x, w)", "ops.rolling_std(x, w)",
@@ -370,6 +446,7 @@ async def eval_alpha(sid: str, req: AlphaEvalReq) -> dict[str, Any]:
             code=req.code,
             name=req.name,
             factor_id=req.factorId,
+            grid=req.grid,
             render=req.render,
             threshold=req.threshold,
             signal_mode=req.signalMode,
@@ -444,14 +521,7 @@ async def sideload_alpha_upload(
     p = tmp_dir / (file.filename or "factor.csv")
     p.write_bytes(await file.read())
     try:
-        rec = store.sideload_factor_file(
-            sid,
-            file_path=str(p),
-            name=name or None,
-            render=render,
-            threshold=threshold,
-            direction=direction,
-        )
+        rec = store.sideload_factor_file(sid, file_path=str(p), name=name or None, render=render, threshold=threshold, direction=direction)
         meta = rec.to_meta()
         await _broadcast(sid, {"type": "factor_updated", "factor": meta, "activeFactorId": rec.id})
         return meta
@@ -472,6 +542,22 @@ async def activate_factor(sid: str, req: ActivateFactorReq) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@app.post("/api/sessions/{sid}/alpha/compare")
+def compare_alpha(sid: str, req: AlphaCompareReq) -> dict[str, Any]:
+    try:
+        return store.compare_factors(sid, req.factorA, req.factorB, focus_horizon=req.focusHorizon, latency_ms=req.latencyMs)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/sessions/{sid}/alpha/{fid}/export")
+def export_alpha(sid: str, fid: str, fmt: str = Query("polars")) -> dict[str, Any]:
+    try:
+        return store.export_factor(sid, fid, fmt=fmt)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/sessions/{sid}/alpha/{fid}/diagnose")
 def diagnose_alpha(
     sid: str,
@@ -490,6 +576,10 @@ def diagnose_alpha(
             sess.tape,
             rec.values,
             rec.signals,
+            ts_us=rec.ts_us,
+            is_continuous=rec.is_continuous,
+            grid=rec.grid,
+            bar_sec_approx=rec.bar_sec_approx,
             focus_horizon=focus_horizon,
             latency_ms=latency_ms,
             direction=d,
@@ -513,6 +603,24 @@ async def delete_alpha(sid: str, fid: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@app.post("/api/alpha/batch")
+def batch_alpha_eval(req: BatchAlphaReq) -> dict[str, Any]:
+    try:
+        return store.batch_eval(
+            session_ids=req.sessionIds,
+            code=req.code,
+            name=req.name,
+            grid=req.grid,
+            threshold=req.threshold,
+            signal_mode=req.signalMode,
+            direction=req.direction,
+            focus_horizon=req.focusHorizon,
+            latency_ms=req.latencyMs,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/sessions/{sid}/fills/push")
 async def push_fills(sid: str, req: FillsPushReq) -> dict[str, Any]:
     try:
@@ -523,13 +631,66 @@ async def push_fills(sid: str, req: FillsPushReq) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+# --- v0.6 Same-Engine Live Streaming Terminal & Alert Bus Endpoints ---
+@app.get("/api/live/status")
+def live_status() -> dict[str, Any]:
+    return live_hub.snapshot_all()
+
+
+@app.post("/api/live/start")
+async def live_start(req: LiveControlReq) -> dict[str, Any]:
+    snap = live_hub.start(speed=req.speed)
+    await _broadcast_live({**snap, "type": "live_tick"})
+    return snap
+
+
+@app.post("/api/live/stop")
+async def live_stop() -> dict[str, Any]:
+    snap = live_hub.stop()
+    await _broadcast_live({**snap, "type": "live_tick"})
+    return snap
+
+
+@app.post("/api/live/ingest")
+async def live_ingest(req: LiveIngestReq) -> dict[str, Any]:
+    res = live_hub.ingest_external(req.symbol, req.events, exchange=req.exchange, name=req.name)
+    snap = live_hub.snapshot_all()
+    snap["type"] = "live_tick"
+    snap["newAlerts"] = res["alerts"]
+    await _broadcast_live(snap)
+    return res
+
+
+@app.post("/api/live/open-session/{symbol}")
+def live_open_session(symbol: str) -> dict[str, Any]:
+    live_hub.ensure_initialized()
+    feed = live_hub.feeds.get(symbol)
+    if not feed or not feed.order_csv or not feed.trade_csv:
+        raise HTTPException(status_code=404, detail=f"标的 {symbol} 无可切换的历史双表文件")
+    sess = store.load_dual_csv(
+        feed.order_csv, feed.trade_csv, exchange=feed.exchange, symbol=feed.symbol, label=f"{feed.name} {feed.symbol} ({feed.exchange} 实盘回溯)"
+    )
+    return sess.summary()
+
+
+@app.websocket("/ws/live")
+async def ws_live(websocket: WebSocket) -> None:
+    await websocket.accept()
+    live_ws_clients.add(websocket)
+    try:
+        await websocket.send_json({**live_hub.snapshot_all(), "type": "live_tick"})
+        while True:
+            _ = await asyncio.wait_for(websocket.receive_text(), timeout=60.0)
+    except (WebSocketDisconnect, asyncio.TimeoutError, Exception):
+        live_ws_clients.discard(websocket)
+
+
 @app.websocket("/ws/{sid}")
 async def ws_session(websocket: WebSocket, sid: str) -> None:
     await websocket.accept()
     ws_clients.setdefault(sid, set()).add(websocket)
     try:
         while True:
-            # Keepalive / optional ping
             _ = await asyncio.wait_for(websocket.receive_text(), timeout=60.0)
     except (WebSocketDisconnect, asyncio.TimeoutError, Exception):
         ws_clients.get(sid, set()).discard(websocket)

@@ -1,10 +1,6 @@
 /**
- * Dynamic-window WebGL2 RG8 Texture + Fragment Shader LUT + Gamma Heatmap Renderer
+ * Dynamic-window WebGL2 RG8 Texture + Fragment Shader LUT + Gamma + Zero-Latency UV Drag/Zoom Preview
  * with automatic Canvas 2D fallback.
- *
- * Texel encoding (RG8, 2 bytes/texel):
- *   R: log-normalized resting depth intensity [0..255]
- *   G: 0 = Empty, 1 = Bid (A-share crimson/rose), 128 = Two-sided crossing in bin, 255 = Ask (A-share teal/emerald)
  */
 
 export interface HeatmapRenderOpts {
@@ -16,6 +12,8 @@ export interface HeatmapRenderOpts {
   showHeatmap: boolean
   showBid: boolean
   showAsk: boolean
+  /** Instant UV transform [scaleX, offsetX, scaleY, offsetY] for 60fps drag/zoom preview */
+  uvTransform?: [number, number, number, number]
 }
 
 function decodeBase64(b64: string): Uint8Array {
@@ -70,7 +68,8 @@ export class HeatmapRenderer {
       out vec4 fragColor;
 
       uniform sampler2D u_tex;
-      uniform vec4 u_plotRect; // normalized [left, bottom, width, height]
+      uniform vec4 u_plotRect;
+      uniform vec4 u_uvTransform; // (scaleX, offsetX, scaleY, offsetY)
       uniform float u_gamma;
       uniform float u_showHeatmap;
       uniform float u_showBid;
@@ -119,7 +118,13 @@ export class HeatmapRenderer {
           fragColor = vec4(bg, 1.0);
           return;
         }
-        vec2 s = texture(u_tex, vec2(px, py)).rg;
+        float u = px * u_uvTransform.x + u_uvTransform.y;
+        float v = py * u_uvTransform.z + u_uvTransform.w;
+        if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
+          fragColor = vec4(bg, 1.0);
+          return;
+        }
+        vec2 s = texture(u_tex, vec2(u, v)).rg;
         if (s.r <= 0.001 || s.g <= 0.001) {
           fragColor = vec4(bg, 1.0);
           return;
@@ -167,6 +172,7 @@ export class HeatmapRenderer {
     this.uniforms = {
       tex: gl.getUniformLocation(prog, 'u_tex'),
       plotRect: gl.getUniformLocation(prog, 'u_plotRect'),
+      uvTransform: gl.getUniformLocation(prog, 'u_uvTransform'),
       gamma: gl.getUniformLocation(prog, 'u_gamma'),
       showHeatmap: gl.getUniformLocation(prog, 'u_showHeatmap'),
       showBid: gl.getUniformLocation(prog, 'u_showBid'),
@@ -195,6 +201,8 @@ export class HeatmapRenderer {
 
   render(opts: HeatmapRenderOpts): void {
     const { width, height, dpr, plotRect, gamma, showHeatmap, showBid, showAsk } = opts
+    const uv = opts.uvTransform ?? [1, 0, 1, 0]
+
     if (this.gl && this.program && this.texture) {
       const gl = this.gl
       gl.viewport(0, 0, this.canvas.width, this.canvas.height)
@@ -210,6 +218,7 @@ export class HeatmapRenderer {
         plotRect.width / Math.max(1, width),
         plotRect.height / Math.max(1, height),
       )
+      gl.uniform4f(this.uniforms.uvTransform, uv[0], uv[1], uv[2], uv[3])
       gl.uniform1f(this.uniforms.gamma, gamma)
       gl.uniform1f(this.uniforms.showHeatmap, showHeatmap ? 1 : 0)
       gl.uniform1f(this.uniforms.showBid, showBid ? 1 : 0)
@@ -218,7 +227,6 @@ export class HeatmapRenderer {
       return
     }
 
-    // Canvas 2D fallback
     const ctx = this.canvas.getContext('2d')
     if (!ctx) return
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)

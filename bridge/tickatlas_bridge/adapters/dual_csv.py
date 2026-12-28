@@ -1,4 +1,4 @@
-"""DuckDB-powered dual-table CSV adapters for A-share SZSE, SSE, and single-file MBO."""
+"""DuckDB SQL vectorized dual-table CSV/Parquet adapters for A-share SZSE, SSE, and single-file MBO."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from typing import Any
 import duckdb
 import numpy as np
 
-from ..engine.clock import parse_a_share_time
 from .schema import (
     ASK,
     BID,
@@ -25,20 +24,13 @@ from .schema import (
     DataAuditReport,
     DataCapabilities,
     detect_price_scale,
-    parse_side,
     resolve_columns,
 )
 
 
 @dataclass
 class RawMergedStream:
-    """Normalized, strictly ordered raw A-share event stream ready for OrderBook replay.
-
-    Row types (raw_kind):
-      0 = ORDER_ADD     (order_id = primary_id, side, tick, qty, ord_type)
-      1 = TRADE_FILL    (buy_id = primary_id, sell_id = secondary_id, tick, qty, aggressor)
-      2 = ORDER_CANCEL  (order_id = primary_id, side [optional], tick [optional], qty)
-    """
+    """Normalized, strictly ordered raw A-share event stream ready for Rust/Python OrderBook replay."""
 
     exchange: str
     symbol: str
@@ -56,42 +48,94 @@ class RawMergedStream:
     audit: DataAuditReport
 
 
-def _read_csv_duckdb(con: duckdb.DuckDBPyConnection, path: str, symbol: str | None = None) -> tuple[list[str], dict[str, np.ndarray]]:
-    p = str(Path(path).expanduser().resolve())
-    rel = con.read_csv(p, header=True, all_varchar=True, sample_size=-1)
-    cols = list(rel.columns)
-    con.register("_tmp_csv", rel)
-    try:
-        if symbol:
-            sym_col = resolve_columns(cols, {"symbol": ORDER_ALIASES["symbol"]})["symbol"]
-            if sym_col:
-                q = f'SELECT * FROM _tmp_csv WHERE trim("{sym_col}") = ?'
-                data = con.execute(q, [symbol.strip()]).fetchnumpy()
-                return cols, data
-        data = con.execute("SELECT * FROM _tmp_csv").fetchnumpy()
-        return cols, data
-    finally:
-        con.unregister("_tmp_csv")
+def _sql_session_us_expr(col_quoted: str) -> str:
+    """Vectorized DuckDB SQL expression converting ALL A-share vendor time formats to folded session_us.
+
+    Handles in C++ SIMD:
+      - 'HH:MM:SS[.ffffff]' / 'YYYY-MM-DD HH:MM:SS.fff'
+      - YYYYMMDDHHMMSSmmm (17 digits, SZSE) & YYYYMMDDHHMMSSuuuuuu (20 digits)
+      - HHMMSSmmm / HMMSSmmm (8-9 digits), HHMMSScc / HMMSScc (7-8 digits SSE 10ms), HHMMSS (5-6 digits)
+    Returns NULL if outside [09:15:00, 11:30:05] and [13:00:00, 15:00:30].
+    """
+    s = f"trim(CAST({col_quoted} AS VARCHAR))"
+    # Clean numeric part without decimals/date prefix
+    num_only = f"split_part({s}, '.', 1)"
+    stripped = (
+        f"CASE WHEN length({num_only}) >= 14 AND left({num_only}, 2) IN ('19','20') "
+        f"THEN substr({num_only}, 9) ELSE {num_only} END"
+    )
+    # Wall microseconds from colon-formatted string or digit string
+    hms_match = f"regexp_extract({s}, '([0-9]{{1,2}}):([0-5][0-9]):([0-5][0-9])(?:\\.([0-9]{{1,9}}))?', ['h','m','s','f'])"
+    wall_colon = (
+        f"((CAST({hms_match}.h AS BIGINT) * 3600 + CAST({hms_match}.m AS BIGINT) * 60 "
+        f"+ CAST({hms_match}.s AS BIGINT)) * 1000000 "
+        f"+ CAST(rpad(left(COALESCE({hms_match}.f, ''), 6), 6, '0') AS BIGINT))"
+    )
+    wall_digits = f"""
+      CASE length({stripped})
+        WHEN 5 THEN (CAST(substr({stripped},1,1) AS BIGINT)*3600 + CAST(substr({stripped},2,2) AS BIGINT)*60 + CAST(substr({stripped},4,2) AS BIGINT))*1000000
+        WHEN 6 THEN (CAST(substr({stripped},1,2) AS BIGINT)*3600 + CAST(substr({stripped},3,2) AS BIGINT)*60 + CAST(substr({stripped},5,2) AS BIGINT))*1000000
+        WHEN 7 THEN (CAST(substr({stripped},1,1) AS BIGINT)*3600 + CAST(substr({stripped},2,2) AS BIGINT)*60 + CAST(substr({stripped},4,2) AS BIGINT))*1000000 + CAST(substr({stripped},6,2) AS BIGINT)*10000
+        WHEN 8 THEN
+          CASE WHEN CAST(substr({stripped},1,2) AS INT) <= 15 AND substr({stripped},1,1) <> '9'
+               AND CAST(substr({stripped},3,2) AS INT) < 60 AND CAST(substr({stripped},5,2) AS INT) < 60
+          THEN (CAST(substr({stripped},1,2) AS BIGINT)*3600 + CAST(substr({stripped},3,2) AS BIGINT)*60 + CAST(substr({stripped},5,2) AS BIGINT))*1000000 + CAST(substr({stripped},7,2) AS BIGINT)*10000
+          ELSE (CAST(substr({stripped},1,1) AS BIGINT)*3600 + CAST(substr({stripped},2,2) AS BIGINT)*60 + CAST(substr({stripped},4,2) AS BIGINT))*1000000 + CAST(substr({stripped},6,3) AS BIGINT)*1000
+          END
+        WHEN 9 THEN (CAST(substr({stripped},1,2) AS BIGINT)*3600 + CAST(substr({stripped},3,2) AS BIGINT)*60 + CAST(substr({stripped},5,2) AS BIGINT))*1000000 + CAST(substr({stripped},7,3) AS BIGINT)*1000
+        WHEN 11 THEN (CAST(substr({stripped},1,1) AS BIGINT)*3600 + CAST(substr({stripped},2,2) AS BIGINT)*60 + CAST(substr({stripped},4,2) AS BIGINT))*1000000 + CAST(substr({stripped},6,6) AS BIGINT)
+        WHEN 12 THEN (CAST(substr({stripped},1,2) AS BIGINT)*3600 + CAST(substr({stripped},3,2) AS BIGINT)*60 + CAST(substr({stripped},5,2) AS BIGINT))*1000000 + CAST(substr({stripped},7,6) AS BIGINT)
+        ELSE NULL
+      END
+    """
+    wall = f"(CASE WHEN contains({s}, ':') THEN {wall_colon} ELSE {wall_digits} END)"
+    return f"""
+      CASE
+        WHEN {wall} >= 33300000000 AND {wall} < 41400000000 THEN {wall} - 33300000000
+        WHEN {wall} >= 41400000000 AND {wall} <= 41405000000 THEN 8099999999
+        WHEN {wall} >= 46800000000 AND {wall} < 54005000000 THEN {wall} - 38700000000
+        WHEN {wall} >= 54005000000 AND {wall} <= 54030000000 THEN 15304999999
+        ELSE NULL
+      END
+    """
+
+
+def _sql_side_expr(col_quoted: str) -> str:
+    s = f"upper(trim(CAST({col_quoted} AS VARCHAR)))"
+    return f"CASE WHEN {s} IN ('B','1','49','BUY','BID','+1') THEN 1 WHEN {s} IN ('S','2','50','SELL','ASK','-1') THEN -1 ELSE 0 END"
+
+
+def _sql_int_expr(col_quoted: str, default: str = "0") -> str:
+    return f"COALESCE(TRY_CAST(round(TRY_CAST({col_quoted} AS DOUBLE)) AS BIGINT), {default})"
+
+
+def _read_rel(con: duckdb.DuckDBPyConnection, path: str) -> duckdb.DuckDBPyRelation:
+    p = Path(path).expanduser().resolve()
+    if p.suffix.lower() == ".parquet":
+        return con.read_parquet(str(p))
+    return con.read_csv(str(p), header=True, all_varchar=True, sample_size=-1)
 
 
 def inspect_csv_headers(path: str, preview_rows: int = 3) -> dict[str, Any]:
-    """Quickly inspect CSV columns and sample rows using DuckDB for import wizard."""
+    """Quickly inspect CSV/Parquet columns and sample rows using DuckDB for import wizard."""
     con = duckdb.connect(":memory:")
     try:
-        p = str(Path(path).expanduser().resolve())
-        rel = con.read_csv(p, header=True, all_varchar=True, sample_size=2000)
+        p = Path(path).expanduser().resolve()
+        rel = con.read_parquet(str(p)) if p.suffix.lower() == ".parquet" else con.read_csv(str(p), header=True, all_varchar=True, sample_size=2000)
         cols = list(rel.columns)
         rows = rel.limit(preview_rows).fetchall()
         order_map = resolve_columns(cols, ORDER_ALIASES)
         trade_map = resolve_columns(cols, TRADE_ALIASES)
         lower_set = {c.lower() for c in cols}
         guess = "mbo"
-        if "applseqnum" in lower_set or "bidapplseqnum" in lower_set or "exectype" in lower_set:
+        if any(k in lower_set for k in ("bid_px1", "bidprice1", "bp1", "bid1")):
+            guess = "mbp"
+        elif "applseqnum" in lower_set or "bidapplseqnum" in lower_set or "exectype" in lower_set:
             guess = "szse"
         elif "bizindex" in lower_set or "tradebsflag" in lower_set or "tradebuyno" in lower_set:
             guess = "sse"
         return {
-            "path": p,
+            "path": str(p),
             "columns": cols,
             "preview": [dict(zip(cols, r)) for r in rows],
             "guessedExchange": guess,
@@ -100,44 +144,6 @@ def inspect_csv_headers(path: str, preview_rows: int = 3) -> dict[str, Any]:
         }
     finally:
         con.close()
-
-
-def _to_int(val: object, default: int = 0) -> int:
-    if val is None:
-        return default
-    s = str(val).strip()
-    if not s:
-        return default
-    if "." in s:
-        try:
-            return int(round(float(s)))
-        except ValueError:
-            return default
-    try:
-        return int(s)
-    except ValueError:
-        return default
-
-
-def _to_float(val: object, default: float = 0.0) -> float:
-    if val is None:
-        return default
-    s = str(val).strip()
-    if not s:
-        return default
-    try:
-        return float(s)
-    except ValueError:
-        return default
-
-
-def _parse_szse_ord_type(val: object) -> int:
-    s = str(val or "").strip().upper()
-    if s in ("1", "M", "MARKET"):
-        return ORD_MARKET
-    if s in ("U", "BEST", "OWN"):
-        return ORD_BEST_OWN
-    return ORD_LIMIT
 
 
 def _detect_exchange_auto(order_cols: list[str], trade_cols: list[str]) -> str:
@@ -159,232 +165,185 @@ def load_dual_table_csv(
     trade_col_map: dict[str, str] | None = None,
     price_scale: str | float = "auto",
 ) -> RawMergedStream:
-    """Ingest A-share SZSE or SSE dual-table (order + trade) CSVs via DuckDB.
-
-    Handles:
-      - SZSE: unified ApplSeqNum merge, ExecType='4' cancels in trade table, market/best-own orders
-      - SSE:  unified BizIndex (or fallback time+seq merge), OrderType='D' cancels in order table,
-              TradeBSFlag aggressor, immediate aggressive fills without prior order rows
-    """
+    """Ingest A-share SZSE or SSE dual-table CSV/Parquet fully vectorized in DuckDB SQL."""
     con = duckdb.connect(":memory:")
     try:
-        o_cols, o_data = _read_csv_duckdb(con, order_csv, symbol=symbol)
-        t_cols, t_data = _read_csv_duckdb(con, trade_csv, symbol=symbol)
+        o_rel = _read_rel(con, order_csv)
+        t_rel = _read_rel(con, trade_csv)
+        o_cols = list(o_rel.columns)
+        t_cols = list(t_rel.columns)
+
+        ex = exchange.upper() if exchange and exchange.lower() != "auto" else _detect_exchange_auto(o_cols, t_cols)
+        if ex not in ("SZSE", "SSE"):
+            raise ValueError(f"Unsupported dual-table exchange: {exchange}. Expected 'szse', 'sse', or 'auto'.")
+
+        omap = resolve_columns(o_cols, ORDER_ALIASES, order_col_map)
+        tmap = resolve_columns(t_cols, TRADE_ALIASES, trade_col_map)
+        for req in ("time", "price", "qty", "side"):
+            if not omap[req]:
+                raise ValueError(f"委托表缺少必要字段 '{req}'（现有列：{o_cols}）")
+        if not omap["order_id"] and not omap["seq"]:
+            raise ValueError(f"委托表缺少委托号/序号列（现有列：{o_cols}）")
+        for req in ("time", "price", "qty", "buy_id", "sell_id"):
+            if not tmap[req]:
+                raise ValueError(f"成交表缺少必要字段 '{req}'（现有列：{t_cols}）")
+
+        con.register("_raw_orders", o_rel)
+        con.register("_raw_trades", t_rel)
+
+        # Optional symbol predicate pushdown
+        o_where = ""
+        t_where = ""
+        params: list[Any] = []
+        if symbol and omap["symbol"]:
+            o_where = f'WHERE trim(CAST("{omap["symbol"]}" AS VARCHAR)) = \'{symbol.strip().replace(chr(39), chr(39)*2)}\''
+        if symbol and tmap["symbol"]:
+            t_where = f'WHERE trim(CAST("{tmap["symbol"]}" AS VARCHAR)) = \'{symbol.strip().replace(chr(39), chr(39)*2)}\''
+
+        n_ord = int(con.execute(f"SELECT count(*) FROM _raw_orders {o_where}").fetchone()[0])
+        n_trd = int(con.execute(f"SELECT count(*) FROM _raw_trades {t_where}").fetchone()[0])
+        audit = DataAuditReport(raw_order_rows=n_ord, raw_trade_rows=n_trd)
+
+        det_sym = symbol or ""
+        if not det_sym and omap["symbol"] and n_ord > 0:
+            row0 = con.execute(f'SELECT trim(CAST("{omap["symbol"]}" AS VARCHAR)) FROM _raw_orders {o_where} LIMIT 1').fetchone()
+            det_sym = row0[0] if row0 and row0[0] else ""
+        if not det_sym:
+            det_sym = Path(order_csv).stem
+
+        # Auto-detect price scale via DuckDB sample
+        sample_px_rows = con.execute(
+            f'SELECT TRY_CAST("{omap["price"]}" AS DOUBLE) AS p FROM _raw_orders {o_where} LIMIT 400'
+        ).fetchall()
+        sample_px = [float(r[0]) for r in sample_px_rows if r[0] is not None and r[0] > 0]
+        if not sample_px:
+            sample_px_rows = con.execute(
+                f'SELECT TRY_CAST("{tmap["price"]}" AS DOUBLE) AS p FROM _raw_trades {t_where} LIMIT 400'
+            ).fetchall()
+            sample_px = [float(r[0]) for r in sample_px_rows if r[0] is not None and r[0] > 0]
+        scale = detect_price_scale(sample_px, price_scale)
+        audit.detected_price_scale = scale
+
+        has_unified_seq = bool(omap["seq"] and tmap["seq"])
+        if ex == "SSE":
+            o_sn = (omap["seq"] or "").lower()
+            t_sn = (tmap["seq"] or "").lower()
+            if "biz" not in o_sn and "main" not in o_sn and o_sn != t_sn:
+                has_unified_seq = False
+
+        # Build SQL projections for Orders and Trades
+        o_time_sql = _sql_session_us_expr(f'"{omap["time"]}"')
+        o_id_sql = _sql_int_expr(f'"{omap["order_id"] or omap["seq"]}"')
+        o_seq_sql = _sql_int_expr(f'"{omap["seq"] or omap["order_id"]}"', "row_number() OVER ()")
+        o_ch_sql = _sql_int_expr(f'"{omap["channel"]}"') if omap["channel"] else "0::BIGINT"
+        o_qty_sql = _sql_int_expr(f'"{omap["qty"]}"')
+        o_side_sql = _sql_side_expr(f'"{omap["side"]}"')
+        o_tk_sql = f'COALESCE(CAST(round((TRY_CAST("{omap["price"]}" AS DOUBLE) / {scale}) * 100.0) AS INTEGER), 0)'
+        if omap["ord_type"]:
+            ot_u = f'upper(trim(CAST("{omap["ord_type"]}" AS VARCHAR)))'
+            if ex == "SSE":
+                o_kind_sql = f"CASE WHEN {ot_u} IN ('D','CANCEL','C','DEL') THEN {KIND_CANCEL} ELSE {KIND_ADD} END"
+                o_prio_sql = f"CASE WHEN {ot_u} IN ('D','CANCEL','C','DEL') THEN 2 ELSE 0 END"
+                o_ot_sql = f"CASE WHEN {ot_u} IN ('D','CANCEL','C','DEL') THEN {ORD_LIMIT} WHEN {o_tk_sql} = 0 THEN {ORD_MARKET} ELSE {ORD_LIMIT} END"
+                o_filter_status = f"AND {ot_u} NOT IN ('S','STATUS')"
+            else:
+                o_kind_sql = f"{KIND_ADD}"
+                o_prio_sql = "0"
+                o_ot_sql = f"CASE WHEN {ot_u} IN ('1','M','MARKET') THEN {ORD_MARKET} WHEN {ot_u} IN ('U','BEST','OWN') THEN {ORD_BEST_OWN} ELSE {ORD_LIMIT} END"
+                o_filter_status = ""
+        else:
+            o_kind_sql = f"{KIND_ADD}"
+            o_prio_sql = "0"
+            o_ot_sql = f"{ORD_LIMIT}"
+            o_filter_status = ""
+
+        t_time_sql = _sql_session_us_expr(f'"{tmap["time"]}"')
+        t_seq_sql = _sql_int_expr(f'"{tmap["seq"]}"', "row_number() OVER ()") if tmap["seq"] else "row_number() OVER ()"
+        t_ch_sql = _sql_int_expr(f'"{tmap["channel"]}"') if tmap["channel"] else "0::BIGINT"
+        t_qty_sql = _sql_int_expr(f'"{tmap["qty"]}"')
+        t_bid_sql = _sql_int_expr(f'"{tmap["buy_id"]}"')
+        t_ask_sql = _sql_int_expr(f'"{tmap["sell_id"]}"')
+        t_tk_sql = f'COALESCE(CAST(round((TRY_CAST("{tmap["price"]}" AS DOUBLE) / {scale}) * 100.0) AS INTEGER), 0)'
+        t_agg_sql = _sql_side_expr(f'"{tmap["bs_flag"]}"') if tmap["bs_flag"] else "0"
+
+        if tmap["exec_type"]:
+            et_u = f'upper(trim(CAST("{tmap["exec_type"]}" AS VARCHAR)))'
+            is_can_cond = f"({et_u} IN ('4','52','C','CANCEL','D') OR ({ex == 'SZSE'} AND (({t_bid_sql} > 0) <> ({t_ask_sql} > 0)) AND {t_tk_sql} = 0))"
+        else:
+            is_can_cond = f"({ex == 'SZSE'} AND (({t_bid_sql} > 0) <> ({t_ask_sql} > 0)) AND {t_tk_sql} = 0)"
+
+        # Single vectorized DuckDB query: normalize, UNION ALL, count channels & sort!
+        sql_merged = f"""
+        WITH o_norm AS (
+            SELECT
+                {o_time_sql} AS ts_us,
+                {o_seq_sql} AS seq,
+                {o_ch_sql} AS ch,
+                CAST({o_prio_sql} AS TINYINT) AS prio,
+                CAST({o_kind_sql} AS UTINYINT) AS raw_kind,
+                {o_id_sql} AS primary_id,
+                0::BIGINT AS secondary_id,
+                CAST({o_side_sql} AS TINYINT) AS side,
+                {o_tk_sql} AS tick,
+                {o_qty_sql} AS qty,
+                CAST({o_ot_sql} AS UTINYINT) AS ord_type
+            FROM _raw_orders
+            {o_where}
+        ),
+        t_norm AS (
+            SELECT
+                {t_time_sql} AS ts_us,
+                {t_seq_sql} AS seq,
+                {t_ch_sql} AS ch,
+                CAST(CASE WHEN {is_can_cond} THEN 2 ELSE 1 END AS TINYINT) AS prio,
+                CAST(CASE WHEN {is_can_cond} THEN {KIND_CANCEL} ELSE {KIND_FILL} END AS UTINYINT) AS raw_kind,
+                CASE WHEN {is_can_cond} THEN (CASE WHEN {t_bid_sql} > 0 THEN {t_bid_sql} ELSE {t_ask_sql} END) ELSE {t_bid_sql} END AS primary_id,
+                CASE WHEN {is_can_cond} THEN 0::BIGINT ELSE {t_ask_sql} END AS secondary_id,
+                CAST(CASE WHEN {is_can_cond} THEN (CASE WHEN {t_bid_sql} > 0 THEN 1 WHEN {t_ask_sql} > 0 THEN -1 ELSE 0 END) ELSE {t_agg_sql} END AS TINYINT) AS side,
+                {t_tk_sql} AS tick,
+                {t_qty_sql} AS qty,
+                CAST({ORD_LIMIT} AS UTINYINT) AS ord_type
+            FROM _raw_trades
+            {t_where}
+        ),
+        merged AS (
+            SELECT * FROM o_norm WHERE ts_us IS NOT NULL AND qty > 0 {o_filter_status.replace(f'"{omap["ord_type"]}"', 'ord_type') if False else ''}
+            UNION ALL
+            SELECT * FROM t_norm WHERE ts_us IS NOT NULL AND qty > 0 AND (raw_kind <> {KIND_CANCEL} OR primary_id > 0)
+        )
+        SELECT * FROM merged
+        """
+        # Filter SSE status rows inside o_norm directly before UNION
+        if ex == "SSE" and omap["ord_type"]:
+            ot_u = f'upper(trim(CAST("{omap["ord_type"]}" AS VARCHAR)))'
+            if o_where:
+                o_where_eff = f"{o_where} AND {ot_u} NOT IN ('S','STATUS')"
+            else:
+                o_where_eff = f"WHERE {ot_u} NOT IN ('S','STATUS')"
+            sql_merged = sql_merged.replace(f"FROM _raw_orders\n            {o_where}", f"FROM _raw_orders\n            {o_where_eff}")
+
+        con.execute(f"CREATE TEMP TABLE _merged AS {sql_merged}")
+        n_valid = int(con.execute("SELECT count(*) FROM _merged").fetchone()[0])
+        if n_valid == 0:
+            raise ValueError("导入的委托/成交表中没有处于 A 股交易时段 (09:15–15:00) 的有效记录")
+
+        audit.dropped_out_of_session = max(0, (n_ord + n_trd) - n_valid)
+        audit.market_or_best_orders = int(con.execute(f"SELECT count(*) FROM _merged WHERE ord_type <> {ORD_LIMIT}").fetchone()[0])
+
+        n_ch = int(con.execute("SELECT count(DISTINCT ch) FROM _merged").fetchone()[0])
+        if has_unified_seq and n_ch <= 1:
+            order_clause = "ORDER BY seq ASC, prio ASC"
+        elif has_unified_seq:
+            order_clause = "ORDER BY ts_us ASC, seq ASC, prio ASC"
+        else:
+            order_clause = "ORDER BY ts_us ASC, prio ASC, seq ASC"
+            audit.warnings.append("检测到非统一序号双表，已按 (时间戳, 委托→成交→撤单, 表内序号) 归并")
+
+        out = con.execute(
+            f"SELECT ts_us, seq, raw_kind, primary_id, secondary_id, side, tick, qty, ord_type FROM _merged {order_clause}"
+        ).fetchnumpy()
     finally:
         con.close()
-
-    ex = exchange.upper() if exchange and exchange.lower() != "auto" else _detect_exchange_auto(o_cols, t_cols)
-    if ex not in ("SZSE", "SSE"):
-        raise ValueError(f"Unsupported dual-table exchange: {exchange}. Expected 'szse', 'sse', or 'auto'.")
-
-    omap = resolve_columns(o_cols, ORDER_ALIASES, order_col_map)
-    tmap = resolve_columns(t_cols, TRADE_ALIASES, trade_col_map)
-
-    for req in ("time", "price", "qty", "side"):
-        if not omap[req]:
-            raise ValueError(f"委托表缺少必要字段 '{req}'（现有列：{o_cols}）")
-    if not omap["order_id"] and not omap["seq"]:
-        raise ValueError(f"委托表缺少委托号/序号列（现有列：{o_cols}）")
-    for req in ("time", "price", "qty", "buy_id", "sell_id"):
-        if not tmap[req]:
-            raise ValueError(f"成交表缺少必要字段 '{req}'（现有列：{t_cols}）")
-
-    n_ord = len(o_data[omap["time"]])
-    n_trd = len(t_data[tmap["time"]])
-    audit = DataAuditReport(raw_order_rows=n_ord, raw_trade_rows=n_trd)
-
-    # Detect symbol name
-    det_sym = symbol or ""
-    if not det_sym and omap["symbol"] and n_ord > 0:
-        det_sym = str(o_data[omap["symbol"]][0]).strip()
-    if not det_sym:
-        det_sym = Path(order_csv).stem
-
-    # Detect price scale from samples
-    sample_px: list[float] = []
-    o_px_arr = o_data[omap["price"]]
-    t_px_arr = t_data[tmap["price"]]
-    for i in range(0, min(n_ord, 500)):
-        v = _to_float(o_px_arr[i])
-        if v > 0:
-            sample_px.append(v)
-    for i in range(0, min(n_trd, 500)):
-        v = _to_float(t_px_arr[i])
-        if v > 0:
-            sample_px.append(v)
-    scale = detect_price_scale(sample_px, price_scale)
-    audit.detected_price_scale = scale
-
-    # Allocate output buffers (upper bound n_ord + n_trd)
-    cap = n_ord + n_trd
-    ts_us = np.empty(cap, dtype=np.int64)
-    seq_arr = np.empty(cap, dtype=np.int64)
-    ch_arr = np.empty(cap, dtype=np.int64)
-    prio_arr = np.empty(cap, dtype=np.int8)
-    raw_kind = np.empty(cap, dtype=np.uint8)
-    primary_id = np.empty(cap, dtype=np.int64)
-    secondary_id = np.empty(cap, dtype=np.int64)
-    side_arr = np.empty(cap, dtype=np.int8)
-    tick_arr = np.empty(cap, dtype=np.int32)
-    qty_arr = np.empty(cap, dtype=np.int64)
-    ord_type_arr = np.empty(cap, dtype=np.uint8)
-
-    # Check if both tables share unified sequence numbers
-    has_unified_seq = bool(omap["seq"] and tmap["seq"])
-    if ex == "SSE":
-        # Legacy SSE has separate OrderIndex and TradeIndex (not comparable directly)
-        o_seq_name = (omap["seq"] or "").lower()
-        t_seq_name = (tmap["seq"] or "").lower()
-        if "biz" not in o_seq_name and "main" not in o_seq_name and o_seq_name != t_seq_name:
-            has_unified_seq = False
-
-    w = 0
-    # 1) Parse order rows
-    o_time = o_data[omap["time"]]
-    o_id_col = o_data[omap["order_id"] or omap["seq"]]
-    o_seq_col = o_data[omap["seq"] or omap["order_id"]]
-    o_ch_col = o_data[omap["channel"]] if omap["channel"] else None
-    o_qty = o_data[omap["qty"]]
-    o_side = o_data[omap["side"]]
-    o_otype = o_data[omap["ord_type"]] if omap["ord_type"] else None
-
-    for i in range(n_ord):
-        t = parse_a_share_time(o_time[i])
-        if t is None:
-            audit.dropped_out_of_session += 1
-            continue
-        q = _to_int(o_qty[i])
-        if q <= 0:
-            continue
-        oid = _to_int(o_id_col[i])
-        sq = _to_int(o_seq_col[i], i + 1)
-        sd = parse_side(o_side[i])
-        px = _to_float(o_px_arr[i]) / scale
-        tk = int(round(px * 100)) if px > 0 else 0
-        ch = _to_int(o_ch_col[i]) if o_ch_col is not None else 0
-
-        ot_str = str(o_otype[i]).strip().upper() if o_otype is not None else ""
-        if ex == "SSE":
-            if ot_str in ("S", "STATUS"):
-                continue
-            if ot_str in ("D", "CANCEL", "C", "DEL"):
-                rk = KIND_CANCEL
-                ot = ORD_LIMIT
-                pr = 2
-            else:
-                rk = KIND_ADD
-                ot = ORD_MARKET if tk == 0 else ORD_LIMIT
-                pr = 0
-        else:
-            rk = KIND_ADD
-            ot = _parse_szse_ord_type(ot_str)
-            if ot != ORD_LIMIT:
-                audit.market_or_best_orders += 1
-            pr = 0
-
-        ts_us[w] = t
-        seq_arr[w] = sq
-        ch_arr[w] = ch
-        prio_arr[w] = pr
-        raw_kind[w] = rk
-        primary_id[w] = oid
-        secondary_id[w] = 0
-        side_arr[w] = sd
-        tick_arr[w] = tk
-        qty_arr[w] = q
-        ord_type_arr[w] = ot
-        w += 1
-
-    # 2) Parse trade rows
-    t_time = t_data[tmap["time"]]
-    t_seq_col = t_data[tmap["seq"]] if tmap["seq"] else None
-    t_ch_col = t_data[tmap["channel"]] if tmap["channel"] else None
-    t_qty = t_data[tmap["qty"]]
-    t_buy = t_data[tmap["buy_id"]]
-    t_sell = t_data[tmap["sell_id"]]
-    t_exec = t_data[tmap["exec_type"]] if tmap["exec_type"] else None
-    t_bs = t_data[tmap["bs_flag"]] if tmap["bs_flag"] else None
-
-    for i in range(n_trd):
-        t = parse_a_share_time(t_time[i])
-        if t is None:
-            audit.dropped_out_of_session += 1
-            continue
-        q = _to_int(t_qty[i])
-        if q <= 0:
-            continue
-        bid_id = _to_int(t_buy[i])
-        ask_id = _to_int(t_sell[i])
-        sq = _to_int(t_seq_col[i], i + 1) if t_seq_col is not None else (i + 1)
-        ch = _to_int(t_ch_col[i]) if t_ch_col is not None else 0
-        px = _to_float(t_px_arr[i]) / scale
-        tk = int(round(px * 100)) if px > 0 else 0
-
-        exec_str = str(t_exec[i]).strip().upper() if t_exec is not None else "F"
-        is_cancel = exec_str in ("4", "52", "C", "CANCEL", "D") or (
-            ex == "SZSE" and ((bid_id == 0) ^ (ask_id == 0)) and tk == 0
-        )
-
-        if is_cancel:
-            target_id = bid_id if bid_id > 0 else ask_id
-            target_side = BID if bid_id > 0 else (ASK if ask_id > 0 else UNKNOWN_SIDE)
-            if target_id <= 0:
-                continue
-            ts_us[w] = t
-            seq_arr[w] = sq
-            ch_arr[w] = ch
-            prio_arr[w] = 2
-            raw_kind[w] = KIND_CANCEL
-            primary_id[w] = target_id
-            secondary_id[w] = 0
-            side_arr[w] = target_side
-            tick_arr[w] = tk
-            qty_arr[w] = q
-            ord_type_arr[w] = ORD_LIMIT
-            w += 1
-        else:
-            agg = parse_side(t_bs[i]) if t_bs is not None else UNKNOWN_SIDE
-            ts_us[w] = t
-            seq_arr[w] = sq
-            ch_arr[w] = ch
-            prio_arr[w] = 1
-            raw_kind[w] = KIND_FILL
-            primary_id[w] = bid_id
-            secondary_id[w] = ask_id
-            side_arr[w] = agg
-            tick_arr[w] = tk
-            qty_arr[w] = q
-            ord_type_arr[w] = ORD_LIMIT
-            w += 1
-
-    if w == 0:
-        raise ValueError("导入的委托/成交表中没有处于 A 股交易时段 (09:15–15:00) 的有效记录")
-
-    # Trim to valid count w
-    ts_us = ts_us[:w]
-    seq_arr = seq_arr[:w]
-    ch_arr = ch_arr[:w]
-    prio_arr = prio_arr[:w]
-    raw_kind = raw_kind[:w]
-    primary_id = primary_id[:w]
-    secondary_id = secondary_id[:w]
-    side_arr = side_arr[:w]
-    tick_arr = tick_arr[:w]
-    qty_arr = qty_arr[:w]
-    ord_type_arr = ord_type_arr[:w]
-
-    # Stable merge sort:
-    # Unified sequence (SZSE ApplSeqNum / SSE BizIndex): sort by (channel, seq, prio)
-    # Wait: if single stock spans multiple channels (rare), fall back to (ts_us, seq)
-    unique_channels = len(np.unique(ch_arr))
-    if has_unified_seq and unique_channels <= 1:
-        order = np.lexsort((prio_arr, seq_arr))
-    elif has_unified_seq:
-        order = np.lexsort((prio_arr, seq_arr, ts_us))
-    else:
-        # Legacy SSE: separate sequence spaces -> sort by (ts_us, prio[ADD<FILL<CANCEL], seq)
-        order = np.lexsort((seq_arr, prio_arr, ts_us))
-        audit.warnings.append("检测到非统一序号双表，已按 (时间戳, 委托→成交→撤单, 表内序号) 归并")
 
     caps = DataCapabilities(
         exchange=ex,
@@ -400,93 +359,60 @@ def load_dual_table_csv(
     return RawMergedStream(
         exchange=ex,
         symbol=det_sym,
-        n=w,
-        ts_us=ts_us[order],
-        seq=seq_arr[order],
-        raw_kind=raw_kind[order],
-        primary_id=primary_id[order],
-        secondary_id=secondary_id[order],
-        side=side_arr[order],
-        tick=tick_arr[order],
-        qty=qty_arr[order],
-        ord_type=ord_type_arr[order],
+        n=n_valid,
+        ts_us=np.ascontiguousarray(out["ts_us"], dtype=np.int64),
+        seq=np.ascontiguousarray(out["seq"], dtype=np.int64),
+        raw_kind=np.ascontiguousarray(out["raw_kind"], dtype=np.uint8),
+        primary_id=np.ascontiguousarray(out["primary_id"], dtype=np.int64),
+        secondary_id=np.ascontiguousarray(out["secondary_id"], dtype=np.int64),
+        side=np.ascontiguousarray(out["side"], dtype=np.int8),
+        tick=np.ascontiguousarray(out["tick"], dtype=np.int32),
+        qty=np.ascontiguousarray(out["qty"], dtype=np.int64),
+        ord_type=np.ascontiguousarray(out["ord_type"], dtype=np.uint8),
         capabilities=caps,
         audit=audit,
     )
 
 
 def load_single_mbo_csv(csv_path: str, symbol: str | None = None) -> RawMergedStream:
-    """Backward-compatible adapter for TickAtlas v0.1 single-table MBO CSV."""
+    """Backward-compatible vectorized DuckDB adapter for TickAtlas v0.1 single-table MBO CSV."""
     con = duckdb.connect(":memory:")
     try:
-        cols, data = _read_csv_duckdb(con, csv_path, symbol=symbol)
+        rel = _read_rel(con, csv_path)
+        cols = list(rel.columns)
+        omap = resolve_columns(cols, ORDER_ALIASES)
+        for req in ("time", "order_id", "ord_type", "side", "price", "qty"):
+            if not omap[req]:
+                raise ValueError(f"单表 MBO CSV 缺少字段 '{req}'（现有列：{cols}）")
+        con.register("_mbo", rel)
+        n_raw = int(con.execute("SELECT count(*) FROM _mbo").fetchone()[0])
+        t_sql = _sql_session_us_expr(f'"{omap["time"]}"')
+        id_sql = _sql_int_expr(f'"{omap["order_id"]}"')
+        sd_sql = _sql_side_expr(f'"{omap["side"]}"')
+        tk_sql = f'COALESCE(CAST(round(TRY_CAST("{omap["price"]}" AS DOUBLE) * 100.0) AS INTEGER), 0)'
+        qty_sql = _sql_int_expr(f'"{omap["qty"]}"')
+        act_u = f'upper(trim(CAST("{omap["ord_type"]}" AS VARCHAR)))'
+
+        out = con.execute(
+            f"""
+            SELECT
+                {t_sql} AS ts_us,
+                row_number() OVER () AS seq,
+                CAST(CASE WHEN {act_u}='ADD' THEN {KIND_ADD} WHEN {act_u}='FILL' THEN {KIND_FILL} ELSE {KIND_CANCEL} END AS UTINYINT) AS raw_kind,
+                CASE WHEN {act_u}='FILL' AND {sd_sql} = -1 THEN 0::BIGINT ELSE {id_sql} END AS primary_id,
+                CASE WHEN {act_u}='FILL' AND {sd_sql} = -1 THEN {id_sql} ELSE 0::BIGINT END AS secondary_id,
+                CAST(CASE WHEN {act_u}='FILL' THEN (-{sd_sql}) ELSE {sd_sql} END AS TINYINT) AS side,
+                {tk_sql} AS tick,
+                {qty_sql} AS qty
+            FROM _mbo
+            WHERE {t_sql} IS NOT NULL AND {qty_sql} > 0 AND {act_u} IN ('ADD','FILL','CANCEL')
+            """
+        ).fetchnumpy()
     finally:
         con.close()
 
-    omap = resolve_columns(cols, ORDER_ALIASES)
-    for req in ("time", "order_id", "ord_type", "side", "price", "qty"):
-        if not omap[req]:
-            raise ValueError(f"单表 MBO CSV 缺少字段 '{req}'（现有列：{cols}）")
-
-    n = len(data[omap["time"]])
-    audit = DataAuditReport(raw_order_rows=n, raw_trade_rows=0)
-    ts_us = np.empty(n, dtype=np.int64)
-    seq_arr = np.empty(n, dtype=np.int64)
-    raw_kind = np.empty(n, dtype=np.uint8)
-    primary_id = np.empty(n, dtype=np.int64)
-    secondary_id = np.zeros(n, dtype=np.int64)
-    side_arr = np.empty(n, dtype=np.int8)
-    tick_arr = np.empty(n, dtype=np.int32)
-    qty_arr = np.empty(n, dtype=np.int64)
-    ord_type_arr = np.zeros(n, dtype=np.uint8)
-
-    c_time = data[omap["time"]]
-    c_id = data[omap["order_id"]]
-    c_act = data[omap["ord_type"]]
-    c_side = data[omap["side"]]
-    c_px = data[omap["price"]]
-    c_qty = data[omap["qty"]]
-
-    w = 0
-    for i in range(n):
-        t = parse_a_share_time(c_time[i])
-        if t is None:
-            audit.dropped_out_of_session += 1
-            continue
-        act = str(c_act[i]).strip().upper()
-        sd = parse_side(c_side[i])
-        oid = _to_int(c_id[i])
-        tk = int(round(_to_float(c_px[i]) * 100))
-        q = _to_int(c_qty[i])
-        if q <= 0:
-            continue
-        ts_us[w] = t
-        seq_arr[w] = i + 1
-        tick_arr[w] = tk
-        qty_arr[w] = q
-        if act == "ADD":
-            raw_kind[w] = KIND_ADD
-            primary_id[w] = oid
-            side_arr[w] = sd
-        elif act == "CANCEL":
-            raw_kind[w] = KIND_CANCEL
-            primary_id[w] = oid
-            side_arr[w] = sd
-        elif act == "FILL":
-            raw_kind[w] = KIND_FILL
-            # Passive side in v0.1 MBO: resting BID fill => aggressive SELL (-1)
-            if sd == BID:
-                primary_id[w] = oid
-                secondary_id[w] = 0
-                side_arr[w] = ASK
-            else:
-                primary_id[w] = 0
-                secondary_id[w] = oid
-                side_arr[w] = BID
-        else:
-            continue
-        w += 1
-
+    n = len(out["ts_us"])
+    audit = DataAuditReport(raw_order_rows=n_raw, raw_trade_rows=0, dropped_out_of_session=max(0, n_raw - n))
     det_sym = symbol or Path(csv_path).stem
     caps = DataCapabilities(
         exchange="MBO",
@@ -502,16 +428,16 @@ def load_single_mbo_csv(csv_path: str, symbol: str | None = None) -> RawMergedSt
     return RawMergedStream(
         exchange="MBO",
         symbol=det_sym,
-        n=w,
-        ts_us=ts_us[:w],
-        seq=seq_arr[:w],
-        raw_kind=raw_kind[:w],
-        primary_id=primary_id[:w],
-        secondary_id=secondary_id[:w],
-        side=side_arr[:w],
-        tick=tick_arr[:w],
-        qty=qty_arr[:w],
-        ord_type=ord_type_arr[:w],
+        n=n,
+        ts_us=np.ascontiguousarray(out["ts_us"], dtype=np.int64),
+        seq=np.ascontiguousarray(out["seq"], dtype=np.int64),
+        raw_kind=np.ascontiguousarray(out["raw_kind"], dtype=np.uint8),
+        primary_id=np.ascontiguousarray(out["primary_id"], dtype=np.int64),
+        secondary_id=np.ascontiguousarray(out["secondary_id"], dtype=np.int64),
+        side=np.ascontiguousarray(out["side"], dtype=np.int8),
+        tick=np.ascontiguousarray(out["tick"], dtype=np.int32),
+        qty=np.ascontiguousarray(out["qty"], dtype=np.int64),
+        ord_type=np.zeros(n, dtype=np.uint8),
         capabilities=caps,
         audit=audit,
     )

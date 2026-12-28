@@ -1,12 +1,16 @@
 import type {
+  BatchAlphaPayload,
   BookLevelRow,
   BookL3Payload,
+  CatalogScanPayload,
   DataAuditReport,
   DataCapabilities,
   DiagnosticCase,
   DiagnosticsPayload,
   EventsPagePayload,
+  FactorComparePayload,
   FactorMeta,
+  LiveMonitorPayload,
   OrderLifecyclePayload,
 } from '../protocol/types.ts'
 
@@ -47,10 +51,15 @@ export function renderDomPanel(
   els.askTotal.textContent = fmtNum(book.askTotal)
   els.bidRatioBar.style.width = `${Math.round((book.bidTotal / tot) * 100)}%`
 
-  // Far-depth overflow radar alert banner
+  // Far-depth overflow & Limit-Seal cancel radar alert banner
   const fAsk = Math.round(book.farCancelAsk)
   const fBid = Math.round(book.farCancelBid)
-  if (fAsk >= 4000 && fBid >= 4000) {
+  const sealTot = Math.round((book.sealCancelBid ?? 0) + (book.sealCancelAsk ?? 0))
+  if (sealTot >= 2000) {
+    els.deepAlert.className = 'deep-alert danger'
+    els.deepTitle.textContent = '⚠ 涨跌停封单撤单加速'
+    els.deepVal.textContent = `涨停封买撤:${fmtNum(book.sealCancelBid ?? 0)} | 跌停封卖撤:${fmtNum(book.sealCancelAsk ?? 0)}`
+  } else if (fAsk >= 4000 && fBid >= 4000) {
     els.deepAlert.className = 'deep-alert danger'
     els.deepTitle.textContent = '⚠ 流动性枯竭预警 · 跨档位同步撤离'
     els.deepVal.textContent = `>卖10 净撤 ${fmtNum(fAsk)} | <买10 净撤 ${fmtNum(fBid)}`
@@ -83,12 +92,13 @@ export function renderDomPanel(
       .map((row) => {
         const sideLabel = `${isAsk ? '卖' : '买'}${row.level}`
         const cls = isAsk ? 'ask' : 'bid'
+        const pxBtn = `<button type="button" class="px-strip-btn ${cls}" data-strip-tick="${row.tick}" title="点击展开 ¥${row.price.toFixed(2)} 单价位无损差分带 (+ADD/-FILL/-CANCEL)">${row.price.toFixed(2)}</button>`
         if (domMode === 'l2') {
           const pct = Math.min(100, (row.qty / maxQty) * 100)
           return `<div class="dom-row-l2">
             <div class="dom-bar ${cls}" style="width:${pct.toFixed(1)}%"></div>
             <span class="lvl-lbl">${sideLabel}</span>
-            <span class="${cls}">${row.price.toFixed(2)}</span>
+            ${pxBtn}
             <span class="ord-cnt">${row.orderCount}笔</span>
             <span class="qty-col">${fmtNum(row.qty)}</span>
           </div>`
@@ -111,7 +121,7 @@ export function renderDomPanel(
         const dCls = row.delta > 0 ? 'bid' : row.delta < 0 ? 'ask' : 'muted'
         return `<div class="dom-row-l3">
           <span class="lvl-lbl">${sideLabel}</span>
-          <span class="${cls}">${row.price.toFixed(2)}</span>
+          ${pxBtn}
           <div class="l3-track">
             <div class="l3-ghost ${ghostDrop}" style="width:${prevPct.toFixed(1)}%"></div>
             ${bricksHtml}
@@ -131,10 +141,14 @@ export function renderAlphaLab(
   factor: FactorMeta | null,
   diag: DiagnosticsPayload | null,
   caseTab: 'worstMisses' | 'bestHits' | 'extremes',
+  allFactors: FactorMeta[],
+  compareResult: FactorComparePayload | null,
+  compareOtherId: string,
   container: HTMLElement,
 ): void {
   if (!factor || !diag) {
-    container.innerHTML = '<div class="empty-lab">尚未编译或导入 Alpha 因子。请在下方「Alpha 公式编辑器」运行模板，或从 Jupyter SDK 推送因子。</div>'
+    container.innerHTML =
+      '<div class="empty-lab">尚未编译或导入 Alpha 因子。请在下方「Alpha 公式编辑器」运行模板（支持 1s / 100ms / 500ms / 事件柱 / 成交量柱），或从 Jupyter SDK 推送因子。</div>'
     return
   }
 
@@ -144,6 +158,31 @@ export function renderAlphaLab(
   const causalIcon = c.passed ? '✓' : '⚠'
   const provLabel =
     factor.provenance === 'python_sdk' ? 'Jupyter SDK' : factor.provenance === 'sidecar_file' ? '外部文件侧载' : '因果沙盒'
+  const gridBadge = factor.grid || diag.grid || '1s'
+
+  // L3 FIFO Maker Queue Fill Simulator Block
+  const mk = diag.maker
+  let makerHtml = ''
+  if (mk && mk.available) {
+    const adv = mk.makerAdvantageBps ?? 0
+    makerHtml = `
+      <div class="lab-block maker-box">
+        <div class="maker-head">
+          <h4>真实 L3 FIFO 队列 Maker 模拟 (${diag.focusHorizonSec}s)</h4>
+          <span class="badge ${adv >= 0 ? 'emerald' : 'amber'}">Maker ${adv >= 0 ? '+' : ''}${adv.toFixed(1)}bp</span>
+        </div>
+        <div class="maker-grid">
+          <div><small>Taker 扣点差</small><strong class="${(mk.takerExecBps ?? 0) >= 0 ? 'bid' : 'ask'}">${(mk.takerExecBps ?? 0) >= 0 ? '+' : ''}${(mk.takerExecBps ?? 0).toFixed(1)} bp</strong></div>
+          <div><small>Maker 排队净收益</small><strong class="${mk.makerNetBps >= 0 ? 'bid' : 'ask'}">${mk.makerNetBps >= 0 ? '+' : ''}${mk.makerNetBps.toFixed(1)} bp</strong></div>
+          <div><small>队列成交率</small><strong>${mk.fillRatePct.toFixed(1)}% (${mk.filledCount}/${mk.simulatedSignals})</strong></div>
+          <div><small>均排队 / 队前</small><strong>${Math.round(mk.avgWaitMs)}ms · ${fmtNum(mk.avgQueueAhead)}手</strong></div>
+          <div><small>1s 逆向选择</small><strong class="${mk.adverseSel1sBps >= 0 ? 'bid' : 'ask'}">${mk.adverseSel1sBps >= 0 ? '+' : ''}${mk.adverseSel1sBps.toFixed(1)} bp</strong></div>
+          <div><small>5s 逆向选择</small><strong class="${mk.adverseSel5sBps >= 0 ? 'bid' : 'ask'}">${mk.adverseSel5sBps >= 0 ? '+' : ''}${mk.adverseSel5sBps.toFixed(1)} bp</strong></div>
+        </div>
+      </div>`
+  } else if (mk && !mk.available) {
+    makerHtml = `<div class="lab-block maker-box"><div class="empty-mini">${escapeHtml(mk.reason || '当前数据源不支持 L3 FIFO 队列模拟')}</div></div>`
+  }
 
   const horizonRows = diag.horizons
     .map((h) => {
@@ -185,6 +224,37 @@ export function renderAlphaLab(
     })
     .join('')
 
+  // Factor A/B Orthogonalized Comparison Block
+  const others = allFactors.filter((x) => x.id !== factor.id)
+  let abHtml = ''
+  if (others.length > 0) {
+    const selB = others.some((x) => x.id === compareOtherId) ? compareOtherId : others[0].id
+    const opts = others
+      .map((x) => `<option value="${escapeHtml(x.id)}" ${x.id === selB ? 'selected' : ''}>${escapeHtml(x.name)} (${x.grid})</option>`)
+      .join('')
+    let resHtml = '<div class="empty-mini" style="padding:8px">点击「正交对比」计算因子相关度与残差增量 IC</div>'
+    if (compareResult && !compareResult.error) {
+      resHtml = `
+        <div class="ab-metrics">
+          <div><small>Spearman 相关</small><strong>${compareResult.spearmanCorr.toFixed(3)}</strong></div>
+          <div><small>等权组合 RankIC</small><strong class="${compareResult.comboRankIc >= 0 ? 'bid' : 'ask'}">${compareResult.comboRankIc.toFixed(4)}</strong></div>
+          <div><small>${escapeHtml(compareResult.factorA.name.slice(0, 7))} ⊥ B</small><strong class="${compareResult.factorA.orthRankIc >= 0 ? 'bid' : 'ask'}">${compareResult.factorA.orthRankIc.toFixed(4)}</strong></div>
+          <div><small>${escapeHtml(compareResult.factorB.name.slice(0, 7))} ⊥ A</small><strong class="${compareResult.factorB.orthRankIc >= 0 ? 'bid' : 'ask'}">${compareResult.factorB.orthRankIc.toFixed(4)}</strong></div>
+        </div>`
+    } else if (compareResult?.error) {
+      resHtml = `<div class="empty-mini">${escapeHtml(compareResult.error)}</div>`
+    }
+    abHtml = `
+      <div class="lab-block ab-box">
+        <h4>双因子 A/B 正交对比 (增量 Alpha 检验)</h4>
+        <div class="ab-controls">
+          <select id="compareFactorSelect" aria-label="对比因子 B">${opts}</select>
+          <button type="button" class="outline-btn" data-run-compare="1">正交对比</button>
+        </div>
+        ${resHtml}
+      </div>`
+  }
+
   const cases: DiagnosticCase[] = diag.cases[caseTab] || []
   const caseRows = cases.length
     ? cases
@@ -201,15 +271,22 @@ export function renderAlphaLab(
 
   container.innerHTML = `
     <div class="causal-banner ${causalCls}">
-      <strong>${causalIcon} ${provLabel}</strong>
+      <div class="causal-top">
+        <strong>${causalIcon} ${provLabel} · 网格 ${escapeHtml(gridBadge)}</strong>
+        <div class="export-btns">
+          <button type="button" class="mini-btn" data-export-factor="polars">导出 Polars</button>
+          <button type="button" class="mini-btn" data-export-factor="numpy">NumPy</button>
+        </div>
+      </div>
       <span>${escapeHtml(c.message)}</span>
     </div>
     <div class="lab-kpis">
       <div class="kpi"><small>RankIC (${diag.focusHorizonSec}s)</small><strong class="${(fs?.rankIc ?? 0) >= 0 ? 'bid' : 'ask'}">${(fs?.rankIc ?? 0).toFixed(4)}</strong></div>
       <div class="kpi"><small>Mid 均值</small><strong class="${(fs?.meanMidBps ?? 0) >= 0 ? 'bid' : 'ask'}">${(fs?.meanMidBps ?? 0) >= 0 ? '+' : ''}${(fs?.meanMidBps ?? 0).toFixed(1)} bp</strong></div>
-      <div class="kpi"><small>扣点差 Exec</small><strong class="${(fs?.meanExecBps ?? 0) >= 0 ? 'bid' : 'ask'}">${(fs?.meanExecBps ?? 0) >= 0 ? '+' : ''}${(fs?.meanExecBps ?? 0).toFixed(1)} bp</strong></div>
+      <div class="kpi"><small>Taker 扣点差 Exec</small><strong class="${(fs?.meanExecBps ?? 0) >= 0 ? 'bid' : 'ask'}">${(fs?.meanExecBps ?? 0) >= 0 ? '+' : ''}${(fs?.meanExecBps ?? 0).toFixed(1)} bp</strong></div>
       <div class="kpi"><small>触发 / 半衰期</small><strong>${fs?.signalCount ?? 0}次 · ${diag.distribution.halfLifeSec}s</strong></div>
     </div>
+    ${makerHtml}
     <div class="lab-block">
       <h4>多视野收益对比（当前延迟 +${diag.latencyMs}ms）</h4>
       <table class="mini-table">
@@ -225,6 +302,7 @@ export function renderAlphaLab(
       <h4>五分位分层 Mid 收益（Q1→Q5）</h4>
       <div class="q-grid">${qBars || '<div class="empty-mini">样本不足</div>'}</div>
     </div>
+    ${abHtml}
     <div class="lab-block">
       <div class="case-head">
         <h4>极值与盈亏案例导航（点选直达现场）</h4>
@@ -237,6 +315,233 @@ export function renderAlphaLab(
       <div class="case-list">${caseRows}</div>
     </div>
   `
+}
+
+export function renderBatchLab(batch: BatchAlphaPayload | null, container: HTMLElement): void {
+  if (!batch) {
+    container.innerHTML =
+      '<div class="empty-lab">点击下方编辑器中的「跨日批量回测 (ICIR)」，将自动在所有已加载会话（含自动补齐的跨日/多股会话）上评估同一套因子，输出 ICIR、T-Stat、累计 Taker vs Maker 曲线及全局跨日打脸现场导航。</div>'
+    return
+  }
+
+  const agg = batch.aggregate
+  // Build crisp inline SVG cumulative Taker vs Maker curve
+  const tk = agg.cumTakerCurve
+  const mk = agg.cumMakerCurve
+  const allPts = [0, ...tk, ...mk]
+  const minY = Math.min(...allPts)
+  const maxY = Math.max(...allPts)
+  const ySpan = Math.max(1, maxY - minY)
+  const svgW = 310
+  const svgH = 74
+  const toPath = (arr: number[]) => {
+    if (!arr.length) return ''
+    const pts = [0, ...arr]
+    return pts
+      .map((v, i) => {
+        const x = (i / Math.max(1, pts.length - 1)) * (svgW - 12) + 6
+        const y = svgH - 8 - ((v - minY) / ySpan) * (svgH - 16)
+        return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`
+      })
+      .join(' ')
+  }
+  const zeroY = svgH - 8 - ((0 - minY) / ySpan) * (svgH - 16)
+
+  const sessRows = batch.sessions
+    .map(
+      (r) => `<tr data-batch-session="${escapeHtml(r.sessionId)}" class="clickable-row" title="点击切换至该会话">
+      <td>${escapeHtml(r.symbol)}</td>
+      <td class="${r.rankIc >= 0 ? 'bid' : 'ask'}">${r.rankIc.toFixed(3)}</td>
+      <td class="${r.takerExecBps >= 0 ? 'bid' : 'ask'}">${r.takerExecBps >= 0 ? '+' : ''}${r.takerExecBps.toFixed(1)}</td>
+      <td class="${r.makerNetBps >= 0 ? 'bid' : 'ask'}">${r.makerNetBps >= 0 ? '+' : ''}${r.makerNetBps.toFixed(1)}</td>
+      <td>${r.makerFillRatePct.toFixed(0)}%</td>
+    </tr>`,
+    )
+    .join('')
+
+  const renderCases = (list: DiagnosticCase[], emptyMsg: string) =>
+    list.length
+      ? list
+          .map(
+            (cs) => `<button type="button" class="case-row batch-case" data-batch-jump="${escapeHtml(cs.sessionId || '')}:${cs.tsUs}" title="点击自动切换会话并直达微观盘口现场">
+          <span class="batch-sym">${escapeHtml((cs.symbol || '').slice(0, 9))}</span>
+          <span class="case-time">${cs.timeStr}</span>
+          <span class="case-sig ${cs.signal > 0 ? 'bid' : 'ask'}">${cs.signal > 0 ? '多' : '空'}</span>
+          <span class="case-ret ${cs.execBps >= 0 ? 'bid' : 'ask'}">${cs.execBps >= 0 ? '+' : ''}${cs.execBps.toFixed(1)}bp</span>
+        </button>`,
+          )
+          .join('')
+      : `<div class="empty-mini">${emptyMsg}</div>`
+
+  container.innerHTML = `
+    <div class="causal-banner ${batch.allCausalityPassed ? 'ok' : 'fail'}">
+      <strong>${batch.allCausalityPassed ? '✓' : '⚠'} ${escapeHtml(batch.name)} · ${batch.sessionCount} 会话 (${batch.grid})</strong>
+      <span>视野 ${batch.focusHorizonSec}s · 延迟 +${batch.latencyMs}ms · 全会话未来函数检测${batch.allCausalityPassed ? '通过' : '存在告警'}</span>
+    </div>
+    <div class="lab-kpis">
+      <div class="kpi"><small>跨日均 RankIC</small><strong class="${agg.meanRankIc >= 0 ? 'bid' : 'ask'}">${agg.meanRankIc.toFixed(4)}</strong></div>
+      <div class="kpi"><small>ICIR / T-Stat</small><strong class="${agg.icir >= 0 ? 'bid' : 'ask'}">${agg.icir.toFixed(2)} · t=${agg.tStat.toFixed(2)}</strong></div>
+      <div class="kpi"><small>Taker 均 Exec</small><strong class="${agg.meanTakerExecBps >= 0 ? 'bid' : 'ask'}">${agg.meanTakerExecBps >= 0 ? '+' : ''}${agg.meanTakerExecBps.toFixed(1)} bp</strong></div>
+      <div class="kpi"><small>Maker 均 Net</small><strong class="${agg.meanMakerNetBps >= 0 ? 'bid' : 'ask'}">${agg.meanMakerNetBps >= 0 ? '+' : ''}${agg.meanMakerNetBps.toFixed(1)} bp</strong></div>
+    </div>
+    <div class="lab-block">
+      <div class="curve-legend">
+        <h4>累计收益曲线 (bp)</h4>
+        <span><i class="dot-c maker"></i>Maker Net</span>
+        <span><i class="dot-c taker"></i>Taker Exec</span>
+      </div>
+      <svg class="batch-svg" viewBox="0 0 ${svgW} ${svgH}" width="100%" height="${svgH}" aria-label="累计 Taker 与 Maker 收益曲线">
+        <line x1="6" y1="${zeroY.toFixed(1)}" x2="${svgW - 6}" y2="${zeroY.toFixed(1)}" stroke="rgba(148,163,184,0.3)" stroke-dasharray="3 3" />
+        <path d="${toPath(tk)}" fill="none" stroke="#60a5fa" stroke-width="1.8" />
+        <path d="${toPath(mk)}" fill="none" stroke="#26d4ae" stroke-width="2" />
+      </svg>
+    </div>
+    <div class="lab-block">
+      <h4>逐会话回测明细（点击切换）</h4>
+      <table class="mini-table">
+        <thead><tr><th>标的</th><th>IC</th><th>Taker</th><th>Maker</th><th>成交率</th></tr></thead>
+        <tbody>${sessRows}</tbody>
+      </table>
+    </div>
+    <div class="lab-block">
+      <h4>跨日全局最惨打脸案例（一键跳现场）</h4>
+      <div class="case-list">${renderCases(batch.globalCases.worstMisses, '无全局打脸样本')}</div>
+    </div>
+    <div class="lab-block">
+      <h4>跨日全局最佳命中案例</h4>
+      <div class="case-list">${renderCases(batch.globalCases.bestHits, '无全局命中样本')}</div>
+    </div>
+  `
+}
+
+export function renderCatalogResults(cat: CatalogScanPayload, container: HTMLElement): void {
+  const pairHtml = cat.pairs.length
+    ? cat.pairs
+        .map(
+          (p, i) => `<div class="cat-item">
+          <div>
+            <strong>${escapeHtml(p.label)}</strong>
+            <small class="mono muted">${escapeHtml(p.exchange)} 双表自动配对 · ${escapeHtml(p.symbols.join(', ') || '全部标的')}</small>
+          </div>
+          <button type="button" class="primary-btn" data-cat-pair="${i}">加载双表</button>
+        </div>`,
+        )
+        .join('')
+    : ''
+
+  const fileHtml = cat.files.length
+    ? cat.files
+        .slice(0, 20)
+        .map(
+          (f) => `<div class="cat-item">
+          <div>
+            <strong class="mono">${escapeHtml(f.relPath)}</strong>
+            <small class="muted">${escapeHtml(f.kind)} · ${(f.sizeBytes / 1024).toFixed(0)} KB ${f.symbols.length ? `· ${escapeHtml(f.symbols.slice(0, 3).join(','))}` : ''}</small>
+          </div>
+          <button type="button" class="outline-btn" data-cat-file="${escapeHtml(f.path)}" data-cat-kind="${escapeHtml(f.kind)}">加载</button>
+        </div>`,
+        )
+        .join('')
+    : '<div class="empty-mini">目录下未发现 CSV / Parquet 行情文件</div>'
+
+  container.innerHTML = `
+    <div class="cat-root mono muted">目录: ${escapeHtml(cat.root)} (${cat.files.length} 个文件 · ${cat.pairs.length} 组双表配对)</div>
+    ${pairHtml ? `<div class="cat-group"><h4>自动配对的双表数据集</h4>${pairHtml}</div>` : ''}
+    <div class="cat-group"><h4>单文件 / MBP 快照 / Parquet</h4>${fileHtml}</div>
+  `
+}
+
+export function renderLiveMonitor(
+  live: LiveMonitorPayload,
+  cardsContainer: HTMLElement,
+  alertsContainer: HTMLElement,
+): void {
+  cardsContainer.innerHTML = live.stocks
+    .map((st) => {
+      const up = st.change >= 0
+      const tone = up ? 'bid' : 'ask'
+      const spk = st.sparkline
+      let pathD = ''
+      if (spk.length >= 2) {
+        const minP = Math.min(...spk)
+        const maxP = Math.max(...spk)
+        const sp = Math.max(0.01, maxP - minP)
+        pathD = spk
+          .map((p, i) => {
+            const x = (i / (spk.length - 1)) * 220
+            const y = 34 - ((p - minP) / sp) * 28
+            return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`
+          })
+          .join(' ')
+      }
+      const maxQ = Math.max(
+        100,
+        ...st.bids.map((b) => b.qty),
+        ...st.asks.map((a) => a.qty),
+      )
+      const asksHtml = [...st.asks]
+        .reverse()
+        .map((a) => {
+          const w = Math.min(100, (a.qty / maxQ) * 100)
+          return `<div class="live-lvl"><span class="ask">${a.price.toFixed(2)}</span><div class="live-bar-t"><i class="ask" style="width:${w.toFixed(0)}%"></i></div><span class="mono">${fmtNum(a.qty)}</span><small class="muted">${a.orders}笔</small></div>`
+        })
+        .join('')
+      const bidsHtml = st.bids
+        .map((b) => {
+          const w = Math.min(100, (b.qty / maxQ) * 100)
+          return `<div class="live-lvl"><span class="bid">${b.price.toFixed(2)}</span><div class="live-bar-t"><i class="bid" style="width:${w.toFixed(0)}%"></i></div><span class="mono">${fmtNum(b.qty)}</span><small class="muted">${b.orders}笔</small></div>`
+        })
+        .join('')
+      const farWarn = st.farAsk5s > 2500 || st.farBid5s > 2500
+      return `<article class="live-card${farWarn ? ' alert-ring' : ''}">
+        <div class="live-card-head">
+          <div>
+            <strong>${escapeHtml(st.symbol)}</strong>
+            <span class="muted">${escapeHtml(st.name)}</span>
+            <span class="badge sky">${escapeHtml(st.exchange)}</span>
+          </div>
+          <span class="mono muted">${escapeHtml(st.timeStr)}</span>
+        </div>
+        <div class="live-px-row">
+          <div class="live-px ${tone}">${st.close.toFixed(2)}</div>
+          <div class="live-chg ${tone}">${st.change >= 0 ? '+' : ''}${st.change.toFixed(2)} (${st.changePct >= 0 ? '+' : ''}${st.changePct.toFixed(2)}%)</div>
+          <svg class="live-spark" viewBox="0 0 220 38" width="120" height="32" aria-hidden="true">
+            <path d="${pathD}" fill="none" stroke="${up ? '#ff627a' : '#26d4ae'}" stroke-width="1.6" />
+          </svg>
+        </div>
+        <div class="live-depth-grid">
+          <div class="live-side">${asksHtml || '<div class="empty-mini">无卖盘</div>'}</div>
+          <div class="live-side">${bidsHtml || '<div class="empty-mini">无买盘</div>'}</div>
+        </div>
+        <div class="live-card-foot">
+          <span class="mono">CVD <b class="${st.cvd >= 0 ? 'bid' : 'ask'}">${st.cvd >= 0 ? '+' : ''}${fmtNum(st.cvd)}</b></span>
+          <span class="mono">远端撤 <b class="${farWarn ? 'warn' : ''}">${fmtNum(st.farAsk5s + st.farBid5s)}</b></span>
+          <span class="mono muted">${fmtNum(st.events)}笔</span>
+          <button type="button" class="outline-btn" data-live-open="${escapeHtml(st.symbol)}">进入 L3 复盘 ↗</button>
+        </div>
+      </article>`
+    })
+    .join('')
+
+  if (!live.alerts.length) {
+    alertsContainer.innerHTML = '<div class="empty-mini">等待实时微观结构异动信号（冰山吸收 / 晃骗撤单 / 远端同步撤离 / 封单撤离）…</div>'
+  } else {
+    alertsContainer.innerHTML = live.alerts
+      .slice(0, 40)
+      .map(
+        (al) => `<button type="button" class="live-alert-row ${al.severity}" data-live-open="${escapeHtml(al.symbol)}">
+        <div class="al-top">
+          <strong>${escapeHtml(al.symbol)} · ${escapeHtml(al.title)}</strong>
+          <span class="mono">${escapeHtml(al.timeStr)}</span>
+        </div>
+        <div class="al-bot mono">
+          <span>${escapeHtml(al.code)}</span>
+          <span>¥${al.price.toFixed(2)} × ${fmtNum(al.qty)}手</span>
+        </div>
+      </button>`,
+      )
+      .join('')
+  }
 }
 
 export function renderTapeRows(data: EventsPagePayload, tbody: HTMLElement): void {
@@ -274,9 +579,17 @@ export function renderTapeRows(data: EventsPagePayload, tbody: HTMLElement): voi
     .join('')
 }
 
-export function renderAuditPanel(caps: DataCapabilities, audit: DataAuditReport, sessionId: string, container: HTMLElement): void {
+export function renderAuditPanel(
+  caps: DataCapabilities,
+  audit: DataAuditReport,
+  sessionId: string,
+  container: HTMLElement,
+  engineBackend?: string,
+  fromCache?: boolean,
+): void {
   const cards: [string, string][] = [
     ['交易所协议', `${caps.exchange} · ${caps.bookType}`],
+    ['撮合引擎内核', `${engineBackend || 'Rust L3 Core'}${fromCache ? ' (缓存命中)' : ''}`],
     ['原始委托 / 成交行', `${fmtNum(audit.rawOrderRows)} / ${fmtNum(audit.rawTradeRows)}`],
     ['标准事件总数', fmtNum(audit.canonicalEvents)],
     ['开盘集合竞价事件', fmtNum(audit.openAuctionEvents)],
@@ -287,7 +600,6 @@ export function renderAuditPanel(caps: DataCapabilities, audit: DataAuditReport,
     ['未匹配被动成交', fmtNum(audit.unmatchedPassiveFills)],
     ['未匹配撤单', fmtNum(audit.unmatchedCancels)],
     ['价格自动缩放因子', `÷ ${audit.detectedPriceScale}`],
-    ['剔除时段外记录', fmtNum(audit.droppedOutOfSession)],
   ]
   const warns = audit.warnings.length
     ? `<div class="audit-warns">${audit.warnings.map((w) => `<div>⚠ ${escapeHtml(w)}</div>`).join('')}</div>`
@@ -311,6 +623,9 @@ s.push_fills([{"time": "09:48:15", "side": "S", "price": 25.37, "qty": 500, "lab
 export function renderOrderLifecycleModal(lc: OrderLifecyclePayload, container: HTMLElement): void {
   const tone = lc.side > 0 ? 'bid' : 'ask'
   const dirTxt = lc.side > 0 ? '买盘' : '卖盘'
+  const traj = lc.trajectory ?? []
+  const initAhead = traj.length ? traj[0].queueAhead : 0
+  const minRank = traj.length ? Math.min(...traj.map((p) => p.rank)) : 0
   const rows = lc.events
     .slice(0, 300)
     .map(
@@ -319,7 +634,7 @@ export function renderOrderLifecycleModal(lc: OrderLifecyclePayload, container: 
       <span>${ev.kindLabel}</span>
       <span>${fmtNum(ev.qty)}</span>
       <span>${fmtNum(ev.left)}</span>
-      <span>${ev.rank ? `${dirTxt[0]}${ev.rank}` : '>20'}</span>
+      <span>${ev.rank ? `${dirTxt[0]}${ev.rank}` : '&gt;20'}</span>
     </button>`,
     )
     .join('')
@@ -327,8 +642,10 @@ export function renderOrderLifecycleModal(lc: OrderLifecyclePayload, container: 
   container.innerHTML = `
     <div class="lc-summary">
       <h3 class="${tone}">${dirTxt} ¥${lc.price.toFixed(2)} · 委托 #${lc.orderId}</h3>
-      <p>初始 <b>${fmtNum(lc.initQty)}</b> 手 · 成交 <b>${fmtNum(lc.filledQty)}</b> · 撤单 <b>${fmtNum(lc.canceledQty)}</b> · 剩余 <b>${fmtNum(lc.remainingQty)}</b></p>
-      <button type="button" class="primary-btn" data-trace-span="${lc.startUs}:${lc.endUs}" data-trace-oid="${lc.orderId}">在主图高亮完整生命周期 & 定位 ↗</button>
+      <p>初始 <b>${fmtNum(lc.initQty)}</b> 手 · 成交 <b>${fmtNum(lc.filledQty)}</b> · 撤单 <b>${fmtNum(lc.canceledQty)}</b> · 剩余 <b>${fmtNum(lc.remainingQty)}</b>${traj.length ? ` · 入队排前 <b>${fmtNum(initAhead)}</b> 手 · 最高达 <b>${dirTxt[0]}${minRank}</b>` : ''}</p>
+      <div class="lc-actions">
+        <button type="button" class="primary-btn" data-trace-span="${lc.startUs}:${lc.endUs}" data-trace-oid="${lc.orderId}">在主图高亮轨迹 & 展开排队副轨 ↗</button>
+      </div>
     </div>
     <div class="lc-head"><span>时间</span><span>事件</span><span>手数</span><span>剩余</span><span>实时档位</span></div>
     <div class="lc-list">${rows}</div>

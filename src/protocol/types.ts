@@ -1,6 +1,7 @@
 export type ClockMode = 'physical' | 'event' | 'volume'
 export type AggMode = 'tw_avg' | 'max' | 'last'
 export type SubchartMode = 'cvd' | 'ofi' | 'alpha' | 'spread'
+export type AlphaGrid = '1s' | '100ms' | '500ms' | 'event_bar' | 'volume_bar'
 export type TapeFilter = 'all' | 'add' | 'fill' | 'cancel' | 'big_add' | 'big_cancel' | 'far_cancel'
 
 export interface DataCapabilities {
@@ -38,6 +39,9 @@ export interface SessionStats {
   close: number
   high: number
   low: number
+  limitUp?: number
+  limitDown?: number
+  limitPct?: number
   totalVol: number
   buyVol: number
   sellVol: number
@@ -48,6 +52,7 @@ export interface SessionStats {
   bigCancels: number
   farCancels: number
   maxLogQty: number
+  engineBackend?: string
 }
 
 export interface CausalityReport {
@@ -81,6 +86,22 @@ export interface LatencyPoint {
   hitRate: number
 }
 
+export interface MakerSimPayload {
+  available: boolean
+  reason?: string
+  simulatedSignals: number
+  filledCount: number
+  fillRatePct: number
+  avgWaitMs: number
+  avgQueueAhead: number
+  makerMidBps: number
+  makerNetBps: number
+  takerExecBps?: number
+  makerAdvantageBps?: number
+  adverseSel1sBps: number
+  adverseSel5sBps: number
+}
+
 export interface QuantileBin {
   label: string
   lo: number
@@ -102,15 +123,20 @@ export interface DiagnosticCase {
   midBps: number
   execBps: number
   spreadBps: number
+  sessionId?: string
+  label?: string
+  symbol?: string
 }
 
 export interface DiagnosticsPayload {
+  grid?: string
   focusHorizonSec: number
   latencyMs: number
   direction: number
   focusSummary: HorizonMetric | null
   horizons: HorizonMetric[]
   latencyCurve: LatencyPoint[]
+  maker?: MakerSimPayload
   quantiles: QuantileBin[]
   distribution: {
     finiteCount: number
@@ -134,6 +160,7 @@ export interface DiagnosticsPayload {
 export interface FactorMeta {
   id: string
   name: string
+  grid: AlphaGrid
   render: 'marker' | 'subchart'
   threshold: number
   signalMode: 'upper' | 'symmetric'
@@ -144,6 +171,72 @@ export interface FactorMeta {
   causality: CausalityReport
   triggerCount: number
   diagnostics: DiagnosticsPayload
+}
+
+export interface FactorComparePayload {
+  error?: string
+  focusHorizonSec: number
+  latencyMs: number
+  samples: number
+  pearsonCorr: number
+  spearmanCorr: number
+  comboRankIc: number
+  factorA: {
+    id: string
+    name: string
+    grid: string
+    rankIc: number
+    orthRankIc: number
+    summary: HorizonMetric | null
+    maker?: MakerSimPayload
+  }
+  factorB: {
+    id: string
+    name: string
+    grid: string
+    rankIc: number
+    orthRankIc: number
+    summary: HorizonMetric | null
+    maker?: MakerSimPayload
+  }
+}
+
+export interface BatchAlphaPayload {
+  name: string
+  grid: string
+  focusHorizonSec: number
+  latencyMs: number
+  sessionCount: number
+  allCausalityPassed: boolean
+  aggregate: {
+    meanRankIc: number
+    stdRankIc: number
+    icir: number
+    tStat: number
+    meanMidBps: number
+    meanTakerExecBps: number
+    meanMakerNetBps: number
+    cumTakerCurve: number[]
+    cumMakerCurve: number[]
+  }
+  sessions: {
+    sessionId: string
+    label: string
+    symbol: string
+    exchange: string
+    causalityPassed: boolean
+    rankIc: number
+    meanMidBps: number
+    takerExecBps: number
+    makerNetBps: number
+    makerFillRatePct: number
+    signalCount: number
+    hitRate: number
+  }[]
+  globalCases: {
+    worstMisses: DiagnosticCase[]
+    bestHits: DiagnosticCase[]
+  }
 }
 
 export interface ExecutionFill {
@@ -163,6 +256,7 @@ export interface SessionSummary {
   symbol: string
   exchange: string
   loadMs: number
+  fromCache?: boolean
   stats: SessionStats
   capabilities: DataCapabilities
   audit: DataAuditReport
@@ -207,7 +301,14 @@ export interface FramePayload {
   agg: AggMode
   range: { start: number; end: number; domainMin: number; domainMax: number }
   eventRange: { first: number; stop: number; visible: number }
-  priceBounds: { lowTick: number; highTick: number; low: number; high: number }
+  priceBounds: {
+    lowTick: number
+    highTick: number
+    low: number
+    high: number
+    limitUp?: number
+    limitDown?: number
+  }
   heatmap: { width: number; height: number; encoding: string; logCap: number; data: string }
   columns: {
     starts: number[]
@@ -236,6 +337,7 @@ export interface FramePayload {
   alpha: {
     id: string
     name: string
+    grid?: string
     render: 'marker' | 'subchart'
     threshold: number
     values: (number | null)[]
@@ -287,7 +389,18 @@ export interface BookL3Payload {
   mid: number | null
   farCancelAsk: number
   farCancelBid: number
-  alphaReadout: { name: string; value: number | null; signal: number } | null
+  sealCancelBid?: number
+  sealCancelAsk?: number
+  alphaReadout: { name: string; grid?: string; value: number | null; signal: number } | null
+}
+
+export interface OrderTrajectoryPoint {
+  tsUs: number
+  eventIdx: number
+  rank: number
+  queueAhead: number
+  remQty: number
+  levelQty: number
 }
 
 export interface OrderLifecycleEvent {
@@ -319,6 +432,29 @@ export interface OrderLifecyclePayload {
   startUs: number
   endUs: number
   events: OrderLifecycleEvent[]
+  trajectory?: OrderTrajectoryPoint[]
+}
+
+export interface PriceStripBar {
+  tsUs: number
+  timeStr: string
+  eventIdx: number
+  orderId: number
+  addQty: number
+  fillQty: number
+  cancelQty: number
+  levelQty: number
+  side: number
+}
+
+export interface PriceStripPayload {
+  tick: number
+  price: number
+  startUs: number
+  endUs: number
+  isLossless: boolean
+  totalEvents: number
+  bars: PriceStripBar[]
 }
 
 export interface EventsPagePayload {
@@ -347,6 +483,7 @@ export interface EventsPagePayload {
 export interface AlphaTemplate {
   id: string
   name: string
+  grid?: AlphaGrid
   render: 'marker' | 'subchart'
   threshold: number
   signalMode: 'upper' | 'symmetric'
@@ -357,6 +494,60 @@ export interface AlphaTemplate {
 
 export interface AlphaTemplatesPayload {
   templates: Record<string, AlphaTemplate>
+  grids: AlphaGrid[]
   columns: string[]
   ops: string[]
+}
+
+export interface CatalogScanPayload {
+  root: string
+  files: { name: string; path: string; relPath: string; sizeBytes: number; kind: string; columns: string[]; symbols: string[] }[]
+  pairs: { exchange: string; orderCsv: string; tradeCsv: string; symbols: string[]; label: string }[]
+}
+
+export interface LiveAlert {
+  symbol: string
+  name: string
+  exchange: string
+  code: string
+  title: string
+  severity: 'warn' | 'danger'
+  tsUs: number
+  timeStr: string
+  price: number
+  qty: number
+}
+
+export interface LiveStockCard {
+  symbol: string
+  name: string
+  exchange: string
+  hasRecordedFiles: boolean
+  timeStr: string
+  tsUs: number
+  open: number
+  close: number
+  change: number
+  changePct: number
+  limitPct: number
+  bestBid: number
+  bestAsk: number
+  spread: number
+  totalVol: number
+  cvd: number
+  events: number
+  farAsk5s: number
+  farBid5s: number
+  sparkline: number[]
+  bids: { price: number; qty: number; orders: number }[]
+  asks: { price: number; qty: number; orders: number }[]
+}
+
+export interface LiveMonitorPayload {
+  running: boolean
+  speed: number
+  engine: string
+  stocks: LiveStockCard[]
+  alerts: LiveAlert[]
+  newAlerts?: LiveAlert[]
 }

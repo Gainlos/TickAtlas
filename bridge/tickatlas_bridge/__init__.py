@@ -1,21 +1,12 @@
-"""TickAtlas Bridge: A-share Level-2/L3 order book engine & QR Alpha research SDK.
-
-Quickstart in Jupyter / Python:
-    import tickatlas_bridge as ta
-
-    client = ta.connect("http://127.0.0.1:8765")
-    s = client.load_dual_csv("000001_orders.csv", "000001_trades.csv", exchange="szse")
-    res = s.push_factor("my_ofi", timestamps=df["time"], values=df["alpha"], render="subchart")
-    print(res["diagnostics"]["focusSummary"])
-"""
+"""TickAtlas Bridge: Rust + DuckDB A-share Level-2/L3 engine & QR Alpha SDK."""
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from urllib.request import Request, urlopen
-import json
 
-__version__ = "0.2.0"
+__version__ = "0.6.0"
 
 
 def _http_json(url: str, payload: dict[str, Any] | None = None, method: str | None = None) -> Any:
@@ -26,13 +17,11 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, method: str | No
         method=method or ("POST" if data is not None else "GET"),
         headers={"Content-Type": "application/json"},
     )
-    with urlopen(req, timeout=120) as resp:
+    with urlopen(req, timeout=180) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
 class SessionHandle:
-    """Ergonomic QR session handle for pushing factors, fills, and querying diagnostics."""
-
     def __init__(self, base_url: str, session_id: str, summary: dict[str, Any]):
         self.base_url = base_url.rstrip("/")
         self.session_id = session_id
@@ -42,6 +31,7 @@ class SessionHandle:
         self,
         code: str,
         name: str = "Python Alpha",
+        grid: str = "1s",
         render: str = "subchart",
         threshold: float = 2.0,
         signal_mode: str = "upper",
@@ -52,14 +42,9 @@ class SessionHandle:
         return _http_json(
             f"{self.base_url}/api/sessions/{self.session_id}/alpha/eval",
             {
-                "code": code,
-                "name": name,
-                "render": render,
-                "threshold": threshold,
-                "signalMode": signal_mode,
-                "direction": direction,
-                "focusHorizon": focus_horizon,
-                "latencyMs": latency_ms,
+                "code": code, "name": name, "grid": grid, "render": render,
+                "threshold": threshold, "signalMode": signal_mode, "direction": direction,
+                "focusHorizon": focus_horizon, "latencyMs": latency_ms,
             },
         )
 
@@ -78,49 +63,24 @@ class SessionHandle:
     ) -> dict[str, Any]:
         ts_list = timestamps.tolist() if hasattr(timestamps, "tolist") else list(timestamps)
         val_list = [float(x) for x in (values.tolist() if hasattr(values, "tolist") else values)]
-        sig_list = None
-        if signals is not None:
-            sig_list = [int(x) for x in (signals.tolist() if hasattr(signals, "tolist") else signals)]
+        sig_list = [int(x) for x in (signals.tolist() if hasattr(signals, "tolist") else signals)] if signals is not None else None
         return _http_json(
             f"{self.base_url}/api/sessions/{self.session_id}/alpha/push",
             {
-                "name": name,
-                "timestamps": ts_list,
-                "values": val_list,
-                "signals": sig_list,
-                "render": render,
-                "threshold": threshold,
-                "signalMode": signal_mode,
-                "direction": direction,
-                "focusHorizon": focus_horizon,
-                "latencyMs": latency_ms,
+                "name": name, "timestamps": ts_list, "values": val_list, "signals": sig_list,
+                "render": render, "threshold": threshold, "signalMode": signal_mode,
+                "direction": direction, "focusHorizon": focus_horizon, "latencyMs": latency_ms,
             },
         )
 
-    def sideload_factor(
-        self,
-        path: str,
-        name: str | None = None,
-        time_col: str | None = None,
-        value_col: str | None = None,
-        signal_col: str | None = None,
-        render: str = "subchart",
-        threshold: float = 2.0,
-        direction: int = 1,
-    ) -> dict[str, Any]:
+    def compare_factors(self, factor_a: str, factor_b: str, focus_horizon: int = 30, latency_ms: int = 0) -> dict[str, Any]:
         return _http_json(
-            f"{self.base_url}/api/sessions/{self.session_id}/alpha/sideload-path",
-            {
-                "path": path,
-                "name": name,
-                "timeCol": time_col,
-                "valueCol": value_col,
-                "signalCol": signal_col,
-                "render": render,
-                "threshold": threshold,
-                "direction": direction,
-            },
+            f"{self.base_url}/api/sessions/{self.session_id}/alpha/compare",
+            {"factorA": factor_a, "factorB": factor_b, "focusHorizon": focus_horizon, "latencyMs": latency_ms},
         )
+
+    def export_factor(self, factor_id: str, fmt: str = "polars") -> dict[str, Any]:
+        return _http_json(f"{self.base_url}/api/sessions/{self.session_id}/alpha/{factor_id}/export?fmt={fmt}")
 
     def push_fills(self, fills: list[dict[str, Any]]) -> dict[str, Any]:
         return _http_json(f"{self.base_url}/api/sessions/{self.session_id}/fills/push", {"fills": fills})
@@ -143,32 +103,24 @@ class TickAtlasClient:
         return _http_json(f"{self.base_url}/api/sessions")["sessions"]
 
     def attach(self, session_id: str) -> SessionHandle:
-        summary = _http_json(f"{self.base_url}/api/sessions/{session_id}/summary")
-        return SessionHandle(self.base_url, session_id, summary)
+        return SessionHandle(self.base_url, session_id, _http_json(f"{self.base_url}/api/sessions/{session_id}/summary"))
 
     def load_demo(self, exchange: str = "SZSE") -> SessionHandle:
-        summary = _http_json(f"{self.base_url}/api/sessions/demo", {"exchange": exchange})
-        return SessionHandle(self.base_url, summary["sessionId"], summary)
+        s = _http_json(f"{self.base_url}/api/sessions/demo", {"exchange": exchange})
+        return SessionHandle(self.base_url, s["sessionId"], s)
 
-    def load_dual_csv(
-        self,
-        order_csv: str,
-        trade_csv: str,
-        exchange: str = "auto",
-        symbol: str | None = None,
-        label: str | None = None,
-    ) -> SessionHandle:
-        summary = _http_json(
+    def load_dual_csv(self, order_csv: str, trade_csv: str, exchange: str = "auto", symbol: str | None = None) -> SessionHandle:
+        s = _http_json(
             f"{self.base_url}/api/sessions/load-paths",
-            {
-                "orderCsv": order_csv,
-                "tradeCsv": trade_csv,
-                "exchange": exchange,
-                "symbol": symbol,
-                "label": label,
-            },
+            {"orderCsv": order_csv, "tradeCsv": trade_csv, "exchange": exchange, "symbol": symbol},
         )
-        return SessionHandle(self.base_url, summary["sessionId"], summary)
+        return SessionHandle(self.base_url, s["sessionId"], s)
+
+    def batch_eval(self, code: str, session_ids: list[str] | None = None, grid: str = "1s", **kw: Any) -> dict[str, Any]:
+        return _http_json(f"{self.base_url}/api/alpha/batch", {"code": code, "sessionIds": session_ids, "grid": grid, **kw})
+
+    def push_live_ticks(self, symbol: str, events: list[dict[str, Any]], exchange: str = "SZSE") -> dict[str, Any]:
+        return _http_json(f"{self.base_url}/api/live/ingest", {"symbol": symbol, "exchange": exchange, "events": events})
 
 
 def connect(base_url: str = "http://127.0.0.1:8765") -> TickAtlasClient:

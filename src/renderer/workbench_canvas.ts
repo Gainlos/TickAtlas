@@ -1,4 +1,12 @@
-import type { ExecutionFill, FrameMarker, FramePayload, SessionSummary, SubchartMode } from '../protocol/types.ts'
+import type {
+  ExecutionFill,
+  FrameMarker,
+  FramePayload,
+  OrderLifecyclePayload,
+  PriceStripPayload,
+  SessionSummary,
+  SubchartMode,
+} from '../protocol/types.ts'
 import { HeatmapRenderer } from './gl_heatmap.ts'
 
 export interface LayerToggles {
@@ -77,6 +85,7 @@ export class WorkbenchCanvas {
   private hoverY = 0
   private isHovering = false
   private pinnedCoord: number | null = null
+  private uvTransform: [number, number, number, number] = [1, 0, 1, 0]
   private renderedMarkers: { x: number; y: number; r: number; marker: FrameMarker }[] = []
 
   // Three-tier dirty flags + rAF coalescing + IDLE sleep
@@ -124,10 +133,21 @@ export class WorkbenchCanvas {
     this.frame = frame
     this.fills = fills
     this.focusOrderId = focusOrderId
+    this.uvTransform = [1, 0, 1, 0]
     if (!frame.empty) {
       this.heatmap.upload(frame.heatmap.width, frame.heatmap.height, frame.heatmap.data)
     }
     this.schedule(true, true, true)
+  }
+
+  /** Instant 60fps WebGL2 UV transform preview while dragging or wheel-zooming before exact frame arrives. */
+  setPreviewRange(previewStart: number, previewEnd: number): void {
+    if (!this.frame || this.frame.empty) return
+    const { start, end } = this.frame.range
+    const fSpan = Math.max(1e-6, end - start)
+    const pSpan = Math.max(1e-6, previewEnd - previewStart)
+    this.uvTransform = [pSpan / fSpan, (previewStart - start) / fSpan, 1, 0]
+    this.schedule(true, false, false)
   }
 
   setGamma(g: number): void {
@@ -349,6 +369,7 @@ export class WorkbenchCanvas {
         showHeatmap: this.layers.heatmap,
         showBid: this.layers.bid,
         showAsk: this.layers.ask,
+        uvTransform: this.uvTransform,
       })
       this.lastGlMs = performance.now() - tGl
       this.glDraws++
@@ -438,6 +459,49 @@ export class WorkbenchCanvas {
       ctx.moveTo(plot.left, y)
       ctx.lineTo(plot.left + plot.width, y)
       ctx.stroke()
+    }
+
+    // 1b. A-share Limit-Up (涨停) & Limit-Down (跌停) horizontal reference lines
+    const { limitUp, limitDown } = f.priceBounds
+    if (limitUp && limitUp >= low && limitUp <= high) {
+      const ly = Math.round(yOf(limitUp)) + 0.5
+      ctx.save()
+      ctx.strokeStyle = 'rgba(255, 98, 122, 0.85)'
+      ctx.lineWidth = 1.25
+      ctx.setLineDash([6, 4])
+      ctx.beginPath()
+      ctx.moveTo(plot.left, ly)
+      ctx.lineTo(plot.left + plot.width, ly)
+      ctx.stroke()
+      ctx.setLineDash([])
+      ctx.fillStyle = 'rgba(255, 98, 122, 0.22)'
+      ctx.fillRect(plot.left + 6, ly + 3, 76, 15)
+      ctx.fillStyle = '#fecdd3'
+      ctx.font = `10px ${FONT_MONO}`
+      ctx.textAlign = 'left'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(`涨停 ${limitUp.toFixed(2)}`, plot.left + 10, ly + 10.5)
+      ctx.restore()
+    }
+    if (limitDown && limitDown >= low && limitDown <= high) {
+      const ly = Math.round(yOf(limitDown)) + 0.5
+      ctx.save()
+      ctx.strokeStyle = 'rgba(38, 212, 174, 0.85)'
+      ctx.lineWidth = 1.25
+      ctx.setLineDash([6, 4])
+      ctx.beginPath()
+      ctx.moveTo(plot.left, ly)
+      ctx.lineTo(plot.left + plot.width, ly)
+      ctx.stroke()
+      ctx.setLineDash([])
+      ctx.fillStyle = 'rgba(38, 212, 174, 0.22)'
+      ctx.fillRect(plot.left + 6, ly - 18, 76, 15)
+      ctx.fillStyle = '#a7f3d0'
+      ctx.font = `10px ${FONT_MONO}`
+      ctx.textAlign = 'left'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(`跌停 ${limitDown.toFixed(2)}`, plot.left + 10, ly - 10.5)
+      ctx.restore()
     }
 
     // Lunch break divider when in physical clock
@@ -1083,4 +1147,250 @@ export class WorkbenchCanvas {
   static get FULL_DAY_US(): number {
     return FULL_DAY_US
   }
+}
+
+/**
+ * Draw v0.5 Selected Order Rank Step (买1↔买2↔买3) + Live FIFO Queue-Ahead Consumption Sub-Track.
+ */
+export function drawOrderTrajectory(
+  canvas: HTMLCanvasElement,
+  lc: OrderLifecyclePayload,
+  visibleRange?: { start: number; end: number },
+): void {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
+  const w = Math.max(320, canvas.clientWidth || 640)
+  const h = Math.max(96, canvas.clientHeight || 110)
+  canvas.width = Math.round(w * dpr)
+  canvas.height = Math.round(h * dpr)
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.clearRect(0, 0, w, h)
+
+  const traj = lc.trajectory ?? []
+  const padL = 42
+  const padR = 64
+  const padT = 14
+  const padB = 20
+  const plotW = Math.max(10, w - padL - padR)
+  const plotH = Math.max(20, h - padT - padB)
+
+  if (!traj.length) {
+    ctx.fillStyle = '#94a3b8'
+    ctx.font = `11px ${FONT_MONO}`
+    ctx.fillText('该委托在队列中无驻留排队轨迹（即时成交或集合竞价）', padL, padT + plotH / 2)
+    return
+  }
+
+  const t0 = visibleRange ? visibleRange.start : lc.startUs
+  const t1 = visibleRange ? visibleRange.end : Math.max(lc.endUs, lc.startUs + 1_000_000)
+  const tSpan = Math.max(1, t1 - t0)
+  const maxAhead = Math.max(100, ...traj.map((p) => p.queueAhead))
+  const maxRank = Math.max(5, Math.min(12, ...traj.map((p) => Math.max(1, p.rank))))
+  const xOf = (us: number) => padL + ((us - t0) / tSpan) * plotW
+  const yAhead = (q: number) => padT + plotH - (q / maxAhead) * plotH
+  const yRank = (r: number) => padT + ((Math.min(maxRank, Math.max(1, r)) - 1) / Math.max(1, maxRank - 1)) * plotH
+
+  // Grid lines
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)'
+  ctx.lineWidth = 1
+  for (let i = 0; i <= 2; i++) {
+    const y = padT + (plotH * i) / 2
+    ctx.beginPath()
+    ctx.moveTo(padL, y)
+    ctx.lineTo(padL + plotW, y)
+    ctx.stroke()
+  }
+
+  ctx.save()
+  ctx.beginPath()
+  ctx.rect(padL, padT - 4, plotW, plotH + 8)
+  ctx.clip()
+
+  // Queue-Ahead area fill + sky curve
+  ctx.beginPath()
+  for (let i = 0; i < traj.length; i++) {
+    const x = xOf(traj[i].tsUs)
+    const y = yAhead(traj[i].queueAhead)
+    if (i === 0) {
+      ctx.moveTo(x, padT + plotH)
+      ctx.lineTo(x, y)
+    } else {
+      ctx.lineTo(x, yAhead(traj[i - 1].queueAhead))
+      ctx.lineTo(x, y)
+    }
+  }
+  const lastX = xOf(traj[traj.length - 1].tsUs)
+  ctx.lineTo(lastX, padT + plotH)
+  ctx.closePath()
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.16)'
+  ctx.fill()
+
+  ctx.beginPath()
+  for (let i = 0; i < traj.length; i++) {
+    const x = xOf(traj[i].tsUs)
+    const y = yAhead(traj[i].queueAhead)
+    if (i === 0) ctx.moveTo(x, y)
+    else {
+      ctx.lineTo(x, yAhead(traj[i - 1].queueAhead))
+      ctx.lineTo(x, y)
+    }
+  }
+  ctx.strokeStyle = '#38bdf8'
+  ctx.lineWidth = 1.6
+  ctx.stroke()
+
+  // Rank step curve (gold, Rank 1 at top!)
+  ctx.beginPath()
+  for (let i = 0; i < traj.length; i++) {
+    const x = xOf(traj[i].tsUs)
+    const y = yRank(traj[i].rank)
+    if (i === 0) ctx.moveTo(x, y)
+    else {
+      ctx.lineTo(x, yRank(traj[i - 1].rank))
+      ctx.lineTo(x, y)
+    }
+  }
+  ctx.strokeStyle = '#fbbf24'
+  ctx.lineWidth = 1.5
+  ctx.setLineDash([4, 2])
+  ctx.stroke()
+  ctx.setLineDash([])
+
+  // Event dots for fills/cancels of this order
+  for (const ev of lc.events) {
+    const x = xOf(ev.tsUs)
+    if (x < padL - 2 || x > padL + plotW + 2) continue
+    ctx.fillStyle = ev.kind === 1 ? '#26d4ae' : ev.kind === 2 ? '#ef4444' : '#7dd3fc'
+    ctx.beginPath()
+    ctx.arc(x, padT + plotH - 4, 3.2, 0, Math.PI * 2)
+    ctx.fill()
+  }
+  ctx.restore()
+
+  // Axes labels
+  const sidePrefix = lc.side > 0 ? '买' : '卖'
+  ctx.font = `10px ${FONT_MONO}`
+  ctx.fillStyle = '#fbbf24'
+  ctx.textAlign = 'right'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(`${sidePrefix}1`, padL - 6, padT + 2)
+  ctx.fillText(`${sidePrefix}${maxRank}`, padL - 6, padT + plotH - 2)
+
+  ctx.fillStyle = '#38bdf8'
+  ctx.textAlign = 'left'
+  ctx.fillText(`${Math.round(maxAhead).toLocaleString('en-US')}手`, padL + plotW + 6, padT + 2)
+  ctx.fillText('队头 0', padL + plotW + 6, padT + plotH - 2)
+
+  ctx.fillStyle = '#94a3b8'
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'top'
+  ctx.fillText(formatSessionUs(t0, 1), padL, padT + plotH + 5)
+  ctx.textAlign = 'right'
+  ctx.fillText(formatSessionUs(t1, 1), padL + plotW, padT + plotH + 5)
+}
+
+/**
+ * Draw v0.5 Single-Price Lossless Diverging Delta Strip (+ADD up / -FILL solid down / -CANCEL hollow down + Level Qty contour).
+ */
+export function drawPriceDeltaStrip(canvas: HTMLCanvasElement, strip: PriceStripPayload): void {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
+  const w = Math.max(320, canvas.clientWidth || 640)
+  const h = Math.max(100, canvas.clientHeight || 116)
+  canvas.width = Math.round(w * dpr)
+  canvas.height = Math.round(h * dpr)
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.clearRect(0, 0, w, h)
+
+  const padL = 48
+  const padR = 64
+  const padT = 12
+  const padB = 20
+  const plotW = Math.max(10, w - padL - padR)
+  const plotH = Math.max(20, h - padT - padB)
+  const yMid = padT + plotH * 0.52
+
+  if (!strip.bars.length) {
+    ctx.fillStyle = '#94a3b8'
+    ctx.font = `11px ${FONT_MONO}`
+    ctx.fillText(`视口内价位 ¥${strip.price.toFixed(2)} 无新增 / 成交 / 撤单变动`, padL, yMid)
+    return
+  }
+
+  let maxDelta = 100
+  let maxLvl = 100
+  for (const b of strip.bars) {
+    maxDelta = Math.max(maxDelta, b.addQty, b.fillQty + b.cancelQty)
+    maxLvl = Math.max(maxLvl, b.levelQty)
+  }
+
+  // Center zero axis
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)'
+  ctx.lineWidth = 1
+  ctx.beginPath()
+  ctx.moveTo(padL, yMid)
+  ctx.lineTo(padL + plotW, yMid)
+  ctx.stroke()
+
+  const n = strip.bars.length
+  const stepX = plotW / Math.max(1, n)
+  const barW = Math.max(2, Math.min(10, stepX * 0.72))
+  const halfH = plotH * 0.44
+
+  for (let i = 0; i < n; i++) {
+    const b = strip.bars[i]
+    const cx = padL + (i + 0.5) * stepX
+    if (b.addQty > 0) {
+      const bh = Math.max(2, (b.addQty / maxDelta) * halfH)
+      ctx.fillStyle = 'rgba(125, 211, 252, 0.85)'
+      ctx.fillRect(cx - barW / 2, yMid - bh, barW, bh)
+    }
+    let downY = yMid
+    if (b.fillQty > 0) {
+      const fh = Math.max(2, (b.fillQty / maxDelta) * halfH)
+      ctx.fillStyle = b.side > 0 ? 'rgba(255, 98, 122, 0.88)' : 'rgba(38, 212, 174, 0.88)'
+      ctx.fillRect(cx - barW / 2, downY, barW, fh)
+      downY += fh
+    }
+    if (b.cancelQty > 0) {
+      const ch = Math.max(2, (b.cancelQty / maxDelta) * halfH)
+      ctx.strokeStyle = '#f87171'
+      ctx.lineWidth = 1.25
+      ctx.strokeRect(cx - barW / 2 + 0.5, downY + 0.5, Math.max(1, barW - 1), Math.max(1, ch - 1))
+    }
+  }
+
+  // Cumulative Level Qty Contour
+  ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)'
+  ctx.lineWidth = 1.35
+  ctx.beginPath()
+  for (let i = 0; i < n; i++) {
+    const cx = padL + (i + 0.5) * stepX
+    const y = padT + plotH - (strip.bars[i].levelQty / maxLvl) * plotH
+    if (i === 0) ctx.moveTo(cx, y)
+    else ctx.lineTo(cx, y)
+  }
+  ctx.stroke()
+
+  // Labels
+  ctx.font = `10px ${FONT_MONO}`
+  ctx.textAlign = 'right'
+  ctx.textBaseline = 'middle'
+  ctx.fillStyle = '#7dd3fc'
+  ctx.fillText(`+${Math.round(maxDelta)}`, padL - 6, padT + 4)
+  ctx.fillStyle = '#fca5a5'
+  ctx.fillText(`-${Math.round(maxDelta)}`, padL - 6, padT + plotH - 4)
+
+  ctx.textAlign = 'left'
+  ctx.fillStyle = '#e2e8f0'
+  ctx.fillText(`余量${Math.round(maxLvl)}`, padL + plotW + 6, padT + 4)
+  ctx.fillText('0', padL + plotW + 6, padT + plotH - 4)
+
+  ctx.fillStyle = '#94a3b8'
+  ctx.textBaseline = 'top'
+  ctx.fillText(strip.bars[0].timeStr.slice(0, 12), padL, padT + plotH + 5)
+  ctx.textAlign = 'right'
+  ctx.fillText(strip.bars[n - 1].timeStr.slice(0, 12), padL + plotW, padT + plotH + 5)
 }

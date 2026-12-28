@@ -1,6 +1,6 @@
 [project]
 name = "tickatlas-bridge"
-version = "0.2.0"
+version = "0.6.0"
 description = "Local Python + DuckDB A-share Level-2/L3 order book engine and QR Alpha research bridge for TickAtlas"
 requires-python = ">=3.11"
 dependencies = [

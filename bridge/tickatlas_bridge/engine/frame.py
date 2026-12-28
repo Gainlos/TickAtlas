@@ -505,7 +505,7 @@ def compute_frame(
 
     # Always preserve all visible events of focused order
     if focus_order_id is not None and focus_order_id > 0:
-        for idx in tape.order_events.get(int(focus_order_id), []):
+        for idx in tape.order_events_of(int(focus_order_id)):
             _push_marker(int(idx), "focus")
 
     markers.sort(key=lambda m: m["idx"])
@@ -522,22 +522,29 @@ def compute_frame(
     log_cap = float(np.log1p(color_scale_max_qty)) if color_scale_max_qty and color_scale_max_qty > 0 else tape.stats["maxLogQty"]
     tex_b64, tex_w, tex_h = _encode_heatmap_rg8(cols_levels, low_tick, high_tick, log_cap)
 
-    # Align active Alpha factor series to columns if provided
+    # Align active Alpha factor series (supports ANY grid: 1s, 100ms, 500ms, event_bar, volume_bar!)
     alpha_payload = None
     if alpha_series is not None:
-        vals_1s: np.ndarray = alpha_series["values"]
-        sig_1s: np.ndarray | None = alpha_series.get("signals")
+        vals_arr: np.ndarray = alpha_series["values"]
+        sig_arr: np.ndarray | None = alpha_series.get("signals")
+        ts_arr: np.ndarray = alpha_series["ts_us"]
         aligned_vals: list[float | None] = []
         aligned_sigs: list[int] = []
         for idx_end in col_end_idxs:
             ev_i = max(0, min(tape.n - 1, idx_end - 1))
-            sec_i = min(len(vals_1s) - 1, max(0, int(tape.ts_us[ev_i]) // SECOND))
-            v = float(vals_1s[sec_i])
-            aligned_vals.append(v if np.isfinite(v) else None)
-            aligned_sigs.append(int(sig_1s[sec_i]) if sig_1s is not None else 0)
+            t_ev = int(tape.ts_us[ev_i])
+            pos = int(np.searchsorted(ts_arr, t_ev, side="right")) - 1
+            if pos < 0:
+                aligned_vals.append(None)
+                aligned_sigs.append(0)
+            else:
+                v = float(vals_arr[pos])
+                aligned_vals.append(v if np.isfinite(v) else None)
+                aligned_sigs.append(int(sig_arr[pos]) if sig_arr is not None else 0)
         alpha_payload = {
             "id": alpha_series["id"],
             "name": alpha_series["name"],
+            "grid": alpha_series.get("grid", "1s"),
             "render": alpha_series["render"],
             "threshold": alpha_series["threshold"],
             "values": aligned_vals,
@@ -550,7 +557,14 @@ def compute_frame(
         "agg": agg,
         "range": {"start": c_start, "end": c_end, "domainMin": domain_min, "domainMax": domain_max},
         "eventRange": {"first": first_idx, "stop": stop_idx, "visible": visible_events},
-        "priceBounds": {"lowTick": low_tick, "highTick": high_tick, "low": low_tick / 100.0, "high": high_tick / 100.0},
+        "priceBounds": {
+            "lowTick": low_tick,
+            "highTick": high_tick,
+            "low": low_tick / 100.0,
+            "high": high_tick / 100.0,
+            "limitUp": tape.limit_up_tick / 100.0 if tape.limit_up_tick else 0.0,
+            "limitDown": tape.limit_down_tick / 100.0 if tape.limit_down_tick else 0.0,
+        },
         "heatmap": {
             "width": tex_w,
             "height": tex_h,

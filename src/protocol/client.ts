@@ -1,13 +1,19 @@
 import type {
   AggMode,
+  AlphaGrid,
   AlphaTemplatesPayload,
+  BatchAlphaPayload,
   BookL3Payload,
+  CatalogScanPayload,
   ClockMode,
   DiagnosticsPayload,
   EventsPagePayload,
+  FactorComparePayload,
   FactorMeta,
   FramePayload,
+  LiveMonitorPayload,
   OrderLifecyclePayload,
+  PriceStripPayload,
   SessionSummary,
   TapeFilter,
 } from './types.ts'
@@ -29,13 +35,14 @@ async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export class BridgeClient {
   private ws: WebSocket | null = null
+  private liveWs: WebSocket | null = null
 
-  async health(): Promise<{ ok: boolean; version: string; engine: string; sessions: number }> {
+  async health(): Promise<{ ok: boolean; version: string; engine: string; rustAccelerated: boolean; sessions: number }> {
     return reqJson('/api/health')
   }
 
   async listSessions(): Promise<{
-    sessions: { sessionId: string; label: string; symbol: string; exchange: string; events: number; factors: number }[]
+    sessions: { sessionId: string; label: string; symbol: string; exchange: string; events: number; factors: number; fromCache?: boolean }[]
   }> {
     return reqJson('/api/sessions')
   }
@@ -45,6 +52,14 @@ export class BridgeClient {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ exchange, density }),
+    })
+  }
+
+  async scanCatalog(directory: string): Promise<CatalogScanPayload> {
+    return reqJson('/api/catalog/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ directory }),
     })
   }
 
@@ -65,6 +80,7 @@ export class BridgeClient {
     orderCsv: string
     tradeCsv?: string
     exchange: string
+    mode?: string
     symbol?: string
     priceScale?: string | number
     label?: string
@@ -123,6 +139,15 @@ export class BridgeClient {
     return reqJson(`/api/sessions/${sid}/book?${q}`, { signal })
   }
 
+  async getPriceStrip(sid: string, tick: number, startUs: number, endUs: number): Promise<PriceStripPayload> {
+    const q = new URLSearchParams({
+      tick: String(tick),
+      start_us: String(Math.floor(startUs)),
+      end_us: String(Math.floor(endUs)),
+    })
+    return reqJson(`/api/sessions/${sid}/price-strip?${q}`)
+  }
+
   async getEvents(
     sid: string,
     params: { first: number; stop: number; filter: TapeFilter; page: number; pageSize: number },
@@ -151,6 +176,7 @@ export class BridgeClient {
       code: string
       name: string
       factorId?: string
+      grid: AlphaGrid
       render: 'marker' | 'subchart'
       threshold: number
       signalMode: 'upper' | 'symmetric'
@@ -160,6 +186,39 @@ export class BridgeClient {
     },
   ): Promise<FactorMeta> {
     return reqJson(`/api/sessions/${sid}/alpha/eval`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    })
+  }
+
+  async compareFactors(
+    sid: string,
+    req: { factorA: string; factorB: string; focusHorizon: number; latencyMs: number },
+  ): Promise<FactorComparePayload> {
+    return reqJson(`/api/sessions/${sid}/alpha/compare`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    })
+  }
+
+  async exportFactor(sid: string, fid: string, fmt: 'polars' | 'numpy' = 'polars'): Promise<{ filename: string; code: string }> {
+    return reqJson(`/api/sessions/${sid}/alpha/${fid}/export?fmt=${fmt}`)
+  }
+
+  async batchAlpha(req: {
+    sessionIds?: string[]
+    code: string
+    name: string
+    grid: AlphaGrid
+    threshold: number
+    signalMode: 'upper' | 'symmetric'
+    direction: number
+    focusHorizon: number
+    latencyMs: number
+  }): Promise<BatchAlphaPayload> {
+    return reqJson('/api/alpha/batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(req),
@@ -206,10 +265,7 @@ export class BridgeClient {
     latencyMs: number,
     direction?: number,
   ): Promise<DiagnosticsPayload> {
-    const q = new URLSearchParams({
-      focus_horizon: String(focusHorizon),
-      latency_ms: String(latencyMs),
-    })
+    const q = new URLSearchParams({ focus_horizon: String(focusHorizon), latency_ms: String(latencyMs) })
     if (direction !== undefined) q.set('direction', String(direction))
     return reqJson(`/api/sessions/${sid}/alpha/${factorId}/diagnose?${q}`)
   }
@@ -218,11 +274,31 @@ export class BridgeClient {
     return reqJson(`/api/sessions/${sid}/alpha/${factorId}`, { method: 'DELETE' })
   }
 
+  // v0.6 Live Monitor
+  async liveStatus(): Promise<LiveMonitorPayload> {
+    return reqJson('/api/live/status')
+  }
+
+  async liveStart(speed?: number): Promise<LiveMonitorPayload> {
+    return reqJson('/api/live/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ speed }),
+    })
+  }
+
+  async liveStop(): Promise<LiveMonitorPayload> {
+    return reqJson('/api/live/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+  }
+
+  async liveOpenSession(symbol: string): Promise<SessionSummary> {
+    return reqJson(`/api/live/open-session/${encodeURIComponent(symbol)}`, { method: 'POST' })
+  }
+
   subscribe(sid: string, onMessage: (msg: Record<string, unknown>) => void): void {
     this.ws?.close()
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const url = `${proto}//${location.host}/ws/${sid}`
-    const ws = new WebSocket(url)
+    const ws = new WebSocket(`${proto}//${location.host}/ws/${sid}`)
     this.ws = ws
     ws.onmessage = (ev) => {
       try {
@@ -231,5 +307,24 @@ export class BridgeClient {
         /* ignore */
       }
     }
+  }
+
+  subscribeLive(onTick: (data: LiveMonitorPayload) => void): void {
+    this.liveWs?.close()
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const ws = new WebSocket(`${proto}//${location.host}/ws/live`)
+    this.liveWs = ws
+    ws.onmessage = (ev) => {
+      try {
+        onTick(JSON.parse(String(ev.data)) as LiveMonitorPayload)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  unsubscribeLive(): void {
+    this.liveWs?.close()
+    this.liveWs = null
   }
 }
