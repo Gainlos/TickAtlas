@@ -4,6 +4,20 @@ export type SubchartMode = 'cvd' | 'ofi' | 'alpha' | 'spread'
 export type AlphaGrid = '1s' | '100ms' | '500ms' | 'event_bar' | 'volume_bar'
 export type TapeFilter = 'all' | 'add' | 'fill' | 'cancel' | 'big_add' | 'big_cancel' | 'far_cancel'
 
+export interface MarketCalendarInfo {
+  id: 'CN_ASHARE' | 'US_NASDAQ' | string
+  currency: string
+  tz: string
+  continuousStartUs: number
+  closeAuctionStartUs: number
+  tradingEndUs: number
+  dayBufferEndS: number
+  lunchFoldUs: number
+  morningWallOffsetS: number
+  afternoonWallOffsetS: number
+  hasPriceLimits: boolean
+}
+
 export interface DataCapabilities {
   exchange: string
   symbol: string
@@ -14,6 +28,20 @@ export interface DataCapabilities {
   maxDepth: number
   timeUnit: string
   sourceFiles: string[]
+  calendar?: string
+  currency?: string
+  datasetDate?: string
+  dataSource?: string
+}
+
+export interface LobsterDatasetEntry {
+  symbol: string
+  name: string
+  date: string
+  levels: number
+  size_mb: number
+  desc: string
+  cached: boolean
 }
 
 export interface DataAuditReport {
@@ -73,9 +101,20 @@ export interface HorizonMetric {
   signalCount: number
   meanMidBps: number
   meanExecBps: number
+  takerAfterFeeBps?: number
+  roundTripCostBps?: number
   hitRate: number
   execHitRate?: number
   avgSpreadBps: number
+}
+
+export interface ExecConfig {
+  feeBps: number
+  stampDutyBps: number
+  maxWaitMs: number
+  cancelLatencyMs: number
+  chaseOnTimeout: boolean
+  simQty?: number
 }
 
 export interface LatencyPoint {
@@ -88,18 +127,74 @@ export interface LatencyPoint {
 
 export interface MakerSimPayload {
   available: boolean
+  engine?: string
   reason?: string
   simulatedSignals: number
   filledCount: number
+  filledPassive?: number
+  filledCancelRace?: number
+  filledChase?: number
+  unfilledCount?: number
   fillRatePct: number
+  totalExecRatePct?: number
   avgWaitMs: number
   avgQueueAhead: number
   makerMidBps: number
   makerNetBps: number
+  makerAfterFeeBps?: number
+  hybridAfterFeeBps?: number
+  roundTripCostBps?: number
   takerExecBps?: number
+  takerAfterFeeBps?: number
   makerAdvantageBps?: number
+  makerAdvantageAfterFeeBps?: number
   adverseSel1sBps: number
   adverseSel5sBps: number
+  execConfig?: ExecConfig
+}
+
+export interface RegimeBreakdownRow {
+  key: string
+  label: string
+  kind: 'time' | 'vol'
+  samples: number
+  signalCount: number
+  rankIc: number
+  meanMidBps: number
+  meanExecBps: number
+  hitRate: number
+}
+
+export interface SensitivityCell {
+  w: number
+  th: number
+  code: string
+  rankIc: number
+  meanMidBps: number
+  takerExecBps: number
+  takerAfterFeeBps: number
+  makerNetBps: number
+  makerAfterFeeBps: number
+  fillRatePct: number
+  signalCount: number
+  isCurrent: boolean
+}
+
+export interface Sensitivity2DPayload {
+  grid: string
+  focusHorizonSec: number
+  latencyMs: number
+  windowLabel: string
+  windowMode: string
+  baseWindow: number
+  baseThreshold: number
+  windows: number[]
+  thresholds: number[]
+  cells: SensitivityCell[][]
+  positiveRatioPct: number
+  stabilityScore: number
+  verdict: 'robust' | 'moderate' | 'overfit_spike'
+  verdictLabel: string
 }
 
 export interface QuantileBin {
@@ -137,6 +232,7 @@ export interface DiagnosticsPayload {
   horizons: HorizonMetric[]
   latencyCurve: LatencyPoint[]
   maker?: MakerSimPayload
+  regimes?: RegimeBreakdownRow[]
   quantiles: QuantileBin[]
   distribution: {
     finiteCount: number
@@ -255,6 +351,7 @@ export interface SessionSummary {
   label: string
   symbol: string
   exchange: string
+  calendar?: MarketCalendarInfo
   loadMs: number
   fromCache?: boolean
   stats: SessionStats
@@ -299,6 +396,7 @@ export interface FramePayload {
   empty: boolean
   clock: ClockMode
   agg: AggMode
+  calendar?: MarketCalendarInfo
   range: { start: number; end: number; domainMin: number; domainMax: number }
   eventRange: { first: number; stop: number; visible: number }
   priceBounds: {
@@ -509,6 +607,8 @@ export interface LiveAlert {
   symbol: string
   name: string
   exchange: string
+  calendar?: string
+  currency?: string
   code: string
   title: string
   severity: 'warn' | 'danger'
@@ -522,6 +622,9 @@ export interface LiveStockCard {
   symbol: string
   name: string
   exchange: string
+  calendar?: string
+  currency?: string
+  datasetDate?: string
   hasRecordedFiles: boolean
   timeStr: string
   tsUs: number
@@ -547,6 +650,7 @@ export interface LiveMonitorPayload {
   running: boolean
   speed: number
   engine: string
+  dataSource?: string
   stocks: LiveStockCard[]
   alerts: LiveAlert[]
   newAlerts?: LiveAlert[]

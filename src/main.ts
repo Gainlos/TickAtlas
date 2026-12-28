@@ -7,17 +7,21 @@ import type {
   CatalogScanPayload,
   ClockMode,
   DiagnosticsPayload,
+  ExecConfig,
   FactorComparePayload,
   FactorMeta,
   FramePayload,
   LiveMonitorPayload,
+  MarketCalendarInfo,
   OrderLifecyclePayload,
   PriceStripPayload,
+  Sensitivity2DPayload,
   SessionSummary,
   SubchartMode,
   TapeFilter,
 } from './protocol/types.ts'
 import {
+  DEFAULT_CN_CALENDAR,
   drawOrderTrajectory,
   drawPriceDeltaStrip,
   formatSessionUs,
@@ -38,8 +42,10 @@ import {
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 const SECOND = 1_000_000
-const CONTINUOUS_START = 900 * SECOND
-const TRADING_END = 15300 * SECOND
+
+function activeCal(): MarketCalendarInfo {
+  return state.summary?.calendar ?? state.frame?.calendar ?? DEFAULT_CN_CALENDAR
+}
 
 const client = new BridgeClient()
 
@@ -106,6 +112,8 @@ const state: {
   caseTab: 'worstMisses' | 'bestHits' | 'extremes'
   compareOtherId: string
   compareResult: FactorComparePayload | null
+  sensitivityResult: Sensitivity2DPayload | null
+  execConfig: ExecConfig
   batchResult: BatchAlphaPayload | null
   lastCatalog: CatalogScanPayload | null
   liveData: LiveMonitorPayload | null
@@ -118,8 +126,8 @@ const state: {
   agg: 'tw_avg',
   subMode: 'cvd',
   domMode: 'l3',
-  viewStart: CONTINUOUS_START,
-  viewEnd: TRADING_END,
+  viewStart: undefined,
+  viewEnd: undefined,
   focusOrderId: null,
   activeLifecycle: null,
   activeStripTick: null,
@@ -135,6 +143,15 @@ const state: {
   caseTab: 'worstMisses',
   compareOtherId: '',
   compareResult: null,
+  sensitivityResult: null,
+  execConfig: {
+    feeBps: 0.3,
+    stampDutyBps: 0.0,
+    maxWaitMs: 10_000,
+    cancelLatencyMs: 20,
+    chaseOnTimeout: false,
+    simQty: 100,
+  },
   batchResult: null,
   lastCatalog: null,
   liveData: null,
@@ -144,7 +161,8 @@ const state: {
 let frameAbort: AbortController | null = null
 let bookAbort: AbortController | null = null
 let toastTimer = 0
-let hoverBookTimer = 0
+let hoverBookInFlight = false
+let pendingHoverBook: { idx: number; prevIdx: number } | null = null
 let wheelFetchTimer = 0
 let lastDragFetchAt = 0
 
@@ -260,7 +278,7 @@ async function switchAppMode(mode: 'research' | 'live') {
   $('researchView').hidden = mode !== 'research'
   $('liveView').hidden = mode !== 'live'
   if (mode === 'live') {
-    setLoading(true, '初始化 4 路同源 Rust L3 实时监控流…')
+    setLoading(true, '初始化 4 路真实 NASDAQ TotalView-ITCH L3 实时流 (AAPL/AMZN/MSFT/INTC)…')
     try {
       const status = await client.liveStatus()
       updateLiveUI(status)
@@ -340,25 +358,58 @@ async function refreshSessionDropdown() {
     .join('')
 }
 
+function renderRegimeBar(cal: MarketCalendarInfo, activeKey: string) {
+  const bar = $('regimeBar')
+  const items: [string, string][] =
+    cal.id === 'US_NASDAQ'
+      ? [
+          ['continuous', '全天 (09:30–16:00)'],
+          ['us_open', '开盘冲锋 (09:30–10:30)'],
+          ['us_am', '上午主力 (10:30–12:30)'],
+          ['us_pm', '午盘博弈 (12:30–14:30)'],
+          ['us_close', '尾盘放量 (14:30–16:00)'],
+        ]
+      : [
+          ['continuous', '连续竞价'],
+          ['all_day', '含集合竞价'],
+          ['cn_open', '早盘 (09:30–10:00)'],
+          ['cn_am', '上午 (10:00–11:30)'],
+          ['cn_pm', '午盘 (13:00–14:30)'],
+          ['cn_close', '尾盘 (14:30–14:57)'],
+        ]
+  bar.innerHTML = items
+    .map(
+      ([k, lbl]) =>
+        `<button type="button" data-regime="${k}" class="pill${k === activeKey ? ' active' : ''}">${lbl}</button>`,
+    )
+    .join('')
+}
+
 function renderSummaryHeader(s: SessionSummary) {
   const st = s.stats
+  const cal = s.calendar ?? DEFAULT_CN_CALENDAR
+  const cur = cal.currency
   const chg = st.close - st.open
   const pct = st.open > 0 ? (chg / st.open) * 100 : 0
-  $('kpiClose').textContent = st.close > 0 ? st.close.toFixed(2) : '—'
+  $('kpiClose').textContent = st.close > 0 ? `${cur}${st.close.toFixed(2)}` : '—'
   $('kpiClose').className = chg >= 0 ? 'bid' : 'ask'
   $('kpiChange').textContent = st.open > 0 ? `${chg >= 0 ? '+' : ''}${chg.toFixed(2)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)` : '无成交'
   $('kpiChange').className = chg >= 0 ? 'bid' : 'ask'
-  $('kpiOpen').textContent = st.open > 0 ? st.open.toFixed(2) : '—'
-  $('kpiHigh').textContent = st.high > 0 ? st.high.toFixed(2) : '—'
-  $('kpiLow').textContent = st.low > 0 ? st.low.toFixed(2) : '—'
+  $('kpiOpen').textContent = st.open > 0 ? `${cur}${st.open.toFixed(2)}` : '—'
+  $('kpiHigh').textContent = st.high > 0 ? `${cur}${st.high.toFixed(2)}` : '—'
+  $('kpiLow').textContent = st.low > 0 ? `${cur}${st.low.toFixed(2)}` : '—'
   $('kpiLimits').textContent =
-    st.limitUp && st.limitDown ? `${st.limitUp.toFixed(2)} / ${st.limitDown.toFixed(2)}` : '—'
+    cal.hasPriceLimits && st.limitUp && st.limitDown
+      ? `${cur}${st.limitUp.toFixed(2)} / ${cur}${st.limitDown.toFixed(2)}`
+      : cal.hasPriceLimits
+        ? '—'
+        : '无涨跌停'
   $('kpiVol').textContent = fmtNum(st.totalVol)
   $('kpiCvd').textContent = `${st.cvd >= 0 ? '+' : ''}${fmtNum(st.cvd)}`
   $('kpiCvd').className = st.cvd >= 0 ? 'bid' : 'ask'
   $('kpiEvents').textContent = fmtNum(st.events)
 
-  const capTxt = `${s.exchange} · ${s.capabilities.hasOrderLifecycle ? 'L3' : 'L2'}${s.capabilities.hasAggressor ? '+真主被动' : '+MBP快照'}`
+  const capTxt = `${s.exchange} · ${s.capabilities.hasOrderLifecycle ? '真实 L3' : 'L2'}${s.capabilities.hasAggressor ? '+真主被动' : '+MBP快照'}`
   $('badgeExchange').textContent = capTxt
   $('badgeCore').textContent =
     st.engineBackend === 'rust-l3-core' || st.engineBackend === 'rust_l3_core'
@@ -366,15 +417,24 @@ function renderSummaryHeader(s: SessionSummary) {
       : st.engineBackend || 'L2 Engine'
   $('badgeCache').hidden = !s.fromCache
 
+  document.querySelectorAll<HTMLButtonElement>('[data-lobster]').forEach((b) => {
+    b.classList.toggle('active', s.exchange === 'NASDAQ' && b.dataset.lobster === s.symbol)
+  })
+
   renderAuditPanel(s.capabilities, s.audit, s.sessionId, $('auditContainer'), st.engineBackend, s.fromCache)
+  const sampleFill =
+    cal.id === 'US_NASDAQ'
+      ? `{"time": "10:15:30", "side": "B", "price": ${st.close > 0 ? st.close.toFixed(2) : '585.50'}, "qty": 100, "label": "Entry#1"}`
+      : `{"time": "09:48:15", "side": "S", "price": ${st.close > 0 ? st.close.toFixed(2) : '25.37'}, "qty": 500, "label": "Entry#1"}`
   $('sdkDialogBody').innerHTML = `
-    <p class="muted" style="margin-bottom:10px">在任意 Python 脚本或 Jupyter Notebook 中实时连接当前本地 Bridge（<code>http://127.0.0.1:8765</code>），推送外部回测/ML因子、执行跨日 ICIR 批量评估、或推流至 v0.6 实时监控：</p>
+    <p class="muted" style="margin-bottom:10px">在任意 Python 脚本或 Jupyter Notebook 中实时连接当前本地 Bridge（<code>http://127.0.0.1:8765</code>），加载真实 NASDAQ L3 或本地 A 股双表、推送外部回测/ML因子、执行跨股 ICIR 批量评估：</p>
     <div class="sdk-snippet">
-      <div class="sdk-head">快速联调代码（当前会话 ${escapeHtml(s.sessionId)}）</div>
+      <div class="sdk-head">快速联调代码（当前会话 ${escapeHtml(s.sessionId)} · ${escapeHtml(s.symbol)}）</div>
       <pre>import tickatlas_bridge as ta
 
 client = ta.connect("http://127.0.0.1:8765")
 session = client.attach("${escapeHtml(s.sessionId)}")
+# 或直接加载真实 NASDAQ L3: session = client.load_lobster("AAPL")
 
 # 1. 推送外部回测/ML因子（DuckDB ASOF 严格因果对齐 + L3 Maker 排队模拟）
 res = session.push_factor(
@@ -387,13 +447,13 @@ res = session.push_factor(
 )
 print(res["diagnostics"]["maker"])
 
-# 2. 跨日批量回测 ICIR &amp; 导出 Polars 代码
-batch = client.batch_alpha("ofi_1 / (ask1_qty + bid1_qty + 1.0)", name="OFI_Norm", grid="500ms")
+# 2. 跨股批量回测 ICIR (AAPL / AMZN / GOOG / INTC)
+batch = client.batch_eval("ofi_1 / (ask1_qty + bid1_qty + 1.0)", grid="500ms")
 print(batch["aggregate"])
 
 # 3. 推送策略成交回报做微观滑点归因
 session.push_fills([
-    {"time": "09:48:15", "side": "S", "price": 25.37, "qty": 500, "label": "Entry#1"},
+    ${sampleFill},
 ])</pre>
     </div>
   `
@@ -413,7 +473,7 @@ function renderFactorSelector() {
   const sel = $<HTMLSelectElement>('factorSelect')
   if (!s || !s.factors.length) {
     sel.innerHTML = '<option value="">无已注册因子</option>'
-    renderAlphaLab(null, null, state.caseTab, [], null, '', $('alphaLabBody'))
+    renderAlphaLab(null, null, state.caseTab, [], null, '', null, $('alphaLabBody'))
     return
   }
   sel.innerHTML =
@@ -432,7 +492,9 @@ function renderFactorSelector() {
     s.factors,
     state.compareResult,
     state.compareOtherId,
+    state.sensitivityResult,
     $('alphaLabBody'),
+    activeCal(),
   )
 }
 
@@ -440,31 +502,33 @@ async function refreshActivePriceStrip() {
   const s = state.summary
   const f = state.frame
   if (!s || !f || state.activeStripTick === null) return
+  const cal = activeCal()
   const startUs = f.clock === 'physical' ? f.range.start : 0
-  const endUs = f.clock === 'physical' ? f.range.end : TRADING_END
+  const endUs = f.clock === 'physical' ? f.range.end : cal.tradingEndUs
   try {
     const strip = await client.getPriceStrip(s.sessionId, state.activeStripTick, startUs, endUs)
     state.activeStrip = strip
     $('priceStripPanel').hidden = false
-    $('priceStripTitle').textContent = `单价位差分带 · ¥${strip.price.toFixed(2)} (${fmtNum(strip.totalEvents)} 笔事件)`
+    $('priceStripTitle').textContent = `单价位差分带 · ${cal.currency}${strip.price.toFixed(2)} (${fmtNum(strip.totalEvents)} 笔事件)`
     $('priceStripBadge').textContent = strip.isLossless ? '1:1 无损逐笔' : `高密聚合 (${strip.bars.length}柱)`
     $('priceStripBadge').className = strip.isLossless ? 'badge emerald' : 'badge amber'
-    drawPriceDeltaStrip($<HTMLCanvasElement>('priceStripCanvas'), strip)
+    drawPriceDeltaStrip($<HTMLCanvasElement>('priceStripCanvas'), strip, cal)
   } catch (err) {
     toast(`单价位差分加载失败: ${(err as Error).message}`)
   }
 }
 
 function redrawMicroTracks() {
+  const cal = activeCal()
   if (state.activeLifecycle && !$('orderTrackPanel').hidden) {
     const range =
       state.frame && state.frame.clock === 'physical'
         ? { start: state.frame.range.start, end: state.frame.range.end }
         : undefined
-    drawOrderTrajectory($<HTMLCanvasElement>('orderTrackCanvas'), state.activeLifecycle, range)
+    drawOrderTrajectory($<HTMLCanvasElement>('orderTrackCanvas'), state.activeLifecycle, range, cal)
   }
   if (state.activeStrip && !$('priceStripPanel').hidden) {
-    drawPriceDeltaStrip($<HTMLCanvasElement>('priceStripCanvas'), state.activeStrip)
+    drawPriceDeltaStrip($<HTMLCanvasElement>('priceStripCanvas'), state.activeStrip, cal)
   }
 }
 
@@ -519,11 +583,13 @@ function updateTrustAndRangeUI(f: FramePayload) {
     badge.className = 'badge amber'
   }
 
+  const cal = f.calendar ?? activeCal()
+  const unit = cal.id === 'US_NASDAQ' ? '股' : '手'
   if (f.clock === 'physical') {
     const span = f.range.end - f.range.start
     const dec = span <= 10 * SECOND ? 3 : 0
-    $('rangeText').textContent = `${formatSessionUs(f.range.start, dec)} → ${formatSessionUs(f.range.end, dec, true)} · ${fmtNum(f.eventRange.visible)} 笔`
-    const full = WorkbenchCanvas.FULL_DAY_US
+    $('rangeText').textContent = `${formatSessionUs(f.range.start, dec, false, cal)} → ${formatSessionUs(f.range.end, dec, true, cal)} ${cal.tz} · ${fmtNum(f.eventRange.visible)} 笔`
+    const full = Math.max(1, cal.tradingEndUs)
     const leftPct = Math.max(0, Math.min(100, (f.range.start / full) * 100))
     const widthPct = Math.max(0.8, Math.min(100 - leftPct, ((f.range.end - f.range.start) / full) * 100))
     $('brushSel').style.left = `${leftPct}%`
@@ -531,7 +597,7 @@ function updateTrustAndRangeUI(f: FramePayload) {
   } else if (f.clock === 'event') {
     $('rangeText').textContent = `事件序号 #${fmtNum(f.range.start)} → #${fmtNum(f.range.end)} · ${fmtNum(f.eventRange.visible)} 笔`
   } else {
-    $('rangeText').textContent = `累计成交量 ${fmtNum(f.range.start)} → ${fmtNum(f.range.end)} 手 · ${fmtNum(f.eventRange.visible)} 笔`
+    $('rangeText').textContent = `累计成交量 ${fmtNum(f.range.start)} → ${fmtNum(f.range.end)} ${unit} · ${fmtNum(f.eventRange.visible)} 笔`
   }
 
   const chip = $('focusOrderChip')
@@ -547,12 +613,12 @@ function updateTrustAndRangeUI(f: FramePayload) {
   const netCvd = nC ? cols.cvd[nC - 1] - cols.cvd[0] : 0
   $('subInfo').textContent =
     state.subMode === 'cvd'
-      ? `视口净主动 CVD: ${netCvd >= 0 ? '+' : ''}${fmtNum(netCvd)} 手`
+      ? `视口净主动 CVD: ${netCvd >= 0 ? '+' : ''}${fmtNum(netCvd)} ${unit}`
       : state.subMode === 'alpha' && f.alpha
         ? `因子: ${f.alpha.name} [${f.alpha.grid || '1s'}] (阈值 ${f.alpha.threshold})`
         : state.subMode === 'ofi'
           ? 'Cont-Kukanov-Stoikov Level-1 OFI'
-          : '实时买一/卖一价差 (元)'
+          : `实时买一/卖一价差 (${cal.currency})`
 }
 
 async function fetchBook(eventIdx: number, prevIdx?: number) {
@@ -566,21 +632,26 @@ async function fetchBook(eventIdx: number, prevIdx?: number) {
       { eventIdx, prevEventIdx: prevIdx, l3: state.domMode === 'l3' },
       bookAbort.signal,
     )
-    renderDomPanel(bk, state.domMode, {
-      timestamp: $('domTime'),
-      lastPx: $('domLastPx'),
-      spread: $('domSpread'),
-      imb: $('domImb'),
-      bidTotal: $('domBidTot'),
-      askTotal: $('domAskTot'),
-      bidRatioBar: $('domBidRatio'),
-      deepAlert: $('domDeepAlert'),
-      deepTitle: $('domDeepTitle'),
-      deepVal: $('domDeepVal'),
-      alphaReadout: $('domAlphaVal'),
-      asks: $('domAsks'),
-      bids: $('domBids'),
-    })
+    renderDomPanel(
+      bk,
+      state.domMode,
+      {
+        timestamp: $('domTime'),
+        lastPx: $('domLastPx'),
+        spread: $('domSpread'),
+        imb: $('domImb'),
+        bidTotal: $('domBidTot'),
+        askTotal: $('domAskTot'),
+        bidRatioBar: $('domBidRatio'),
+        deepAlert: $('domDeepAlert'),
+        deepTitle: $('domDeepTitle'),
+        deepVal: $('domDeepVal'),
+        alphaReadout: $('domAlphaVal'),
+        asks: $('domAsks'),
+        bids: $('domBids'),
+      },
+      activeCal(),
+    )
   } catch {
     /* ignore abort */
   }
@@ -607,24 +678,27 @@ async function fetchTape() {
 
 async function activateSession(summary: SessionSummary, keepRange = false) {
   state.summary = summary
+  const cal = summary.calendar ?? DEFAULT_CN_CALENDAR
   state.compareResult = null
+  state.sensitivityResult = null
   state.activeLifecycle = null
   state.activeStripTick = null
   state.activeStrip = null
   $('orderTrackPanel').hidden = true
   $('priceStripPanel').hidden = true
+  // Sync market-appropriate fee preset automatically
+  $<HTMLSelectElement>('execFeePreset').value = cal.id === 'US_NASDAQ' ? 'us_nasdaq' : 'ashare'
+  readExecConfigFromUI()
   if (!keepRange) {
     state.clock = 'physical'
-    state.viewStart = CONTINUOUS_START
-    state.viewEnd = TRADING_END
+    state.viewStart = cal.continuousStartUs
+    state.viewEnd = cal.tradingEndUs
     state.pinnedEventIdx = null
     state.pinnedCoord = null
     stage.setPinned(null)
   }
   state.focusOrderId = null
-  document.querySelectorAll<HTMLButtonElement>('[data-regime]').forEach((b) =>
-    b.classList.toggle('active', b.dataset.regime === 'continuous'),
-  )
+  renderRegimeBar(cal, 'continuous')
   syncButtonGroups()
   renderSummaryHeader(summary)
   await refreshSessionDropdown()
@@ -649,27 +723,29 @@ function syncButtonGroups() {
   $('btnDomL3').classList.toggle('active', state.domMode === 'l3')
   $('l3Legend').hidden = state.domMode !== 'l3'
   const head = $('domColsHead')
+  const unit = activeCal().id === 'US_NASDAQ' ? '股' : '手'
   if (state.domMode === 'l3') {
     head.className = 'dom-cols-l3'
     head.innerHTML = '<span>档位</span><span>价格</span><span>真实 FIFO 队列砖块</span><span>总量</span><span>Δ上帧</span>'
   } else {
     head.className = 'dom-cols-l2'
-    head.innerHTML = '<span>档位</span><span>价格</span><span>委托数</span><span>挂单(手)</span>'
+    head.innerHTML = `<span>档位</span><span>价格</span><span>委托数</span><span>挂单(${unit})</span>`
   }
 }
 
 async function openOrderModal(oid: number) {
   const s = state.summary
-  if (!s) return
+  if (!s || oid <= 0) return
   try {
+    const cal = activeCal()
     const lc = await client.getOrderLifecycle(s.sessionId, oid)
     state.focusOrderId = oid
     state.activeLifecycle = lc
-    renderOrderLifecycleModal(lc, $('orderDialogBody'))
+    renderOrderLifecycleModal(lc, $('orderDialogBody'), cal)
     $<HTMLDialogElement>('orderDialog').showModal()
     // Automatically populate synchronized Order Rank + Queue-Ahead track
     $('orderTrackPanel').hidden = false
-    $('orderTrackTitle').textContent = `委托 #${lc.orderId} (${lc.side > 0 ? '买' : '卖'} ¥${lc.price.toFixed(2)}) · 档位阶梯 & 队前排队消耗`
+    $('orderTrackTitle').textContent = `委托 #${lc.orderId} (${lc.side > 0 ? '买' : '卖'} ${cal.currency}${lc.price.toFixed(2)}) · 档位阶梯 & 队前排队消耗`
     redrawMicroTracks()
     void fetchFrame(false)
   } catch (err) {
@@ -699,30 +775,20 @@ $('sessionSelect').addEventListener('change', async (e) => {
   }
 })
 
-$('btnLoadSzse').addEventListener('click', async () => {
-  setLoading(true, 'Rust L3 Core 重建深交所双表 CSV 示例…')
-  try {
-    const sum = await client.loadDemo('SZSE', 'standard')
-    await activateSession(sum)
-    toast(`已加载深交所 000001.SZ (${sum.loadMs}ms${sum.fromCache ? ' · 磁盘缓存命中' : ''})`)
-  } catch (err) {
-    toast((err as Error).message)
-  } finally {
-    setLoading(false)
-  }
-})
-
-$('btnLoadSse').addEventListener('click', async () => {
-  setLoading(true, 'Rust L3 Core 重建上交所双表 CSV 示例…')
-  try {
-    const sum = await client.loadDemo('SSE', 'standard')
-    await activateSession(sum)
-    toast(`已加载上交所 688981.SH (${sum.loadMs}ms${sum.fromCache ? ' · 磁盘缓存命中' : ''})`)
-  } catch (err) {
-    toast((err as Error).message)
-  } finally {
-    setLoading(false)
-  }
+document.querySelectorAll<HTMLButtonElement>('[data-lobster]').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    const sym = btn.dataset.lobster!
+    setLoading(true, `拉取真实 NASDAQ TotalView-ITCH L3 (${sym} · 2012-06-21) 并重建盘口…`)
+    try {
+      const sum = await client.loadLobster(sym)
+      await activateSession(sum)
+      toast(`已加载真实 NASDAQ L3: ${sym} (${sum.loadMs}ms${sum.fromCache ? ' · mmap 缓存命中' : ''} · ${fmtNum(sum.stats.events)}笔)`)
+    } catch (err) {
+      toast(`加载 ${sym} 失败: ${(err as Error).message}`)
+    } finally {
+      setLoading(false)
+    }
+  })
 })
 
 $('btnImportDual').addEventListener('click', () => $<HTMLDialogElement>('importDialog').showModal())
@@ -735,8 +801,12 @@ $('btnInspectPath').addEventListener('click', async () => {
     const info = await client.inspectCsv(p)
     const box = $('inspectPreview')
     box.hidden = false
-    box.textContent = `探测协议: ${info.guessedExchange.toUpperCase()} · 共 ${info.columns.length} 列: ${info.columns.join(', ')}`
-    if (info.guessedExchange === 'szse' || info.guessedExchange === 'sse') {
+    if (info.guessedExchange === 'lobster_orderbook') {
+      box.textContent = `检测到 LOBSTER 盘口快照文件 (_orderbook_) · 请将对应的 _message_ 文件填入上方主路径，此文件填入次路径（可选）`
+    } else {
+      box.textContent = `探测协议: ${info.guessedExchange.toUpperCase()} · 共 ${info.columns.length} 列: ${info.columns.join(', ')}`
+    }
+    if (info.guessedExchange === 'szse' || info.guessedExchange === 'sse' || info.guessedExchange === 'lobster') {
       $<HTMLSelectElement>('importExchange').value = info.guessedExchange.toUpperCase()
     }
   } catch (err) {
@@ -756,7 +826,7 @@ $('btnLoadPath').addEventListener('click', async () => {
       orderCsv,
       tradeCsv: tradeCsv || undefined,
       exchange: ex === 'MBP' ? 'auto' : ex,
-      mode: ex === 'MBP' ? 'mbp_snapshot' : 'auto',
+      mode: ex === 'MBP' ? 'mbp' : ex === 'LOBSTER' ? 'lobster' : 'auto',
       symbol: $<HTMLInputElement>('importSymbol').value.trim() || undefined,
       priceScale: $<HTMLSelectElement>('importPriceScale').value,
     })
@@ -793,16 +863,21 @@ $('catalogResults').addEventListener('click', async (e) => {
         orderCsv: p.orderCsv,
         tradeCsv: p.tradeCsv,
         exchange: p.exchange,
+        mode: p.exchange === 'LOBSTER' ? 'lobster' : 'auto',
         label: p.label,
       })
       await activateSession(sum)
-      toast(`已加载双表数据集 ${p.label} (${sum.loadMs}ms)`)
+      toast(`已加载配对数据集 ${p.label} (${sum.loadMs}ms)`)
     } else if (btn.dataset.catFile) {
       const kind = btn.dataset.catKind || 'auto'
+      if (kind === 'lobster_orderbook') {
+        toast('此文件为 LOBSTER 盘口快照 (_orderbook_)，请直接点击上方配对项或对应的 _message_ 文件')
+        return
+      }
       const sum = await client.loadPaths({
         orderCsv: btn.dataset.catFile,
-        exchange: 'auto',
-        mode: kind === 'mbp_snapshot' ? 'mbp_snapshot' : 'auto',
+        exchange: kind === 'lobster_l3' ? 'LOBSTER' : 'auto',
+        mode: kind === 'mbp_snapshot' ? 'mbp' : kind === 'lobster_l3' ? 'lobster' : 'auto',
       })
       await activateSession(sum)
       toast(`已加载 ${sum.label} (${sum.loadMs}ms)`)
@@ -836,27 +911,41 @@ $('btnUploadLoad').addEventListener('click', async () => {
   }
 })
 
-// Regime Quick-Jump Buttons
-const REGIME_SPANS: Record<string, [number, number]> = {
-  continuous: [900 * SECOND, 15300 * SECOND],
-  all_day: [0, 15300 * SECOND],
-  iceberg: [1760 * SECOND, 2500 * SECOND],
-  spoofing: [4180 * SECOND, 4720 * SECOND],
-  mmpull: [8800 * SECOND, 8960 * SECOND],
-  algo: [10750 * SECOND, 13850 * SECOND],
+// Calendar-aware Session Window Quick-Jump Delegation
+function regimeSpanFor(key: string, cal: MarketCalendarInfo): [number, number] | null {
+  if (cal.id === 'US_NASDAQ') {
+    const map: Record<string, [number, number]> = {
+      continuous: [0, cal.tradingEndUs],
+      all_day: [0, cal.tradingEndUs],
+      us_open: [0, 3600 * SECOND],
+      us_am: [3600 * SECOND, 10800 * SECOND],
+      us_pm: [10800 * SECOND, 18000 * SECOND],
+      us_close: [18000 * SECOND, cal.tradingEndUs],
+    }
+    return map[key] ?? null
+  }
+  const map: Record<string, [number, number]> = {
+    continuous: [cal.continuousStartUs, cal.tradingEndUs],
+    all_day: [0, cal.tradingEndUs],
+    cn_open: [900 * SECOND, 2700 * SECOND],
+    cn_am: [2700 * SECOND, 8100 * SECOND],
+    cn_pm: [8100 * SECOND, 13500 * SECOND],
+    cn_close: [13500 * SECOND, 15120 * SECOND],
+  }
+  return map[key] ?? null
 }
-document.querySelectorAll<HTMLButtonElement>('[data-regime]').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    const key = btn.dataset.regime!
-    const span = REGIME_SPANS[key]
-    if (!span) return
-    document.querySelectorAll('[data-regime]').forEach((b) => b.classList.toggle('active', b === btn))
-    state.clock = 'physical'
-    state.viewStart = span[0]
-    state.viewEnd = span[1]
-    syncButtonGroups()
-    void fetchFrame(true)
-  })
+$('regimeBar').addEventListener('click', (e) => {
+  const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-regime]')
+  if (!btn) return
+  const cal = activeCal()
+  const span = regimeSpanFor(btn.dataset.regime!, cal)
+  if (!span) return
+  $('regimeBar').querySelectorAll('[data-regime]').forEach((b) => b.classList.toggle('active', b === btn))
+  state.clock = 'physical'
+  state.viewStart = span[0]
+  state.viewEnd = span[1]
+  syncButtonGroups()
+  void fetchFrame(true)
 })
 
 document.querySelectorAll<HTMLButtonElement>('[data-clock]').forEach((btn) => {
@@ -941,16 +1030,15 @@ function zoomBy(factor: number, anchorCoord?: number, usePreview = false) {
 $('btnZoomIn').addEventListener('click', () => zoomBy(0.4))
 $('btnZoomOut').addEventListener('click', () => zoomBy(2.4))
 $('btnZoomReset').addEventListener('click', () => {
+  const cal = activeCal()
   state.clock = 'physical'
-  state.viewStart = CONTINUOUS_START
-  state.viewEnd = TRADING_END
+  state.viewStart = cal.continuousStartUs
+  state.viewEnd = cal.tradingEndUs
   state.focusOrderId = null
   state.pinnedEventIdx = null
   state.pinnedCoord = null
   stage.setPinned(null)
-  document.querySelectorAll<HTMLButtonElement>('[data-regime]').forEach((b) =>
-    b.classList.toggle('active', b.dataset.regime === 'continuous'),
-  )
+  renderRegimeBar(cal, 'continuous')
   syncButtonGroups()
   void fetchFrame(true)
 })
@@ -1011,13 +1099,23 @@ function wireStageInteraction(stageEl: HTMLElement, isMain: boolean) {
 
     const res = stage.setHoverFromClient(e.clientX, e.clientY, isMain)
     if (!res) return
-    clearTimeout(hoverBookTimer)
-    hoverBookTimer = window.setTimeout(() => {
-      const cols = f.columns
-      const idx = res.marker ? res.marker.idx : Math.max(0, (cols.endIdxs[res.colIdx] || 1) - 1)
-      const prevIdx = res.colIdx > 0 ? Math.max(0, (cols.endIdxs[res.colIdx - 1] || 1) - 1) : Math.max(0, idx - 20)
-      void fetchBook(idx, prevIdx)
-    }, 35)
+    // v0.7 True 60fps in-flight coalescing L3 DOM hover (backed by sub-ms Rust L3 core!)
+    const cols = f.columns
+    const idx = res.marker ? res.marker.idx : Math.max(0, (cols.endIdxs[res.colIdx] || 1) - 1)
+    const prevIdx = res.colIdx > 0 ? Math.max(0, (cols.endIdxs[res.colIdx - 1] || 1) - 1) : Math.max(0, idx - 20)
+    pendingHoverBook = { idx, prevIdx }
+    if (!hoverBookInFlight) {
+      const pump = async () => {
+        hoverBookInFlight = true
+        while (pendingHoverBook) {
+          const next = pendingHoverBook
+          pendingHoverBook = null
+          await fetchBook(next.idx, next.prevIdx)
+        }
+        hoverBookInFlight = false
+      }
+      void pump()
+    }
   })
 
   stageEl.addEventListener('pointerup', (e) => {
@@ -1034,7 +1132,12 @@ function wireStageInteraction(stageEl: HTMLElement, isMain: boolean) {
       state.pinnedEventIdx = res.marker.idx
       state.pinnedCoord = res.marker.x
       stage.setPinned(res.marker.x)
-      void openOrderModal(res.marker.orderId)
+      if (res.marker.orderId > 0) {
+        void openOrderModal(res.marker.orderId)
+      } else {
+        void fetchBook(res.marker.idx, Math.max(0, res.marker.idx - 20))
+        toast('该笔为 NASDAQ Type 5 隐藏冰山成交（无公开委托号），已固定该时刻盘口')
+      }
     } else {
       const cols = state.frame.columns
       const idx = Math.max(0, (cols.endIdxs[res.colIdx] || 1) - 1)
@@ -1063,7 +1166,7 @@ let ovDrag: { x0: number } | null = null
 const ovTimeAt = (clientX: number) => {
   const r = ovBox.getBoundingClientRect()
   const frac = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)))
-  return frac * WorkbenchCanvas.FULL_DAY_US
+  return frac * activeCal().tradingEndUs
 }
 ovBox.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return
@@ -1126,13 +1229,14 @@ $('orderDialogBody').addEventListener('click', (e) => {
   const target = (e.target as HTMLElement).closest<HTMLElement>('[data-go-us],[data-trace-span]')
   if (!target) return
   $<HTMLDialogElement>('orderDialog').close()
+  const endMax = activeCal().tradingEndUs
   if (target.dataset.traceSpan) {
     const [a, b] = target.dataset.traceSpan.split(':').map(Number)
     const dur = Math.max(SECOND, b - a)
     const pad = Math.max(500_000, Math.round(dur * 0.2))
     state.clock = 'physical'
     state.viewStart = Math.max(0, a - pad)
-    state.viewEnd = Math.min(TRADING_END, b + pad)
+    state.viewEnd = Math.min(endMax, b + pad)
     state.focusOrderId = Number(target.dataset.traceOid)
     syncButtonGroups()
     void fetchFrame(true)
@@ -1141,7 +1245,7 @@ $('orderDialogBody').addEventListener('click', (e) => {
     const idx = Number(target.dataset.goIdx)
     state.clock = 'physical'
     state.viewStart = Math.max(0, us - SECOND)
-    state.viewEnd = Math.min(TRADING_END, us + SECOND)
+    state.viewEnd = Math.min(endMax, us + SECOND)
     state.pinnedEventIdx = idx
     state.pinnedCoord = us
     stage.setPinned(us)
@@ -1186,8 +1290,10 @@ $('btnRunAlpha').addEventListener('click', async () => {
       direction: parseInt($<HTMLSelectElement>('alphaDirection').value, 10) || 1,
       focusHorizon: state.diagHorizon,
       latencyMs: state.diagLatency,
+      ...state.execConfig,
     })
     state.compareResult = null
+    state.sensitivityResult = null
     state.summary = await client.getSummary(s.sessionId)
     renderFactorSelector()
     $('tabAlphaLab').click()
@@ -1209,7 +1315,7 @@ async function runBatchBacktest() {
   const code = $<HTMLTextAreaElement>('alphaCode').value.trim()
   if (!code) return toast('请先输入因子公式')
   const grid = $<HTMLSelectElement>('alphaGrid').value as AlphaGrid
-  setLoading(true, `跨日/多股批量回测中 (${grid} · ICIR + Maker)…`)
+  setLoading(true, `真实多股跨标批量回测中 (${grid} · AAPL/AMZN/GOOG/INTC · ICIR + Maker)…`)
   try {
     const res = await client.batchAlpha({
       code,
@@ -1225,7 +1331,7 @@ async function runBatchBacktest() {
     await refreshSessionDropdown()
     renderBatchLab(res, $('batchLabBody'))
     $('tabBatchLab').click()
-    toast(`跨日批量完成 (${res.sessionCount} 会话 · ICIR ${res.aggregate.icir.toFixed(2)})`)
+    toast(`真实多股批量完成 (${res.sessionCount} 会话 · ICIR ${res.aggregate.icir.toFixed(2)})`)
   } catch (err) {
     toast(`批量回测失败: ${(err as Error).message}`)
   } finally {
@@ -1244,30 +1350,36 @@ $('batchLabBody').addEventListener('click', async (e) => {
     setLoading(true, '切换至目标交易日并定位打脸微观现场…')
     try {
       const sum = await client.getSummary(sid)
+      const cal = sum.calendar ?? DEFAULT_CN_CALENDAR
       const h = state.diagHorizon * SECOND
       state.clock = 'physical'
       state.viewStart = Math.max(0, ts - 15 * SECOND)
-      state.viewEnd = Math.min(TRADING_END, ts + Math.max(30 * SECOND, h))
+      state.viewEnd = Math.min(cal.tradingEndUs, ts + Math.max(30 * SECOND, h))
       state.pinnedCoord = ts
       stage.setPinned(ts)
       await activateSession(sum, true)
       const bk = await client.getBook(sum.sessionId, { tsUs: ts, l3: state.domMode === 'l3' })
       state.pinnedEventIdx = bk.eventIdx
-      renderDomPanel(bk, state.domMode, {
-        timestamp: $('domTime'),
-        lastPx: $('domLastPx'),
-        spread: $('domSpread'),
-        imb: $('domImb'),
-        bidTotal: $('domBidTot'),
-        askTotal: $('domAskTot'),
-        bidRatioBar: $('domBidRatio'),
-        deepAlert: $('domDeepAlert'),
-        deepTitle: $('domDeepTitle'),
-        deepVal: $('domDeepVal'),
-        alphaReadout: $('domAlphaVal'),
-        asks: $('domAsks'),
-        bids: $('domBids'),
-      })
+      renderDomPanel(
+        bk,
+        state.domMode,
+        {
+          timestamp: $('domTime'),
+          lastPx: $('domLastPx'),
+          spread: $('domSpread'),
+          imb: $('domImb'),
+          bidTotal: $('domBidTot'),
+          askTotal: $('domAskTot'),
+          bidRatioBar: $('domBidRatio'),
+          deepAlert: $('domDeepAlert'),
+          deepTitle: $('domDeepTitle'),
+          deepVal: $('domDeepVal'),
+          alphaReadout: $('domAlphaVal'),
+          asks: $('domAsks'),
+          bids: $('domBids'),
+        },
+        cal,
+      )
       toast(`已定位跨日案例现场 (${sum.symbol} · ${bk.timeStr.slice(0, 8)})`)
     } finally {
       setLoading(false)
@@ -1341,6 +1453,7 @@ $('factorSelect').addEventListener('change', async (e) => {
   const fid = (e.target as HTMLSelectElement).value || null
   await client.activateFactor(s.sessionId, fid)
   state.compareResult = null
+  state.sensitivityResult = null
   state.summary = await client.getSummary(s.sessionId)
   renderFactorSelector()
   void fetchFrame(false)
@@ -1351,6 +1464,7 @@ $('btnDelFactor').addEventListener('click', async () => {
   if (!s || !s.activeFactorId) return
   await client.deleteFactor(s.sessionId, s.activeFactorId)
   state.compareResult = null
+  state.sensitivityResult = null
   state.summary = await client.getSummary(s.sessionId)
   renderFactorSelector()
   void fetchFrame(false)
@@ -1360,9 +1474,53 @@ async function refreshDiagnostics() {
   const s = state.summary
   const f = activeFactor()
   if (!s || !f) return
-  const diag: DiagnosticsPayload = await client.diagnoseFactor(s.sessionId, f.id, state.diagHorizon, state.diagLatency)
+  const diag: DiagnosticsPayload = await client.diagnoseFactor(
+    s.sessionId,
+    f.id,
+    state.diagHorizon,
+    state.diagLatency,
+    undefined,
+    state.execConfig,
+  )
   f.diagnostics = diag
-  renderAlphaLab(f, diag, state.caseTab, s.factors, state.compareResult, state.compareOtherId, $('alphaLabBody'))
+  renderAlphaLab(
+    f,
+    diag,
+    state.caseTab,
+    s.factors,
+    state.compareResult,
+    state.compareOtherId,
+    state.sensitivityResult,
+    $('alphaLabBody'),
+    activeCal(),
+  )
+}
+
+function readExecConfigFromUI(): void {
+  const preset = $<HTMLSelectElement>('execFeePreset').value
+  if (preset === 'us_nasdaq') {
+    state.execConfig.feeBps = 0.3
+    state.execConfig.stampDutyBps = 0.0
+  } else if (preset === 'ashare') {
+    state.execConfig.feeBps = 1.5
+    state.execConfig.stampDutyBps = 5.0
+  } else if (preset === 'etf') {
+    state.execConfig.feeBps = 1.0
+    state.execConfig.stampDutyBps = 0.0
+  } else {
+    state.execConfig.feeBps = 0.0
+    state.execConfig.stampDutyBps = 0.0
+  }
+  state.execConfig.chaseOnTimeout = $<HTMLSelectElement>('execChase').value === '1'
+  state.execConfig.maxWaitMs = parseInt($<HTMLSelectElement>('execWaitMs').value, 10) || 10_000
+  state.execConfig.cancelLatencyMs = parseInt($<HTMLSelectElement>('execCancelLat').value, 10) || 0
+}
+
+for (const id of ['execFeePreset', 'execChase', 'execWaitMs', 'execCancelLat']) {
+  $(id).addEventListener('change', () => {
+    readExecConfigFromUI()
+    void refreshDiagnostics()
+  })
 }
 
 $('diagHorizon').addEventListener('change', (e) => {
@@ -1383,14 +1541,57 @@ $('btnDownloadExport').addEventListener('click', () => {
   URL.revokeObjectURL(url)
 })
 
-// Alpha Lab interactive delegation: Latency, Case Tabs, Case Jump, Polars/NumPy Export, A/B Compare
+// Alpha Lab interactive delegation: Latency, Case Tabs, Case Jump, Polars/NumPy Export, A/B Compare, 2D Sensitivity
 $('alphaLabBody').addEventListener('click', async (e) => {
   const target = (e.target as HTMLElement).closest<HTMLElement>(
-    '[data-latency],[data-case-tab],[data-jump-us],[data-export-factor],[data-run-compare]',
+    '[data-latency],[data-case-tab],[data-jump-us],[data-export-factor],[data-run-compare],[data-run-sensitivity],[data-apply-sens]',
   )
   if (!target) return
   const s = state.summary
   const f = activeFactor()
+  if (target.dataset.runSensitivity && s && f && f.code) {
+    setLoading(true, '正在扫描 5×5 (窗口 × 阈值) 防过拟合参数网格…')
+    try {
+      state.sensitivityResult = await client.sensitivity2d(s.sessionId, {
+        code: f.code,
+        grid: f.grid,
+        threshold: f.threshold,
+        signalMode: f.signalMode,
+        direction: f.direction,
+        focusHorizon: state.diagHorizon,
+        latencyMs: state.diagLatency,
+        ...state.execConfig,
+      })
+      renderAlphaLab(
+        f,
+        f.diagnostics,
+        state.caseTab,
+        s.factors,
+        state.compareResult,
+        state.compareOtherId,
+        state.sensitivityResult,
+        $('alphaLabBody'),
+        activeCal(),
+      )
+      toast(`2D 敏感性扫描完成：${state.sensitivityResult.verdictLabel}`)
+    } catch (err) {
+      toast(`敏感性扫描失败: ${(err as Error).message}`)
+    } finally {
+      setLoading(false)
+    }
+    return
+  }
+  if (target.dataset.applySens && state.sensitivityResult) {
+    const [ri, ci] = target.dataset.applySens.split(':').map(Number)
+    const cell = state.sensitivityResult.cells[ri]?.[ci]
+    if (cell) {
+      $<HTMLTextAreaElement>('alphaCode').value = cell.code
+      $<HTMLInputElement>('alphaThreshold').value = String(cell.th)
+      toast(`已应用参数 w=${cell.w}, th=${cell.th}，正在重新评估…`)
+      $('btnRunAlpha').click()
+    }
+    return
+  }
   if (target.dataset.exportFactor && s && f) {
     const fmt = target.dataset.exportFactor as 'polars' | 'numpy'
     try {
@@ -1416,7 +1617,17 @@ $('alphaLabBody').addEventListener('click', async (e) => {
         focusHorizon: state.diagHorizon,
         latencyMs: state.diagLatency,
       })
-      renderAlphaLab(f, f.diagnostics, state.caseTab, s.factors, state.compareResult, state.compareOtherId, $('alphaLabBody'))
+      renderAlphaLab(
+        f,
+        f.diagnostics,
+        state.caseTab,
+        s.factors,
+        state.compareResult,
+        state.compareOtherId,
+        state.sensitivityResult,
+        $('alphaLabBody'),
+        activeCal(),
+      )
     } catch (err) {
       toast(`正交对比失败: ${(err as Error).message}`)
     }
@@ -1430,15 +1641,26 @@ $('alphaLabBody').addEventListener('click', async (e) => {
   }
   if (target.dataset.caseTab) {
     state.caseTab = target.dataset.caseTab as 'worstMisses' | 'bestHits' | 'extremes'
-    renderAlphaLab(f, f?.diagnostics ?? null, state.caseTab, s?.factors ?? [], state.compareResult, state.compareOtherId, $('alphaLabBody'))
+    renderAlphaLab(
+      f,
+      f?.diagnostics ?? null,
+      state.caseTab,
+      s?.factors ?? [],
+      state.compareResult,
+      state.compareOtherId,
+      state.sensitivityResult,
+      $('alphaLabBody'),
+      activeCal(),
+    )
     return
   }
   if (target.dataset.jumpUs) {
     const ts = Number(target.dataset.jumpUs)
+    const cal = activeCal()
     const h = state.diagHorizon * SECOND
     state.clock = 'physical'
     state.viewStart = Math.max(0, ts - 15 * SECOND)
-    state.viewEnd = Math.min(TRADING_END, ts + Math.max(30 * SECOND, h))
+    state.viewEnd = Math.min(cal.tradingEndUs, ts + Math.max(30 * SECOND, h))
     state.pinnedCoord = ts
     stage.setPinned(ts)
     syncButtonGroups()
@@ -1446,21 +1668,26 @@ $('alphaLabBody').addEventListener('click', async (e) => {
     if (s) {
       void client.getBook(s.sessionId, { tsUs: ts, l3: state.domMode === 'l3' }).then((bk) => {
         state.pinnedEventIdx = bk.eventIdx
-        renderDomPanel(bk, state.domMode, {
-          timestamp: $('domTime'),
-          lastPx: $('domLastPx'),
-          spread: $('domSpread'),
-          imb: $('domImb'),
-          bidTotal: $('domBidTot'),
-          askTotal: $('domAskTot'),
-          bidRatioBar: $('domBidRatio'),
-          deepAlert: $('domDeepAlert'),
-          deepTitle: $('domDeepTitle'),
-          deepVal: $('domDeepVal'),
-          alphaReadout: $('domAlphaVal'),
-          asks: $('domAsks'),
-          bids: $('domBids'),
-        })
+        renderDomPanel(
+          bk,
+          state.domMode,
+          {
+            timestamp: $('domTime'),
+            lastPx: $('domLastPx'),
+            spread: $('domSpread'),
+            imb: $('domImb'),
+            bidTotal: $('domBidTot'),
+            askTotal: $('domAskTot'),
+            bidRatioBar: $('domBidRatio'),
+            deepAlert: $('domDeepAlert'),
+            deepTitle: $('domDeepTitle'),
+            deepVal: $('domDeepVal'),
+            alphaReadout: $('domAlphaVal'),
+            asks: $('domAsks'),
+            bids: $('domBids'),
+          },
+          cal,
+        )
       })
     }
     $('mainStage').scrollIntoView({ behavior: 'smooth', block: 'nearest' })
@@ -1495,7 +1722,12 @@ $('tapeBody').addEventListener('click', (e) => {
   state.pinnedEventIdx = idx
   state.pinnedCoord = state.clock === 'physical' ? ts : idx
   stage.setPinned(state.pinnedCoord)
-  void openOrderModal(oid)
+  if (oid > 0) {
+    void openOrderModal(oid)
+  } else {
+    void fetchBook(idx, Math.max(0, idx - 20))
+    toast('该笔为 NASDAQ Type 5 隐藏冰山成交（无公开委托号），已固定该时刻盘口')
+  }
 })
 $('tapeSearchForm').addEventListener('submit', (e) => {
   e.preventDefault()
@@ -1504,12 +1736,20 @@ $('tapeSearchForm').addEventListener('submit', (e) => {
   if (raw.includes(':')) {
     const m = /^(\d{1,2}):([0-5]\d):([0-5]\d)(?:\.(\d{1,6}))?$/.exec(raw)
     if (!m) return toast('时间格式应为 HH:MM:SS 或 HH:MM:SS.fff')
+    const cal = activeCal()
     const wall = (+m[1] * 3600 + +m[2] * 60 + +m[3]) * SECOND + +(m[4] ?? '').padEnd(6, '0')
-    const us = wall < 12 * 3600 * SECOND ? wall - 33300 * SECOND : wall - 38700 * SECOND
-    if (us < 0 || us > TRADING_END) return toast('时间超出 09:15–15:00 交易时段')
+    const us =
+      cal.lunchFoldUs > 0
+        ? wall < 12 * 3600 * SECOND
+          ? wall - cal.morningWallOffsetS * SECOND
+          : wall - cal.afternoonWallOffsetS * SECOND
+        : wall - cal.morningWallOffsetS * SECOND
+    if (us < 0 || us > cal.tradingEndUs) {
+      return toast(cal.id === 'US_NASDAQ' ? '时间超出 09:30–16:00 EST 交易时段' : '时间超出 09:15–15:00 CST 交易时段')
+    }
     state.clock = 'physical'
     state.viewStart = Math.max(0, us - 3 * SECOND)
-    state.viewEnd = Math.min(TRADING_END, us + 3 * SECOND)
+    state.viewEnd = Math.min(cal.tradingEndUs, us + 3 * SECOND)
     state.pinnedCoord = us
     stage.setPinned(us)
     syncButtonGroups()
@@ -1552,21 +1792,21 @@ new ResizeObserver(() => {
   redrawMicroTracks()
 }).observe($('mainStage'))
 
-// Boot sequence
+// Boot sequence: load genuine NASDAQ TotalView-ITCH L3 (AAPL) as default primary source
 async function boot() {
   stage.resize()
-  setLoading(true, '连接本地 Rust L3 + DuckDB Bridge 并加载深交所双表示例…')
+  setLoading(true, '连接本地 Rust L3 + DuckDB Bridge 并加载真实 NASDAQ TotalView-ITCH L3 (AAPL)…')
   try {
     const h = await client.health()
     $('badgeCore').textContent = h.rustAccelerated ? 'Rust L3 Core' : 'Python L3 Core'
     const tplPayload = await client.getAlphaTemplates()
     state.templates = tplPayload.templates
-    loadTemplateUI('absorb')
+    loadTemplateUI('ofi_slope')
     const { sessions } = await client.listSessions()
     if (sessions.length > 0) {
       await activateSession(await client.getSummary(sessions[0].sessionId))
     } else {
-      await activateSession(await client.loadDemo('SZSE', 'standard'))
+      await activateSession(await client.loadLobster('AAPL'))
     }
   } catch (err) {
     toast(`无法连接本地 Bridge (127.0.0.1:8765): ${(err as Error).message}。请先运行 npm run dev 或 npm run dev:bridge`)

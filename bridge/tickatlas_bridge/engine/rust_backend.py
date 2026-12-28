@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
 from pathlib import Path
 import sys
+import threading
 from typing import Any
 
 import numpy as np
 
-from .clock import DAY_BUFFER_END_S
+from .clock import DAY_BUFFER_END_S, SECOND, format_session_us, get_calendar
 
 N_100MS_BARS = DAY_BUFFER_END_S * 10
 
@@ -25,6 +27,9 @@ class BatchInputs(ctypes.Structure):
         ("big_qty", ctypes.c_int64),
         ("limit_up_tick", ctypes.c_int32),
         ("limit_down_tick", ctypes.c_int32),
+        ("day_buffer_end_s", ctypes.c_size_t),
+        ("continuous_start_us", ctypes.c_int64),
+        ("close_auction_start_us", ctypes.c_int64),
         ("r_ts", ctypes.POINTER(ctypes.c_int64)),
         ("r_seq", ctypes.POINTER(ctypes.c_int64)),
         ("r_kind", ctypes.POINTER(ctypes.c_uint8)),
@@ -192,6 +197,114 @@ class LiveSnapshotOut(ctypes.Structure):
     ]
 
 
+class TapeQueryView(ctypes.Structure):
+    _fields_ = [
+        ("n", ctypes.c_size_t),
+        ("ts_us", ctypes.POINTER(ctypes.c_int64)),
+        ("kind", ctypes.POINTER(ctypes.c_uint8)),
+        ("side", ctypes.POINTER(ctypes.c_int8)),
+        ("tick", ctypes.POINTER(ctypes.c_int32)),
+        ("qty", ctypes.POINTER(ctypes.c_int64)),
+        ("order_id", ctypes.POINTER(ctypes.c_int64)),
+        ("buy_id", ctypes.POINTER(ctypes.c_int64)),
+        ("sell_id", ctypes.POINTER(ctypes.c_int64)),
+        ("best_bid_tick", ctypes.POINTER(ctypes.c_int32)),
+        ("best_ask_tick", ctypes.POINTER(ctypes.c_int32)),
+        ("mid_tick", ctypes.POINTER(ctypes.c_double)),
+        ("l3_offsets_len", ctypes.c_size_t),
+        ("l3_offsets", ctypes.POINTER(ctypes.c_int32)),
+        ("l3_oids", ctypes.POINTER(ctypes.c_int64)),
+        ("l3_sides", ctypes.POINTER(ctypes.c_int8)),
+        ("l3_ticks", ctypes.POINTER(ctypes.c_int32)),
+        ("l3_qtys", ctypes.POINTER(ctypes.c_int64)),
+        ("l3_seqs", ctypes.POINTER(ctypes.c_int32)),
+    ]
+
+
+class BookLevelOut(ctypes.Structure):
+    _fields_ = [
+        ("side", ctypes.c_int8),
+        ("level", ctypes.c_uint32),
+        ("tick", ctypes.c_int32),
+        ("qty", ctypes.c_int64),
+        ("prev_qty", ctypes.c_int64),
+        ("delta", ctypes.c_int64),
+        ("order_count", ctypes.c_uint32),
+        ("brick_offset", ctypes.c_uint32),
+        ("brick_count", ctypes.c_uint32),
+    ]
+
+
+class BookBrickOut(ctypes.Structure):
+    _fields_ = [
+        ("order_id", ctypes.c_int64),
+        ("qty", ctypes.c_int64),
+        ("rank", ctypes.c_uint32),
+        ("enter_seq", ctypes.c_int32),
+        ("order_count", ctypes.c_uint32),
+        ("is_big", ctypes.c_uint8),
+        ("is_aggregated", ctypes.c_uint8),
+    ]
+
+
+class PyramidQueryView(ctypes.Structure):
+    _fields_ = [
+        ("n_seconds", ctypes.c_size_t),
+        ("data_len", ctypes.c_size_t),
+        ("sec_offsets", ctypes.POINTER(ctypes.c_int32)),
+        ("side", ctypes.POINTER(ctypes.c_int8)),
+        ("tick", ctypes.POINTER(ctypes.c_int32)),
+        ("tw_area", ctypes.POINTER(ctypes.c_double)),
+        ("peak_qty", ctypes.POINTER(ctypes.c_int64)),
+        ("last_qty", ctypes.POINTER(ctypes.c_int64)),
+        ("add_qty", ctypes.POINTER(ctypes.c_int64)),
+        ("fill_qty", ctypes.POINTER(ctypes.c_int64)),
+        ("cancel_qty", ctypes.POINTER(ctypes.c_int64)),
+    ]
+
+
+class Rg8MetaOut(ctypes.Structure):
+    _fields_ = [
+        ("low_tick", ctypes.c_int32),
+        ("high_tick", ctypes.c_int32),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("byte_len", ctypes.c_size_t),
+    ]
+
+
+class MakerSimConfig(ctypes.Structure):
+    _fields_ = [
+        ("horizon_s", ctypes.c_int32),
+        ("latency_ms", ctypes.c_int32),
+        ("sim_qty", ctypes.c_int64),
+        ("max_wait_ms", ctypes.c_int64),
+        ("cancel_latency_ms", ctypes.c_int64),
+        ("chase_on_timeout", ctypes.c_uint8),
+        ("fee_bps", ctypes.c_double),
+        ("stamp_duty_bps", ctypes.c_double),
+    ]
+
+
+class MakerSimOut(ctypes.Structure):
+    _fields_ = [
+        ("simulated_signals", ctypes.c_uint32),
+        ("filled_passive", ctypes.c_uint32),
+        ("filled_cancel_race", ctypes.c_uint32),
+        ("filled_chase", ctypes.c_uint32),
+        ("unfilled", ctypes.c_uint32),
+        ("avg_wait_ms", ctypes.c_double),
+        ("avg_queue_ahead", ctypes.c_double),
+        ("maker_mid_bps", ctypes.c_double),
+        ("maker_gross_bps", ctypes.c_double),
+        ("maker_after_fee_bps", ctypes.c_double),
+        ("hybrid_after_fee_bps", ctypes.c_double),
+        ("adverse_sel_1s_bps", ctypes.c_double),
+        ("adverse_sel_5s_bps", ctypes.c_double),
+        ("round_trip_cost_bps", ctypes.c_double),
+    ]
+
+
 def _find_library() -> Path | None:
     ext = ".dylib" if sys.platform == "darwin" else (".dll" if sys.platform == "win32" else ".so")
     prefix = "" if sys.platform == "win32" else "lib"
@@ -202,16 +315,10 @@ def _find_library() -> Path | None:
 
 _LIB: ctypes.CDLL | None = None
 _TRIED = False
+_LIB_LOCK = threading.Lock()
 
 
-def get_rust_lib() -> ctypes.CDLL | None:
-    global _LIB, _TRIED
-    if _TRIED:
-        return _LIB
-    _TRIED = True
-    path = _find_library()
-    if not path:
-        return None
+def _bind_rust_lib(path: Path) -> ctypes.CDLL:
     lib = ctypes.CDLL(str(path))
     lib.ta_replay_batch.argtypes = [
         ctypes.POINTER(BatchInputs),
@@ -271,8 +378,102 @@ def get_rust_lib() -> ctypes.CDLL | None:
     lib.ta_live_snapshot.argtypes = [ctypes.c_void_p, ctypes.POINTER(LiveSnapshotOut)]
     lib.ta_live_snapshot.restype = None
 
-    _LIB = lib
-    return _LIB
+    # v0.7 Native Query & Maker v2 FFI
+    lib.ta_reconstruct_book_l3.argtypes = [
+        ctypes.POINTER(TapeQueryView),
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(BookLevelOut),
+        ctypes.POINTER(BookBrickOut),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.ta_reconstruct_book_l3.restype = None
+
+    lib.ta_pyramid_frame_rg8.argtypes = [
+        ctypes.POINTER(PyramidQueryView),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint8,
+        ctypes.c_double,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.ta_pyramid_frame_rg8.restype = ctypes.c_void_p
+    lib.ta_rg8_meta.argtypes = [ctypes.c_void_p, ctypes.POINTER(Rg8MetaOut)]
+    lib.ta_rg8_meta.restype = None
+    lib.ta_rg8_copy.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
+    lib.ta_rg8_copy.restype = None
+    lib.ta_rg8_free.argtypes = [ctypes.c_void_p]
+    lib.ta_rg8_free.restype = None
+
+    lib.ta_simulate_maker_v2.argtypes = [
+        ctypes.POINTER(TapeQueryView),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int8),
+        ctypes.POINTER(MakerSimConfig),
+        ctypes.POINTER(MakerSimOut),
+    ]
+    lib.ta_simulate_maker_v2.restype = None
+
+    lib.ta_normalize_lobster.argtypes = [
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_int8),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int8),
+        ctypes.c_size_t,
+    ]
+    lib.ta_normalize_lobster.restype = ctypes.c_void_p
+    lib.ta_lobster_norm_meta.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ta_lobster_norm_meta.restype = None
+    lib.ta_lobster_norm_copy.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int8),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.ta_lobster_norm_copy.restype = None
+    lib.ta_lobster_norm_free.argtypes = [ctypes.c_void_p]
+    lib.ta_lobster_norm_free.restype = None
+    return lib
+
+
+def get_rust_lib() -> ctypes.CDLL | None:
+    global _LIB, _TRIED
+    if _TRIED:
+        return _LIB
+    with _LIB_LOCK:
+        if _TRIED:
+            return _LIB
+        path = _find_library()
+        if path:
+            _LIB = _bind_rust_lib(path)
+        _TRIED = True
+        return _LIB
 
 
 def is_rust_available() -> bool:
@@ -281,6 +482,89 @@ def is_rust_available() -> bool:
 
 def _ptr(arr: np.ndarray, ctype: Any) -> Any:
     return arr.ctypes.data_as(ctypes.POINTER(ctype))
+
+
+def normalize_lobster_rust(
+    ob_sides: np.ndarray,
+    ob_ticks: np.ndarray,
+    ob_qtys: np.ndarray,
+    m_ts: np.ndarray,
+    m_type: np.ndarray,
+    m_oid: np.ndarray,
+    m_sz: np.ndarray,
+    m_tick: np.ndarray,
+    m_dir: np.ndarray,
+    max_keep_levels: int = 14,
+) -> dict[str, Any]:
+    """Normalize raw LOBSTER NASDAQ ITCH messages with exact ob0 opening attribution & strict no-cross sweep."""
+    lib = get_rust_lib()
+    if lib is None:
+        raise RuntimeError("Rust core library not compiled")
+
+    c_obs = np.ascontiguousarray(ob_sides, dtype=np.int8)
+    c_obt = np.ascontiguousarray(ob_ticks, dtype=np.int32)
+    c_obq = np.ascontiguousarray(ob_qtys, dtype=np.int64)
+    c_ts = np.ascontiguousarray(m_ts, dtype=np.int64)
+    c_et = np.ascontiguousarray(m_type, dtype=np.int32)
+    c_oid = np.ascontiguousarray(m_oid, dtype=np.int64)
+    c_sz = np.ascontiguousarray(m_sz, dtype=np.int64)
+    c_tk = np.ascontiguousarray(m_tick, dtype=np.int32)
+    c_dr = np.ascontiguousarray(m_dir, dtype=np.int8)
+
+    handle = lib.ta_normalize_lobster(
+        len(c_obs),
+        _ptr(c_obs, ctypes.c_int8),
+        _ptr(c_obt, ctypes.c_int32),
+        _ptr(c_obq, ctypes.c_int64),
+        len(c_ts),
+        _ptr(c_ts, ctypes.c_int64),
+        _ptr(c_et, ctypes.c_int32),
+        _ptr(c_oid, ctypes.c_int64),
+        _ptr(c_sz, ctypes.c_int64),
+        _ptr(c_tk, ctypes.c_int32),
+        _ptr(c_dr, ctypes.c_int8),
+        max(0, int(max_keep_levels)),
+    )
+    try:
+        out_len = ctypes.c_size_t(0)
+        out_seed = ctypes.c_size_t(0)
+        out_pruned = ctypes.c_size_t(0)
+        lib.ta_lobster_norm_meta(handle, ctypes.byref(out_len), ctypes.byref(out_seed), ctypes.byref(out_pruned))
+        n = int(out_len.value)
+        ts_us = np.empty(n, dtype=np.int64)
+        raw_kind = np.empty(n, dtype=np.uint8)
+        primary_id = np.empty(n, dtype=np.int64)
+        secondary_id = np.empty(n, dtype=np.int64)
+        side = np.empty(n, dtype=np.int8)
+        tick = np.empty(n, dtype=np.int32)
+        qty = np.empty(n, dtype=np.int64)
+        ord_type = np.empty(n, dtype=np.uint8)
+        if n > 0:
+            lib.ta_lobster_norm_copy(
+                handle,
+                _ptr(ts_us, ctypes.c_int64),
+                _ptr(raw_kind, ctypes.c_uint8),
+                _ptr(primary_id, ctypes.c_int64),
+                _ptr(secondary_id, ctypes.c_int64),
+                _ptr(side, ctypes.c_int8),
+                _ptr(tick, ctypes.c_int32),
+                _ptr(qty, ctypes.c_int64),
+                _ptr(ord_type, ctypes.c_uint8),
+            )
+        return {
+            "ts_us": ts_us,
+            "raw_kind": raw_kind,
+            "primary_id": primary_id,
+            "secondary_id": secondary_id,
+            "side": side,
+            "tick": tick,
+            "qty": qty,
+            "ord_type": ord_type,
+            "n_seed": int(out_seed.value),
+            "n_pruned": int(out_pruned.value),
+        }
+    finally:
+        lib.ta_lobster_norm_free(handle)
 
 
 def replay_batch_rust(
@@ -296,15 +580,17 @@ def replay_batch_rust(
     big_qty: int,
     limit_up_tick: int = 0,
     limit_down_tick: int = 0,
+    calendar: str = "CN_ASHARE",
 ) -> dict[str, Any]:
     """Run native Rust single-pass L2/L3 replay directly into contiguous NumPy arrays."""
     lib = get_rust_lib()
     if lib is None:
         raise RuntimeError("Rust core library not compiled")
 
+    cal = get_calendar(calendar)
     n = len(ts_us)
-    ns = DAY_BUFFER_END_S
-    n100 = N_100MS_BARS
+    ns = cal.day_buffer_end_s
+    n100 = ns * 10
 
     # Ensure C-contiguous typed inputs
     r_ts = np.ascontiguousarray(ts_us, dtype=np.int64)
@@ -320,8 +606,11 @@ def replay_batch_rust(
     inp = BatchInputs(
         n=n,
         big_qty=big_qty,
-        limit_up_tick=limit_up_tick,
-        limit_down_tick=limit_down_tick,
+        limit_up_tick=limit_up_tick if cal.has_price_limits else -1,
+        limit_down_tick=limit_down_tick if cal.has_price_limits else -1,
+        day_buffer_end_s=ns,
+        continuous_start_us=cal.continuous_start_s * SECOND,
+        close_auction_start_us=cal.close_auction_start_s * SECOND,
         r_ts=_ptr(r_ts, ctypes.c_int64),
         r_seq=_ptr(r_seq, ctypes.c_int64),
         r_kind=_ptr(r_kind, ctypes.c_uint8),
@@ -496,13 +785,14 @@ def replay_batch_rust(
 
 
 class RustLiveOrderBook:
-    """Same-engine real-time Rust L3OrderBook handle for v0.6 live monitor & alert bus."""
+    """Thread-safe same-engine real-time Rust L3OrderBook handle for live monitor & alert bus."""
 
     def __init__(self, limit_up_tick: int = 0, limit_down_tick: int = 0):
         lib = get_rust_lib()
         if lib is None:
             raise RuntimeError("Rust core library not compiled")
         self._lib = lib
+        self._lock = threading.RLock()
         self._ptr = lib.ta_live_new(limit_up_tick, limit_down_tick)
 
     def apply(
@@ -516,11 +806,16 @@ class RustLiveOrderBook:
         qty: int,
         ord_type: int = 0,
     ) -> int:
-        return int(self._lib.ta_live_apply(self._ptr, ts_us, raw_kind, pid, sid, side, tick, qty, ord_type))
+        with self._lock:
+            if not self._ptr:
+                return 0
+            return int(self._lib.ta_live_apply(self._ptr, ts_us, raw_kind, pid, sid, side, tick, qty, ord_type))
 
     def snapshot(self) -> dict[str, Any]:
-        out = LiveSnapshotOut()
-        self._lib.ta_live_snapshot(self._ptr, ctypes.byref(out))
+        with self._lock:
+            out = LiveSnapshotOut()
+            if self._ptr:
+                self._lib.ta_live_snapshot(self._ptr, ctypes.byref(out))
         return {
             "tsUs": int(out.ts_us),
             "open": out.open_tick / 100.0,
@@ -546,9 +841,291 @@ class RustLiveOrderBook:
         }
 
     def close(self) -> None:
-        if getattr(self, "_ptr", None):
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                if getattr(self, "_ptr", None):
+                    self._lib.ta_live_free(self._ptr)
+                    self._ptr = None
+        elif getattr(self, "_ptr", None):
             self._lib.ta_live_free(self._ptr)
             self._ptr = None
 
     def __del__(self) -> None:
         self.close()
+
+
+def _make_tape_query_view(tape: Any) -> tuple[TapeQueryView, list[np.ndarray]]:
+    """Build zero-copy ctypes TapeQueryView over a MarketTape (keeps references alive)."""
+    keep: list[np.ndarray] = []
+
+    def _c(arr: np.ndarray, dtype: Any) -> np.ndarray:
+        a = arr if (arr.dtype == dtype and arr.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(arr, dtype=dtype)
+        keep.append(a)
+        return a
+
+    ts = _c(tape.ts_us, np.int64)
+    kd = _c(tape.kind, np.uint8)
+    sd = _c(tape.side, np.int8)
+    tk = _c(tape.tick, np.int32)
+    qy = _c(tape.qty, np.int64)
+    oid = _c(tape.order_id, np.int64)
+    bid = _c(tape.buy_id, np.int64)
+    sid = _c(tape.sell_id, np.int64)
+    b1 = _c(tape.best_bid_tick, np.int32)
+    a1 = _c(tape.best_ask_tick, np.int32)
+    md = _c(tape.mid_tick, np.float64)
+
+    l3_off, l3_oids, l3_sides, l3_ticks, l3_qtys, l3_seqs = tape.ensure_l3_csr()
+    lo = _c(l3_off, np.int32)
+    lo_id = _c(l3_oids, np.int64) if len(l3_oids) else np.zeros(1, dtype=np.int64)
+    lo_sd = _c(l3_sides, np.int8) if len(l3_sides) else np.zeros(1, dtype=np.int8)
+    lo_tk = _c(l3_ticks, np.int32) if len(l3_ticks) else np.zeros(1, dtype=np.int32)
+    lo_qt = _c(l3_qtys, np.int64) if len(l3_qtys) else np.zeros(1, dtype=np.int64)
+    lo_sq = _c(l3_seqs, np.int32) if len(l3_seqs) else np.zeros(1, dtype=np.int32)
+    keep.extend([lo_id, lo_sd, lo_tk, lo_qt, lo_sq])
+
+    view = TapeQueryView(
+        n=tape.n,
+        ts_us=_ptr(ts, ctypes.c_int64),
+        kind=_ptr(kd, ctypes.c_uint8),
+        side=_ptr(sd, ctypes.c_int8),
+        tick=_ptr(tk, ctypes.c_int32),
+        qty=_ptr(qy, ctypes.c_int64),
+        order_id=_ptr(oid, ctypes.c_int64),
+        buy_id=_ptr(bid, ctypes.c_int64),
+        sell_id=_ptr(sid, ctypes.c_int64),
+        best_bid_tick=_ptr(b1, ctypes.c_int32),
+        best_ask_tick=_ptr(a1, ctypes.c_int32),
+        mid_tick=_ptr(md, ctypes.c_double),
+        l3_offsets_len=len(lo),
+        l3_offsets=_ptr(lo, ctypes.c_int32),
+        l3_oids=_ptr(lo_id, ctypes.c_int64),
+        l3_sides=_ptr(lo_sd, ctypes.c_int8),
+        l3_ticks=_ptr(lo_tk, ctypes.c_int32),
+        l3_qtys=_ptr(lo_qt, ctypes.c_int64),
+        l3_seqs=_ptr(lo_sq, ctypes.c_int32),
+    )
+    return view, keep
+
+
+def reconstruct_book_l3_rust(
+    tape: Any,
+    event_idx: int,
+    prev_event_idx: int | None = None,
+    depth: int = 10,
+    max_bricks: int = 16,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Sub-millisecond native Rust L3 FIFO top-K book + bricks + ghost delta query."""
+    lib = get_rust_lib()
+    if lib is None:
+        raise RuntimeError("Rust core library not compiled")
+    view, _keep = _make_tape_query_view(tape)
+    lvl_arr = (BookLevelOut * (depth * 2))()
+    brk_arr = (BookBrickOut * (depth * 2 * max_bricks))()
+    n_lvls = ctypes.c_uint32(0)
+    n_brks = ctypes.c_uint32(0)
+    prev_i = -1 if (prev_event_idx is None or prev_event_idx < 0) else int(prev_event_idx)
+
+    lib.ta_reconstruct_book_l3(
+        ctypes.byref(view),
+        int(event_idx),
+        prev_i,
+        int(depth),
+        int(max_bricks),
+        lvl_arr,
+        brk_arr,
+        ctypes.byref(n_lvls),
+        ctypes.byref(n_brks),
+    )
+
+    bids: list[dict[str, Any]] = []
+    asks: list[dict[str, Any]] = []
+    ts_us = tape.ts_us
+    n_tot = tape.n
+
+    for i in range(int(n_lvls.value)):
+        lv = lvl_arr[i]
+        b_off = int(lv.brick_offset)
+        b_cnt = int(lv.brick_count)
+        bricks: list[dict[str, Any]] = []
+        for k in range(b_off, b_off + b_cnt):
+            bk = brk_arr[k]
+            eseq = min(max(0, int(bk.enter_seq)), max(0, n_tot - 1))
+            t_str = format_session_us(int(ts_us[eseq]), 3, calendar=tape.calendar) if n_tot > 0 else "09:30:00.000"
+            item: dict[str, Any] = {
+                "orderId": int(bk.order_id),
+                "qty": int(bk.qty),
+                "rank": int(bk.rank),
+                "enterTime": t_str,
+                "isBig": bool(bk.is_big),
+                "isAggregated": bool(bk.is_aggregated),
+            }
+            if bk.is_aggregated:
+                item["orderCount"] = int(bk.order_count)
+            bricks.append(item)
+        row = {
+            "level": int(lv.level),
+            "tick": int(lv.tick),
+            "price": int(lv.tick) / 100.0,
+            "qty": int(lv.qty),
+            "prevQty": int(lv.prev_qty),
+            "delta": int(lv.delta),
+            "orderCount": int(lv.order_count),
+            "bricks": bricks,
+        }
+        if int(lv.side) == 1:
+            bids.append(row)
+        else:
+            asks.append(row)
+    return bids, asks
+
+
+def pyramid_frame_rg8_rust(
+    pyr: Any,
+    col_s0: np.ndarray,
+    col_s1: np.ndarray,
+    col_b1_tick: np.ndarray,
+    col_a1_tick: np.ndarray,
+    agg: str,
+    log_cap: float,
+) -> tuple[str, int, int, int, int, np.ndarray, np.ndarray, np.ndarray]:
+    """Native Rust 1s pyramid merger + tight bounds + WebGL2 RG8 texture encoder."""
+    lib = get_rust_lib()
+    if lib is None:
+        raise RuntimeError("Rust core library not compiled")
+
+    n_cols = len(col_s0)
+    s0 = np.ascontiguousarray(col_s0, dtype=np.int32)
+    s1 = np.ascontiguousarray(col_s1, dtype=np.int32)
+    b1 = np.ascontiguousarray(col_b1_tick, dtype=np.int32)
+    a1 = np.ascontiguousarray(col_a1_tick, dtype=np.int32)
+    out_add = np.empty(n_cols, dtype=np.int64)
+    out_fill = np.empty(n_cols, dtype=np.int64)
+    out_can = np.empty(n_cols, dtype=np.int64)
+
+    sec_off = np.ascontiguousarray(pyr.sec_offsets, dtype=np.int32)
+    dlen = len(pyr.side)
+    p_side = np.ascontiguousarray(pyr.side, dtype=np.int8) if dlen else np.zeros(1, dtype=np.int8)
+    p_tick = np.ascontiguousarray(pyr.tick, dtype=np.int32) if dlen else np.zeros(1, dtype=np.int32)
+    p_area = np.ascontiguousarray(pyr.tw_area, dtype=np.float64) if dlen else np.zeros(1, dtype=np.float64)
+    p_pk = np.ascontiguousarray(pyr.peak_qty, dtype=np.int64) if dlen else np.zeros(1, dtype=np.int64)
+    p_last = np.ascontiguousarray(pyr.last_qty, dtype=np.int64) if dlen else np.zeros(1, dtype=np.int64)
+    p_add = np.ascontiguousarray(pyr.add_qty, dtype=np.int64) if dlen else np.zeros(1, dtype=np.int64)
+    p_fill = np.ascontiguousarray(pyr.fill_qty, dtype=np.int64) if dlen else np.zeros(1, dtype=np.int64)
+    p_can = np.ascontiguousarray(pyr.cancel_qty, dtype=np.int64) if dlen else np.zeros(1, dtype=np.int64)
+
+    pview = PyramidQueryView(
+        n_seconds=pyr.n_seconds,
+        data_len=dlen,
+        sec_offsets=_ptr(sec_off, ctypes.c_int32),
+        side=_ptr(p_side, ctypes.c_int8),
+        tick=_ptr(p_tick, ctypes.c_int32),
+        tw_area=_ptr(p_area, ctypes.c_double),
+        peak_qty=_ptr(p_pk, ctypes.c_int64),
+        last_qty=_ptr(p_last, ctypes.c_int64),
+        add_qty=_ptr(p_add, ctypes.c_int64),
+        fill_qty=_ptr(p_fill, ctypes.c_int64),
+        cancel_qty=_ptr(p_can, ctypes.c_int64),
+    )
+    agg_code = 0 if agg == "tw_avg" else (1 if agg == "max" else 2)
+    handle = lib.ta_pyramid_frame_rg8(
+        ctypes.byref(pview),
+        n_cols,
+        _ptr(s0, ctypes.c_int32),
+        _ptr(s1, ctypes.c_int32),
+        _ptr(b1, ctypes.c_int32),
+        _ptr(a1, ctypes.c_int32),
+        agg_code,
+        float(log_cap),
+        _ptr(out_add, ctypes.c_int64),
+        _ptr(out_fill, ctypes.c_int64),
+        _ptr(out_can, ctypes.c_int64),
+    )
+    try:
+        meta = Rg8MetaOut()
+        lib.ta_rg8_meta(handle, ctypes.byref(meta))
+        buf = np.empty(max(1, meta.byte_len), dtype=np.uint8)
+        if meta.byte_len > 0:
+            lib.ta_rg8_copy(handle, _ptr(buf, ctypes.c_uint8))
+        raw_bytes = buf[: meta.byte_len].tobytes()
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        return b64, int(meta.width), int(meta.height), int(meta.low_tick), int(meta.high_tick), out_add, out_fill, out_can
+    finally:
+        lib.ta_rg8_free(handle)
+
+
+def simulate_maker_v2_rust(
+    tape: Any,
+    sig_ts: np.ndarray,
+    sig_dir: np.ndarray,
+    horizon_s: int = 30,
+    latency_ms: int = 0,
+    sim_qty: int = 100,
+    max_wait_ms: int = 10_000,
+    cancel_latency_ms: int = 20,
+    chase_on_timeout: bool = False,
+    fee_bps: float = 1.5,
+    stamp_duty_bps: float = 5.0,
+) -> dict[str, Any]:
+    """Native Rust L3 FIFO Maker v2 simulator with A-share fees, cancel-race & Maker-to-Taker timeout chase."""
+    lib = get_rust_lib()
+    if lib is None:
+        raise RuntimeError("Rust core library not compiled")
+    view, _keep = _make_tape_query_view(tape)
+    ts_c = np.ascontiguousarray(sig_ts, dtype=np.int64)
+    dir_c = np.ascontiguousarray(sig_dir, dtype=np.int8)
+    cfg = MakerSimConfig(
+        horizon_s=int(horizon_s),
+        latency_ms=int(latency_ms),
+        sim_qty=int(sim_qty),
+        max_wait_ms=int(max_wait_ms),
+        cancel_latency_ms=int(cancel_latency_ms),
+        chase_on_timeout=1 if chase_on_timeout else 0,
+        fee_bps=float(fee_bps),
+        stamp_duty_bps=float(stamp_duty_bps),
+    )
+    out = MakerSimOut()
+    lib.ta_simulate_maker_v2(
+        ctypes.byref(view),
+        len(ts_c),
+        _ptr(ts_c, ctypes.c_int64),
+        _ptr(dir_c, ctypes.c_int8),
+        ctypes.byref(cfg),
+        ctypes.byref(out),
+    )
+    sim_n = int(out.simulated_signals)
+    filled_passive = int(out.filled_passive)
+    filled_race = int(out.filled_cancel_race)
+    filled_chase = int(out.filled_chase)
+    filled_maker = filled_passive + filled_race
+    tot_exec = filled_maker + filled_chase
+    return {
+        "available": True,
+        "engine": "rust-maker-v2",
+        "simulatedSignals": sim_n,
+        "filledCount": filled_maker,
+        "filledPassive": filled_passive,
+        "filledCancelRace": filled_race,
+        "filledChase": filled_chase,
+        "unfilledCount": int(out.unfilled),
+        "fillRatePct": round((filled_maker / max(1, sim_n)) * 100.0, 1),
+        "totalExecRatePct": round((tot_exec / max(1, sim_n)) * 100.0, 1),
+        "avgWaitMs": round(float(out.avg_wait_ms), 1),
+        "avgQueueAhead": int(round(float(out.avg_queue_ahead))),
+        "makerMidBps": round(float(out.maker_mid_bps), 2),
+        "makerNetBps": round(float(out.maker_gross_bps), 2),
+        "makerAfterFeeBps": round(float(out.maker_after_fee_bps), 2),
+        "hybridAfterFeeBps": round(float(out.hybrid_after_fee_bps), 2),
+        "roundTripCostBps": round(float(out.round_trip_cost_bps), 2),
+        "adverseSel1sBps": round(float(out.adverse_sel_1s_bps), 2),
+        "adverseSel5sBps": round(float(out.adverse_sel_5s_bps), 2),
+        "execConfig": {
+            "feeBps": fee_bps,
+            "stampDutyBps": stamp_duty_bps,
+            "maxWaitMs": max_wait_ms,
+            "cancelLatencyMs": cancel_latency_ms,
+            "chaseOnTimeout": chase_on_timeout,
+            "simQty": sim_qty,
+        },
+    }

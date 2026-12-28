@@ -46,6 +46,7 @@ class RawMergedStream:
     ord_type: np.ndarray       # uint8[n]
     capabilities: DataCapabilities
     audit: DataAuditReport
+    calendar: str = "CN_ASHARE"
 
 
 def _sql_session_us_expr(col_quoted: str) -> str:
@@ -128,12 +129,26 @@ def inspect_csv_headers(path: str, preview_rows: int = 3) -> dict[str, Any]:
         trade_map = resolve_columns(cols, TRADE_ALIASES)
         lower_set = {c.lower() for c in cols}
         guess = "mbo"
-        if any(k in lower_set for k in ("bid_px1", "bidprice1", "bp1", "bid1")):
-            guess = "mbp"
-        elif "applseqnum" in lower_set or "bidapplseqnum" in lower_set or "exectype" in lower_set:
-            guess = "szse"
-        elif "bizindex" in lower_set or "tradebsflag" in lower_set or "tradebuyno" in lower_set:
-            guess = "sse"
+        if "_orderbook_" in p.name.lower():
+            guess = "lobster_orderbook"
+        elif "_message_" in p.name.lower() and len(cols) == 6:
+            guess = "lobster"
+        elif len(cols) == 6:
+            # Headerless LOBSTER message CSV: col0 is float seconds in [34200, 57600], col1 in 1..7
+            try:
+                t0 = float(cols[0])
+                et0 = int(cols[1])
+                if 30000.0 <= t0 <= 60000.0 and et0 in (1, 2, 3, 4, 5, 7):
+                    guess = "lobster"
+            except ValueError:
+                pass
+        if guess == "mbo":
+            if any(k in lower_set for k in ("bid_px1", "bidprice1", "bp1", "bid1")):
+                guess = "mbp"
+            elif "applseqnum" in lower_set or "bidapplseqnum" in lower_set or "exectype" in lower_set:
+                guess = "szse"
+            elif "bizindex" in lower_set or "tradebsflag" in lower_set or "tradebuyno" in lower_set:
+                guess = "sse"
         return {
             "path": str(p),
             "columns": cols,

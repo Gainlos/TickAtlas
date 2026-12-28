@@ -14,13 +14,14 @@ import duckdb
 import numpy as np
 
 from ..adapters.dual_csv import load_dual_table_csv, load_single_mbo_csv
+from ..adapters.lobster import LOBSTER_CATALOG, ensure_lobster_files, load_lobster_csv
 from ..adapters.mbp_snapshot import load_mbp_snapshot_csv
 from ..demo_a_share import generate_a_share_dual_csv
 from ..engine.cache import compute_fingerprint, load_tape_cache, save_tape_cache
-from ..engine.clock import DAY_BUFFER_END_S, SECOND, format_session_us, parse_a_share_time
+from ..engine.clock import SECOND, format_session_us, get_calendar, parse_market_time
 from ..engine.orderbook import MarketTape, build_market_tape
 from .batch import run_batch_alpha
-from .diagnostics import compare_factors_ab, diagnose_factor
+from .diagnostics import compare_factors_ab, compute_sensitivity_2d, diagnose_factor
 from .runtime import ALPHA_TEMPLATES, evaluate_alpha_formula, export_factor_module
 
 
@@ -103,6 +104,7 @@ class ResearchSession:
             "label": self.label,
             "symbol": self.tape.symbol,
             "exchange": self.tape.exchange,
+            "calendar": get_calendar(self.tape.calendar).to_dict(),
             "loadMs": round(self.load_ms, 1),
             "fromCache": self.from_cache,
             "stats": self.tape.stats,
@@ -145,6 +147,86 @@ class SessionStore:
             for s in self.sessions.values()
         ]
 
+    def load_lobster(self, symbol: str = "AAPL", use_cache: bool = True) -> ResearchSession:
+        """Load genuine NASDAQ TotalView-ITCH L3 data from official LOBSTER sample catalog."""
+        msg_p, ob0_p, info = ensure_lobster_files(self.cache_dir, symbol)
+        label = f"{info['symbol']} · {info['name']} ({info['date']} NASDAQ L3)"
+        sess = self.load_lobster_paths(
+            str(msg_p),
+            orderbook_csv=str(ob0_p),
+            symbol=info["symbol"],
+            dataset_date=info["date"],
+            label=label,
+            use_cache=use_cache,
+        )
+        # Pre-evaluate 2 default templates with US NASDAQ fee defaults (0.3bp/side, 0 stamp duty)
+        for k_tpl in ("ofi_slope", "absorb"):
+            tpl = ALPHA_TEMPLATES[k_tpl]
+            self.eval_formula(
+                sess.session_id,
+                factor_id=tpl["id"],
+                name=tpl["name"],
+                code=tpl["code"],
+                grid=tpl["grid"],
+                render=tpl["render"],
+                threshold=tpl["threshold"],
+                signal_mode=tpl["signalMode"],
+                direction=tpl["direction"],
+                fee_bps=0.3,
+                stamp_duty_bps=0.0,
+            )
+        return sess
+
+    def load_lobster_paths(
+        self,
+        message_csv: str,
+        orderbook_csv: str | None = None,
+        symbol: str | None = None,
+        dataset_date: str | None = None,
+        label: str | None = None,
+        use_cache: bool = True,
+    ) -> ResearchSession:
+        t0 = time.perf_counter()
+        fp_paths = [message_csv] + ([orderbook_csv] if orderbook_csv else [])
+        fp = compute_fingerprint(fp_paths, {"adapter": "lobster_l3", "symbol": symbol, "date": dataset_date})
+        tape: MarketTape | None = load_tape_cache(self.cache_dir, fp) if use_cache else None
+        from_cache = tape is not None
+        if tape is None:
+            stream = load_lobster_csv(
+                message_csv,
+                orderbook_csv=orderbook_csv,
+                symbol=symbol,
+                dataset_date=dataset_date,
+            )
+            tape = build_market_tape(stream)
+            if use_cache:
+                try:
+                    save_tape_cache(tape, self.cache_dir, fp)
+                except Exception:
+                    pass
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        sid = uuid.uuid4().hex[:10]
+        sess = ResearchSession(
+            session_id=sid,
+            label=label or f"{tape.symbol} (NASDAQ LOBSTER L3)",
+            tape=tape,
+            load_ms=elapsed_ms,
+            from_cache=from_cache,
+            regimes={},
+        )
+        self.sessions[sid] = sess
+        return sess
+
+    def list_lobster_catalog(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for sym, info in LOBSTER_CATALOG.items():
+            msg_p = self.cache_dir / "lobster" / sym / info["message_file"]
+            out.append({
+                **info,
+                "cached": msg_p.exists() and msg_p.stat().st_size >= 10_000,
+            })
+        return out
+
     def load_demo(self, exchange: str = "SZSE", density: str = "standard") -> ResearchSession:
         ex = exchange.upper()
         key = f"{ex}_{density}"
@@ -176,25 +258,27 @@ class SessionStore:
         return sess
 
     def ensure_multiday_batch_sessions(self, days: int = 4) -> list[str]:
-        """Ensure a multi-day A-share batch dataset exists in store for instant cross-day ICIR testing."""
-        batch_dir = self.cache_dir / "batch_demos"
+        """Ensure genuine NASDAQ LOBSTER L3 cross-stock sessions exist for real Batch ICIR testing."""
         sids: list[str] = []
-        existing_labels = {s.label: s.session_id for s in self.sessions.values()}
-        specs = [
-            ("2026-12-22", "000001.SZ", "SZSE", 20261222),
-            ("2026-12-23", "000001.SZ", "SZSE", 20261223),
-            ("2026-12-24", "688981.SH", "SSE", 20261224),
-            ("2026-12-25", "688981.SH", "SSE", 20261225),
-        ][: max(2, min(4, days))]
-        for date_s, sym, ex, seed in specs:
-            lbl = f"[{date_s}] {sym} ({ex})"
-            if lbl in existing_labels:
-                sids.append(existing_labels[lbl])
+        existing_by_sym = {
+            s.tape.symbol: s.session_id
+            for s in self.sessions.values()
+            if s.tape.exchange == "NASDAQ"
+        }
+        syms = ["AAPL", "AMZN", "GOOG", "INTC"][: max(2, min(4, days))]
+        for sym in syms:
+            if sym in existing_by_sym:
+                sids.append(existing_by_sym[sym])
                 continue
-            o_p, t_p, regs = generate_a_share_dual_csv(
-                batch_dir / date_s, exchange=ex, symbol=sym, seed=seed, density="compact"
+            msg_p, ob0_p, info = ensure_lobster_files(self.cache_dir, sym)
+            lbl = f"[{info['date']}] {sym} · {info['name']} (NASDAQ L3)"
+            sess = self.load_lobster_paths(
+                str(msg_p),
+                orderbook_csv=str(ob0_p),
+                symbol=sym,
+                dataset_date=info["date"],
+                label=lbl,
             )
-            sess = self.load_dual_csv(str(o_p), str(t_p), exchange=ex, symbol=sym, label=lbl, regimes=regs)
             sids.append(sess.session_id)
         return sids
 
@@ -296,6 +380,12 @@ class SessionStore:
         direction: int = 1,
         focus_horizon: int = 30,
         latency_ms: int = 0,
+        fee_bps: float = 1.5,
+        stamp_duty_bps: float = 5.0,
+        max_wait_ms: int = 10_000,
+        cancel_latency_ms: int = 20,
+        chase_on_timeout: bool = False,
+        sim_qty: int = 100,
     ) -> FactorRecord:
         sess = self.get(session_id)
         res = evaluate_alpha_formula(
@@ -319,6 +409,12 @@ class SessionStore:
             focus_horizon=focus_horizon,
             latency_ms=latency_ms,
             direction=direction,
+            fee_bps=fee_bps,
+            stamp_duty_bps=stamp_duty_bps,
+            max_wait_ms=max_wait_ms,
+            cancel_latency_ms=cancel_latency_ms,
+            chase_on_timeout=chase_on_timeout,
+            sim_qty=sim_qty,
         )
         rec = FactorRecord(
             id=fid,
@@ -361,6 +457,7 @@ class SessionStore:
     ) -> FactorRecord:
         """Align external QR timestamps to 1s bars via strictly causal DuckDB ASOF JOIN."""
         sess = self.get(session_id)
+        cal = get_calendar(sess.tape.calendar)
         prim = sess.tape.primitives
         n_bars = prim.n_bars
 
@@ -371,10 +468,10 @@ class SessionStore:
 
         for i in range(len(timestamps)):
             raw_t = timestamps[i]
-            if isinstance(raw_t, (int, np.integer)) and 0 <= int(raw_t) <= DAY_BUFFER_END_S * SECOND:
+            if isinstance(raw_t, (int, np.integer)) and 0 <= int(raw_t) <= cal.day_buffer_end_s * SECOND:
                 t_us = int(raw_t)
             else:
-                parsed = parse_a_share_time(raw_t)
+                parsed = parse_market_time(raw_t, calendar=cal.id)
                 if parsed is None:
                     continue
                 t_us = parsed
@@ -383,7 +480,7 @@ class SessionStore:
             sig_list.append(int(signals[i]) if has_sig else 0)
 
         if not ts_list:
-            raise ValueError("外部因子中没有处于 A 股交易时段 (09:15–15:00) 的有效时间戳")
+            raise ValueError(f"外部因子中没有处于当前市场交易时段 ({cal.id}) 的有效时间戳")
 
         import pyarrow as pa
 
@@ -512,6 +609,39 @@ class SessionStore:
             sess.tape, sess.factors[factor_a], sess.factors[factor_b], focus_horizon=focus_horizon, latency_ms=latency_ms
         )
 
+    def sensitivity_2d(
+        self,
+        session_id: str,
+        code: str,
+        grid: str = "1s",
+        threshold: float = 2.0,
+        signal_mode: str = "upper",
+        direction: int = 1,
+        focus_horizon: int = 30,
+        latency_ms: int = 0,
+        fee_bps: float = 1.5,
+        stamp_duty_bps: float = 5.0,
+        max_wait_ms: int = 10_000,
+        cancel_latency_ms: int = 20,
+        chase_on_timeout: bool = False,
+    ) -> dict[str, Any]:
+        sess = self.get(session_id)
+        return compute_sensitivity_2d(
+            sess.tape,
+            code=code,
+            grid=grid,
+            base_threshold=threshold,
+            signal_mode=signal_mode,
+            direction=direction,
+            focus_horizon=focus_horizon,
+            latency_ms=latency_ms,
+            fee_bps=fee_bps,
+            stamp_duty_bps=stamp_duty_bps,
+            max_wait_ms=max_wait_ms,
+            cancel_latency_ms=cancel_latency_ms,
+            chase_on_timeout=chase_on_timeout,
+        )
+
     def export_factor(self, session_id: str, factor_id: str, fmt: str = "polars") -> dict[str, Any]:
         sess = self.get(session_id)
         if factor_id not in sess.factors:
@@ -556,13 +686,14 @@ class SessionStore:
 
     def push_fills(self, session_id: str, fills: list[dict[str, Any]]) -> list[dict[str, Any]]:
         sess = self.get(session_id)
+        cal = get_calendar(sess.tape.calendar)
         normalized: list[dict[str, Any]] = []
         for f in fills:
             raw_t = f.get("tsUs", f.get("time", f.get("ts")))
-            if isinstance(raw_t, (int, float)) and 0 <= raw_t <= DAY_BUFFER_END_S * SECOND:
+            if isinstance(raw_t, (int, float)) and 0 <= raw_t <= cal.day_buffer_end_s * SECOND:
                 t_us = int(raw_t)
             else:
-                t_us = parse_a_share_time(raw_t)
+                t_us = parse_market_time(raw_t, calendar=cal.id)
                 if t_us is None:
                     continue
             sd_raw = str(f.get("side", "B")).strip().upper()
@@ -574,7 +705,7 @@ class SessionStore:
             slip_bps = ((px - mid_ref) / mid_ref * 10_000.0 * sd) if mid_ref > 0 else 0.0
             normalized.append({
                 "tsUs": t_us,
-                "timeStr": format_session_us(t_us, 3),
+                "timeStr": format_session_us(t_us, 3, calendar=cal.id),
                 "side": sd,
                 "price": px,
                 "qty": qty,

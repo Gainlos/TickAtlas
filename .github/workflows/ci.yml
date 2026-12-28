@@ -28,6 +28,8 @@ jobs:
 
       - name: Sync bridge dependencies & run pytest
         working-directory: bridge
+        env:
+          TICKATLAS_OFFLINE: "1"
         run: |
           uv sync --extra dev
           uv run pytest -v

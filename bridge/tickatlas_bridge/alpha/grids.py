@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..adapters.schema import ASK, BID, KIND_CANCEL, KIND_FILL
-from ..engine.clock import CLOSE_AUCTION_START_US, CONTINUOUS_START_US, SECOND
+from ..engine.clock import SECOND, get_calendar
 from ..engine.orderbook import MarketTape
 
 VALID_GRIDS = ("1s", "100ms", "500ms", "event_bar", "volume_bar")
@@ -21,6 +21,7 @@ class FeatureGrid:
     is_continuous: np.ndarray  # bool[n_bars]
     cols: dict[str, np.ndarray]
     bar_sec_approx: float
+    calendar: str = "CN_ASHARE"
 
 
 def build_feature_grid(tape: MarketTape, grid: str = "1s") -> FeatureGrid:
@@ -36,6 +37,7 @@ def build_feature_grid(tape: MarketTape, grid: str = "1s") -> FeatureGrid:
             is_continuous=p.is_continuous,
             cols=p.as_dict(),
             bar_sec_approx=1.0,
+            calendar=tape.calendar,
         )
 
     if g == "100ms":
@@ -60,6 +62,7 @@ def build_feature_grid(tape: MarketTape, grid: str = "1s") -> FeatureGrid:
             is_continuous=p.is_continuous,
             cols=d,
             bar_sec_approx=0.1,
+            calendar=tape.calendar,
         )
 
     if g == "500ms":
@@ -111,7 +114,7 @@ def build_feature_grid(tape: MarketTape, grid: str = "1s") -> FeatureGrid:
             "seal_cancel_bid": sum_of(p.seal_cancel_bid),
             "seal_cancel_ask": sum_of(p.seal_cancel_ask),
         }
-        return FeatureGrid(grid="500ms", n_bars=m, ts_us=ts, is_continuous=cont, cols=cols, bar_sec_approx=0.5)
+        return FeatureGrid(grid="500ms", n_bars=m, ts_us=ts, is_continuous=cont, cols=cols, bar_sec_approx=0.5, calendar=tape.calendar)
 
     # Event-bar or Volume-bar grids: partition raw event indices cleanly
     n = tape.n
@@ -145,7 +148,8 @@ def build_feature_grid(tape: MarketTape, grid: str = "1s") -> FeatureGrid:
     m = len(stops)
     end_ev = np.clip(stops - 1, 0, n - 1)
     ts = tape.ts_us[end_ev].astype(np.int64)
-    cont = (ts >= CONTINUOUS_START_US) & (ts < CLOSE_AUCTION_START_US)
+    cal = get_calendar(tape.calendar)
+    cont = (ts >= cal.continuous_start_s * SECOND) & (ts < cal.close_auction_start_s * SECOND)
 
     # Map closing event to 100ms bar for fast O(1) quote/depth lookup
     b100 = np.clip(ts // 100_000, 0, tape.primitives_100ms.n_bars - 1)
@@ -218,4 +222,4 @@ def build_feature_grid(tape: MarketTape, grid: str = "1s") -> FeatureGrid:
         "seal_cancel_ask": p100.seal_cancel_ask[b100],
     }
     cols["ofi_1"][0] = 0.0
-    return FeatureGrid(grid=g, n_bars=m, ts_us=ts, is_continuous=cont, cols=cols, bar_sec_approx=avg_sec)
+    return FeatureGrid(grid=g, n_bars=m, ts_us=ts, is_continuous=cont, cols=cols, bar_sec_approx=avg_sec, calendar=tape.calendar)

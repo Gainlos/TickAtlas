@@ -10,13 +10,16 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 import numpy as np
 
 from ..engine.clock import SECOND, format_session_us
 from ..engine.orderbook import MarketTape
+from .grids import build_feature_grid
 from .maker_sim import simulate_maker_fills
+from .runtime import evaluate_alpha_formula
 
 DEFAULT_HORIZONS = (1, 5, 10, 30, 60, 300)
 LATENCY_GRID_MS = (0, 20, 100, 500, 1000, 3000)
@@ -172,6 +175,7 @@ def _dedup_cases(
     raw: dict[str, Any],
     limit: int = 10,
     min_gap_us: int = 10 * SECOND,
+    calendar: str = "CN_ASHARE",
 ) -> list[dict[str, Any]]:
     if len(indices) == 0:
         return []
@@ -198,7 +202,7 @@ def _dedup_cases(
         out.append({
             "barIdx": idx,
             "tsUs": t,
-            "timeStr": format_session_us(t, 3 if (t % SECOND) != 0 else 0),
+            "timeStr": format_session_us(t, 3 if (t % SECOND) != 0 else 0, calendar=calendar),
             "value": round(float(values[idx]), 4),
             "signal": sig,
             "entryMid": round(float(raw["mid_in"][idx]), 3),
@@ -208,6 +212,88 @@ def _dedup_cases(
             "spreadBps": round(float(raw["spread_bps"][idx]), 2),
         })
     return out
+
+
+def _compute_regime_breakdown(
+    tape: MarketTape,
+    bar_ts: np.ndarray,
+    values: np.ndarray,
+    signals: np.ndarray,
+    focus_raw: dict[str, Any] | None,
+    direction: int,
+) -> list[dict[str, Any]]:
+    """Decompose Alpha IC and returns across A-share intraday sessions & volatility regimes (v0.7)."""
+    if focus_raw is None:
+        return []
+    ok = focus_raw["ok"]
+    sig_ok = focus_raw["sig_ok"]
+    mid_ret = focus_raw["mid_ret_bps"]
+    exec_long = focus_raw["exec_long_bps"]
+    exec_short = focus_raw["exec_short_bps"]
+
+    def _summarize(key: str, label: str, kind: str, mask: np.ndarray) -> dict[str, Any]:
+        m_ok = ok & mask
+        m_sig = sig_ok & mask
+        n_ok = int(np.count_nonzero(m_ok))
+        n_sig = int(np.count_nonzero(m_sig))
+        dir_sign = 1.0 if direction >= 0 else -1.0
+        rk_ic = _spearman(values[m_ok], mid_ret[m_ok] * dir_sign) if n_ok >= 15 else 0.0
+        if n_sig > 0:
+            s_d = signals[m_sig]
+            m_bps = mid_ret[m_sig] * s_d
+            e_bps = np.where(s_d > 0, exec_long[m_sig], exec_short[m_sig])
+            mean_mid = float(np.mean(m_bps))
+            mean_exec = float(np.mean(e_bps))
+            hit = float(np.mean(m_bps > 0)) * 100.0
+        else:
+            mean_mid = mean_exec = hit = 0.0
+        return {
+            "key": key,
+            "label": label,
+            "kind": kind,
+            "samples": n_ok,
+            "signalCount": n_sig,
+            "rankIc": round(rk_ic, 4),
+            "meanMidBps": round(mean_mid, 2),
+            "meanExecBps": round(mean_exec, 2),
+            "hitRate": round(hit, 1),
+        }
+
+    # 4 canonical intraday time sessions adapted to market calendar
+    if tape.calendar == "US_NASDAQ":
+        time_regimes = [
+            ("open_60m", "开盘冲锋 (09:30–10:30)", 0, 3600 * SECOND),
+            ("am_mid", "上午主力 (10:30–12:30)", 3600 * SECOND, 10800 * SECOND),
+            ("pm_mid", "午盘博弈 (12:30–14:30)", 10800 * SECOND, 18000 * SECOND),
+            ("close_90m", "尾盘放量 (14:30–16:00)", 18000 * SECOND, 23400 * SECOND),
+        ]
+    else:
+        time_regimes = [
+            ("open_30m", "早盘开盘 (09:30–10:00)", 900 * SECOND, 2700 * SECOND),
+            ("am_mid", "上午盘中 (10:00–11:30)", 2700 * SECOND, 8100 * SECOND),
+            ("pm_mid", "下午盘中 (13:00–14:30)", 8100 * SECOND, 13500 * SECOND),
+            ("close_27m", "尾盘冲刺 (14:30–14:57)", 13500 * SECOND, 15120 * SECOND),
+        ]
+    rows = [
+        _summarize(k, lbl, "time", (bar_ts >= a) & (bar_ts < b))
+        for k, lbl, a, b in time_regimes
+    ]
+
+    # 2 volatility regimes using rolling 30s 1s-mid absolute change mapped onto bar_ts
+    p1 = tape.primitives
+    mid_1s = p1.mid
+    d_mid = np.abs(np.diff(mid_1s, prepend=mid_1s[0]))
+    cs = np.concatenate(([0.0], np.cumsum(d_mid)))
+    idx_1s = np.arange(len(mid_1s))
+    vol_30s = cs[idx_1s + 1] - cs[np.maximum(0, idx_1s + 1 - 30)]
+    sec_of_bar = np.clip((bar_ts - 1) // SECOND, 0, len(vol_30s) - 1)
+    bar_vol = vol_30s[sec_of_bar]
+    if np.count_nonzero(ok) >= 30:
+        q70 = float(np.quantile(bar_vol[ok], 0.70))
+        rows.append(_summarize("high_vol", "高波环境 (Top 30%)", "vol", bar_vol >= q70))
+        rows.append(_summarize("low_vol", "低波环境 (Bottom 70%)", "vol", bar_vol < q70))
+
+    return rows
 
 
 def diagnose_factor(
@@ -223,10 +309,17 @@ def diagnose_factor(
     latency_ms: int = 0,
     direction: int = 1,
     run_maker_sim: bool = True,
+    fee_bps: float = 1.5,
+    stamp_duty_bps: float = 5.0,
+    max_wait_ms: int = 10_000,
+    cancel_latency_ms: int = 20,
+    chase_on_timeout: bool = False,
+    sim_qty: int = 100,
 ) -> dict[str, Any]:
-    """Run complete QR diagnostics including Taker Exec AND real L3 Maker Queue Simulation."""
+    """Run complete QR diagnostics including Taker Exec, Rust L3 Maker v2, A-share fees & Regime Attribution."""
     bar_ts = tape.primitives.ts_us if ts_us is None else ts_us
     cont_mask = tape.primitives.is_continuous if is_continuous is None else is_continuous
+    rt_cost = round(2.0 * max(0.0, fee_bps) + max(0.0, stamp_duty_bps), 2)
 
     horizon_rows: list[dict[str, Any]] = []
     focus_raw: dict[str, Any] | None = None
@@ -244,6 +337,10 @@ def diagnose_factor(
         focus_raw = res.pop("_raw")
         focus_summary = res
 
+    if focus_summary is not None:
+        focus_summary["takerAfterFeeBps"] = round(focus_summary["meanExecBps"] - rt_cost, 2)
+        focus_summary["roundTripCostBps"] = rt_cost
+
     latency_curve: list[dict[str, Any]] = []
     for l_ms in LATENCY_GRID_MS:
         lr = _compute_horizon_metrics(tape, bar_ts, cont_mask, values, signals, focus_horizon, l_ms, direction)
@@ -256,15 +353,32 @@ def diagnose_factor(
             "hitRate": lr["hitRate"],
         })
 
-    # Real L3 FIFO Queue Maker Fill Simulation
+    # Real L3 FIFO Queue Maker v2 Simulation (Native Rust + A-share fees + Cancel-Race + Chase)
     maker = (
-        simulate_maker_fills(tape, bar_ts, cont_mask, signals, horizon_s=focus_horizon, latency_ms=latency_ms)
+        simulate_maker_fills(
+            tape,
+            bar_ts,
+            cont_mask,
+            signals,
+            horizon_s=focus_horizon,
+            latency_ms=latency_ms,
+            sim_qty=sim_qty,
+            max_wait_ms=max_wait_ms,
+            cancel_latency_ms=cancel_latency_ms,
+            chase_on_timeout=chase_on_timeout,
+            fee_bps=fee_bps,
+            stamp_duty_bps=stamp_duty_bps,
+        )
         if run_maker_sim
         else {"available": False}
     )
     if maker.get("available") and focus_summary:
         maker["takerExecBps"] = focus_summary["meanExecBps"]
+        maker["takerAfterFeeBps"] = focus_summary["takerAfterFeeBps"]
         maker["makerAdvantageBps"] = round(maker["makerNetBps"] - focus_summary["meanExecBps"], 2)
+        maker["makerAdvantageAfterFeeBps"] = round(maker["makerAfterFeeBps"] - focus_summary["takerAfterFeeBps"], 2)
+
+    regime_breakdown = _compute_regime_breakdown(tape, bar_ts, values, signals, focus_raw, direction)
 
     quantiles: list[dict[str, Any]] = []
     best_hits: list[dict[str, Any]] = []
@@ -300,11 +414,11 @@ def diagnose_factor(
         if len(sig_idxs) > 0:
             s_dir = signals[sig_idxs]
             exec_scores = np.where(s_dir > 0, focus_raw["exec_long_bps"][sig_idxs], focus_raw["exec_short_bps"][sig_idxs])
-            best_hits = _dedup_cases(sig_idxs, exec_scores, True, bar_ts, values, signals, focus_raw, limit=8)
-            worst_misses = _dedup_cases(sig_idxs, exec_scores, False, bar_ts, values, signals, focus_raw, limit=8)
+            best_hits = _dedup_cases(sig_idxs, exec_scores, True, bar_ts, values, signals, focus_raw, limit=8, calendar=tape.calendar)
+            worst_misses = _dedup_cases(sig_idxs, exec_scores, False, bar_ts, values, signals, focus_raw, limit=8, calendar=tape.calendar)
         if len(ok_idxs) > 0:
             abs_scores = np.abs(values[ok_idxs])
-            extremes = _dedup_cases(ok_idxs, abs_scores, True, bar_ts, values, signals, focus_raw, limit=8)
+            extremes = _dedup_cases(ok_idxs, abs_scores, True, bar_ts, values, signals, focus_raw, limit=8, calendar=tape.calendar)
 
     cont_vals = values[cont_mask]
     finite_vals = cont_vals[np.isfinite(cont_vals)]
@@ -352,6 +466,7 @@ def diagnose_factor(
         "horizons": horizon_rows,
         "latencyCurve": latency_curve,
         "maker": maker,
+        "regimes": regime_breakdown,
         "quantiles": quantiles,
         "distribution": dist,
         "cases": {
@@ -441,4 +556,176 @@ def compare_factors_ab(
             "maker": rec_b.diagnostics.get("maker"),
         },
         "comboRankIc": round(_spearman(combo, ret), 4),
+    }
+
+
+_WIN_RE = re.compile(r"(ops\.(?:rolling_sum|rolling_mean|rolling_max|rolling_min|rolling_std|ema|zscore)\s*\([^,]+,\s*)(\d+)(\s*\))")
+
+
+def compute_sensitivity_2d(
+    tape: MarketTape,
+    code: str,
+    grid: str = "1s",
+    base_threshold: float = 2.0,
+    signal_mode: str = "upper",
+    direction: int = 1,
+    focus_horizon: int = 30,
+    latency_ms: int = 0,
+    fee_bps: float = 1.5,
+    stamp_duty_bps: float = 5.0,
+    max_wait_ms: int = 10_000,
+    cancel_latency_ms: int = 20,
+    chase_on_timeout: bool = False,
+) -> dict[str, Any]:
+    """5×5 Window × Threshold anti-overfitting parameter sensitivity heatmap (v0.7)."""
+    fg = build_feature_grid(tape, grid=grid)
+    rt_cost = 2.0 * max(0.0, fee_bps) + max(0.0, stamp_duty_bps)
+
+    # Detect primary rolling window in formula, or fall back to EMA smoothing sweep
+    m = _WIN_RE.search(code)
+    if m is not None:
+        base_w = max(2, int(m.group(2)))
+        w_label = "公式窗口 (bars)"
+        raw_ws = [max(2, int(round(base_w * f))) for f in (0.35, 0.65, 1.0, 1.5, 2.5)]
+        # Deduplicate monotonically while preserving base_w
+        windows: list[int] = []
+        for w in raw_ws:
+            while w in windows:
+                w += 1
+            windows.append(w)
+        windows.sort()
+        mode = "replace_window"
+    else:
+        base_w = 1
+        w_label = "平滑 EMA (bars)"
+        windows = [1, 3, 5, 10, 20]
+        mode = "ema_smooth"
+
+    th_base = float(base_threshold) if abs(base_threshold) > 1e-6 else 1.0
+    thresholds = [round(th_base * f, 3) for f in (0.5, 0.75, 1.0, 1.25, 1.6)]
+
+    # Pre-evaluate formula values for each of the 5 windows (only 5 formula evals total!)
+    cells: list[list[dict[str, Any]]] = []
+    pos_cells = 0
+    total_cells = 0
+    cur_r = 0
+    cur_c = 2
+    best_dist = 10**9
+    for r_i, w in enumerate(windows):
+        if abs(w - base_w) < best_dist:
+            best_dist = abs(w - base_w)
+            cur_r = r_i
+
+    for r_i, w in enumerate(windows):
+        if mode == "replace_window" and m is not None:
+            w_code = code[: m.start(2)] + str(w) + code[m.end(2) :]
+        elif w > 1:
+            w_code = f"{code}\nalpha = ops.ema(alpha, {w})"
+        else:
+            w_code = code
+
+        res_w = evaluate_alpha_formula(
+            fg,
+            code=w_code,
+            grid=grid,
+            threshold=th_base,
+            signal_mode=signal_mode,
+            direction=direction,
+            check_causality=False,
+        )
+        vals = res_w["values"]
+        finite = np.isfinite(vals)
+        dir_sign = 1 if direction >= 0 else -1
+
+        row_cells: list[dict[str, Any]] = []
+        for c_i, th in enumerate(thresholds):
+            sigs = np.zeros(fg.n_bars, dtype=np.int8)
+            if signal_mode == "symmetric":
+                sigs[finite & (vals >= abs(th))] = dir_sign
+                sigs[finite & (vals <= -abs(th))] = -dir_sign
+            else:
+                sigs[finite & (vals >= th)] = dir_sign
+
+            hm = _compute_horizon_metrics(
+                tape, fg.ts_us, fg.is_continuous, vals, sigs, focus_horizon, latency_ms, direction
+            )
+            hm.pop("_raw", None)
+            mk = simulate_maker_fills(
+                tape,
+                fg.ts_us,
+                fg.is_continuous,
+                sigs,
+                horizon_s=focus_horizon,
+                latency_ms=latency_ms,
+                max_wait_ms=max_wait_ms,
+                cancel_latency_ms=cancel_latency_ms,
+                chase_on_timeout=chase_on_timeout,
+                fee_bps=fee_bps,
+                stamp_duty_bps=stamp_duty_bps,
+                max_signals=120,
+            )
+            taker_after = round(hm["meanExecBps"] - rt_cost, 2)
+            maker_after = float(mk.get("makerAfterFeeBps", 0.0)) if mk.get("available") else taker_after
+            maker_gross = float(mk.get("makerNetBps", 0.0)) if mk.get("available") else hm["meanExecBps"]
+            score_val = float(hm["rankIc"])
+            total_cells += 1
+            if score_val > 0.002 or maker_gross > 0.0:
+                pos_cells += 1
+
+            row_cells.append({
+                "w": w,
+                "th": th,
+                "code": w_code,
+                "rankIc": round(score_val, 4),
+                "meanMidBps": hm["meanMidBps"],
+                "takerExecBps": hm["meanExecBps"],
+                "takerAfterFeeBps": taker_after,
+                "makerNetBps": round(maker_gross, 2),
+                "makerAfterFeeBps": round(maker_after, 2),
+                "fillRatePct": float(mk.get("fillRatePct", 0.0)),
+                "signalCount": hm["signalCount"],
+                "isCurrent": (r_i == cur_r and c_i == cur_c),
+            })
+        cells.append(row_cells)
+
+    # Stability score: combines positive plateau fraction + 4-neighbor consistency around current parameter
+    cur_cell = cells[cur_r][cur_c]
+    neighbors = []
+    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        nr, nc = cur_r + dr, cur_c + dc
+        if 0 <= nr < len(windows) and 0 <= nc < len(thresholds):
+            neighbors.append(cells[nr][nc])
+    cur_ret = cur_cell["makerNetBps"] if cur_cell["signalCount"] > 0 else cur_cell["meanMidBps"]
+    nbr_avg = float(np.mean([c["makerNetBps"] if c["signalCount"] > 0 else c["meanMidBps"] for c in neighbors])) if neighbors else 0.0
+    pos_ratio = pos_cells / max(1, total_cells)
+    # Detect isolated spike: current is much better than all neighbors
+    spike_gap = max(0.0, cur_ret - nbr_avg)
+    smoothness = max(0.0, 1.0 - spike_gap / max(5.0, abs(cur_ret) + 3.0))
+    stability_score = round((0.6 * pos_ratio + 0.4 * smoothness) * 100.0, 1)
+
+    if stability_score >= 62.0 and spike_gap < 6.0:
+        verdict = "robust"
+        verdict_label = "稳健参数高原 · 过拟合风险低"
+    elif spike_gap >= 8.0 or stability_score < 35.0:
+        verdict = "overfit_spike"
+        verdict_label = "⚠ 疑似过拟合孤峰 · 邻域收益陡降"
+    else:
+        verdict = "moderate"
+        verdict_label = "中等参数敏感 · 建议扩大跨日检验"
+
+    return {
+        "grid": grid,
+        "focusHorizonSec": focus_horizon,
+        "latencyMs": latency_ms,
+        "windowLabel": w_label,
+        "windowMode": mode,
+        "baseWindow": base_w,
+        "baseThreshold": th_base,
+        "windows": windows,
+        "thresholds": thresholds,
+        "cells": cells,
+        "positiveRatioPct": round(pos_ratio * 100.0, 1),
+        "stabilityScore": stability_score,
+        "verdict": verdict,
+        "verdictLabel": verdict_label,
     }

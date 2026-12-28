@@ -12,6 +12,7 @@ Folded session timeline (integer microseconds, non-negative):
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import re
 
 SECOND = 1_000_000
@@ -24,6 +25,74 @@ MORNING_END_S = 8100           # 11:30:00 == 13:00:00
 CLOSE_AUCTION_START_S = 15120  # 14:57:00
 TRADING_END_S = 15300          # 15:00:00
 DAY_BUFFER_END_S = 15305       # 15:00:05 (for closing match prints)
+
+US_TRADING_END_S = 23400       # 09:30:00 - 16:00:00 (6.5h continuous, no lunch break)
+US_DAY_BUFFER_END_S = 23405
+US_WALL_OFFSET_S = 9 * 3600 + 30 * 60  # 34,200 (09:30:00 EST)
+
+
+@dataclass(frozen=True)
+class MarketCalendar:
+    id: str                     # "CN_ASHARE" | "US_NASDAQ"
+    currency: str               # "¥" | "$"
+    tz: str                     # "CST" | "EST"
+    continuous_start_s: int
+    close_auction_start_s: int
+    trading_end_s: int
+    day_buffer_end_s: int
+    lunch_fold_s: int           # 0 if no lunch break
+    morning_wall_offset_s: int
+    afternoon_wall_offset_s: int
+    has_price_limits: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "currency": self.currency,
+            "tz": self.tz,
+            "continuousStartUs": self.continuous_start_s * SECOND,
+            "closeAuctionStartUs": self.close_auction_start_s * SECOND,
+            "tradingEndUs": self.trading_end_s * SECOND,
+            "dayBufferEndS": self.day_buffer_end_s,
+            "lunchFoldUs": self.lunch_fold_s * SECOND,
+            "morningWallOffsetS": self.morning_wall_offset_s,
+            "afternoonWallOffsetS": self.afternoon_wall_offset_s,
+            "hasPriceLimits": self.has_price_limits,
+        }
+
+
+CALENDARS: dict[str, MarketCalendar] = {
+    "CN_ASHARE": MarketCalendar(
+        id="CN_ASHARE",
+        currency="¥",
+        tz="CST",
+        continuous_start_s=CONTINUOUS_START_S,
+        close_auction_start_s=CLOSE_AUCTION_START_S,
+        trading_end_s=TRADING_END_S,
+        day_buffer_end_s=DAY_BUFFER_END_S,
+        lunch_fold_s=MORNING_END_S,
+        morning_wall_offset_s=9 * 3600 + 15 * 60,
+        afternoon_wall_offset_s=13 * 3600 - MORNING_END_S,
+        has_price_limits=True,
+    ),
+    "US_NASDAQ": MarketCalendar(
+        id="US_NASDAQ",
+        currency="$",
+        tz="EST",
+        continuous_start_s=0,
+        close_auction_start_s=US_TRADING_END_S,
+        trading_end_s=US_TRADING_END_S,
+        day_buffer_end_s=US_DAY_BUFFER_END_S,
+        lunch_fold_s=0,
+        morning_wall_offset_s=US_WALL_OFFSET_S,
+        afternoon_wall_offset_s=US_WALL_OFFSET_S,
+        has_price_limits=False,
+    ),
+}
+
+
+def get_calendar(calendar_id: str | None) -> MarketCalendar:
+    return CALENDARS.get(calendar_id or "CN_ASHARE", CALENDARS["CN_ASHARE"])
 
 OPEN_AUCTION_END_US = OPEN_AUCTION_END_S * SECOND
 CONTINUOUS_START_US = CONTINUOUS_START_S * SECOND
@@ -133,13 +202,47 @@ def parse_a_share_time(raw: object) -> int | None:
     return wall_us_to_session_us(wall_us)
 
 
-def format_session_us(t_us: int, decimals: int = 3, closing: bool = False) -> str:
-    """Format folded session_us back to wall clock HH:MM:SS[.fff]."""
-    t = max(0, min(MAX_US, int(t_us)))
-    if t < HALF_US or (t == HALF_US and closing):
-        offset_s = MORNING_WALL_OFFSET_S
+def parse_market_time(raw: object, calendar: str = "CN_ASHARE") -> int | None:
+    """Parse market timestamp into session_us for either CN_ASHARE or US_NASDAQ."""
+    if calendar != "US_NASDAQ":
+        return parse_a_share_time(raw)
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if ":" in s:
+        m = _HMS_RE.search(s)
+        if not m:
+            return None
+        hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        frac = (m.group(4) or "")[:6].ljust(6, "0")
+        wall_us = (hh * 3600 + mm * 60 + ss) * SECOND + int(frac)
+        rel = wall_us - US_WALL_OFFSET_S * SECOND
+        if 0 <= rel <= US_DAY_BUFFER_END_S * SECOND:
+            return rel
+        return None
+    try:
+        v = float(s)
+        if US_WALL_OFFSET_S <= v <= US_WALL_OFFSET_S + US_DAY_BUFFER_END_S:
+            return int(round((v - US_WALL_OFFSET_S) * SECOND))
+        if 0 <= v <= US_DAY_BUFFER_END_S * SECOND:
+            return int(v)
+    except ValueError:
+        pass
+    return None
+
+
+def format_session_us(t_us: int, decimals: int = 3, closing: bool = False, calendar: str = "CN_ASHARE") -> str:
+    """Format session_us back to wall clock HH:MM:SS[.fff] for either CN_ASHARE or US_NASDAQ."""
+    cal = get_calendar(calendar)
+    max_u = cal.day_buffer_end_s * SECOND
+    t = max(0, min(max_u, int(t_us)))
+    if cal.lunch_fold_s > 0:
+        half_u = cal.lunch_fold_s * SECOND
+        offset_s = cal.morning_wall_offset_s if (t < half_u or (t == half_u and closing)) else cal.afternoon_wall_offset_s
     else:
-        offset_s = AFTERNOON_WALL_OFFSET_S
+        offset_s = cal.morning_wall_offset_s
     sec = t // SECOND + offset_s
     rem = t % SECOND
     hh = sec // 3600

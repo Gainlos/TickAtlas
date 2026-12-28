@@ -209,16 +209,24 @@ def test_fastapi_cache_ab_compare_export_batch_and_live_monitor(tmp_path: Path):
     strip_r = client.get(f"/api/sessions/{sid}/price-strip?tick={tk}&start_us={1800 * SECOND}&end_us={2100 * SECOND}")
     assert strip_r.status_code == 200 and strip_r.json()["tick"] == tk
 
-    # 4. Cross-day Batch Alpha Runner (auto-generates 4-day multi-stock batch + computes ICIR & global cases)
+    # 4. Cross-session Batch Alpha Runner (pass explicit sessions for offline CI determinism)
     batch_r = client.post(
         "/api/alpha/batch",
-        json={"code": ALPHA_TEMPLATES["ofi_slope"]["code"], "name": "Batch_OFI", "grid": "1s", "threshold": 1.6, "signalMode": "symmetric", "direction": 1},
+        json={
+            "sessionIds": [sid, r1.json()["sessionId"]],
+            "code": ALPHA_TEMPLATES["ofi_slope"]["code"],
+            "name": "Batch_OFI",
+            "grid": "1s",
+            "threshold": 1.6,
+            "signalMode": "symmetric",
+            "direction": 1,
+        },
     )
     assert batch_r.status_code == 200
     bdata = batch_r.json()
-    assert bdata["sessionCount"] == 4
+    assert bdata["sessionCount"] == 2
     assert bdata["allCausalityPassed"] is True
-    assert "icir" in bdata["aggregate"] and len(bdata["sessions"]) == 4
+    assert "icir" in bdata["aggregate"] and len(bdata["sessions"]) == 2
 
     # 5. v0.6 Same-Engine Rust Live Monitor + External Webhook Ingest + Alert Bus
     live_st = client.get("/api/live/status")
@@ -249,3 +257,189 @@ def test_backward_compatible_single_mbo_csv():
     assert tape.n == 5 and tape.stats["totalVol"] == 100
     bk = tape.book_l3_at(4)
     assert bk["bids"] == [] and bk["asks"][0]["tick"] == 2533 and bk["asks"][0]["qty"] == 400
+
+
+def test_v07_rust_query_maker_v2_regimes_and_sensitivity_2d(tmp_path: Path):
+    """Verify v0.7 native Rust L3 book equivalence, mmap cache, A-share Maker v2 fees/chase, regimes & 2D sensitivity."""
+    from tickatlas_bridge.engine.cache import compute_fingerprint, load_tape_cache, save_tape_cache
+    from tickatlas_bridge.engine.rust_backend import reconstruct_book_l3_rust
+
+    o_p, t_p, _ = generate_a_share_dual_csv(tmp_path / "v07", exchange="SZSE", density="compact")
+    tape = build_market_tape(load_dual_table_csv(str(o_p), str(t_p), exchange="SZSE"))
+
+    # 1. Verify Rust L3 reconstruction matches Python reconstruct_l3_state bit-for-bit across random points
+    for ev_i in (500, tape.n // 3, tape.n // 2, tape.n - 50):
+        r_bids, r_asks = reconstruct_book_l3_rust(tape, ev_i, prev_event_idx=max(0, ev_i - 40), depth=10, max_bricks=16)
+        py_active = tape.reconstruct_l3_state(ev_i)
+        py_bid_tot: dict[int, int] = {}
+        py_ask_tot: dict[int, int] = {}
+        for _, (sd, tk, q, _) in py_active.items():
+            if q > 0:
+                if sd == 1:
+                    py_bid_tot[tk] = py_bid_tot.get(tk, 0) + q
+                else:
+                    py_ask_tot[tk] = py_ask_tot.get(tk, 0) + q
+        top_b = sorted(py_bid_tot.items(), key=lambda x: -x[0])[:10]
+        top_a = sorted(py_ask_tot.items(), key=lambda x: x[0])[:10]
+        assert [(r["tick"], r["qty"]) for r in r_bids] == top_b
+        assert [(r["tick"], r["qty"]) for r in r_asks] == top_a
+
+    # 2. Verify zero-copy mmap_npy_v1 cache round-trip works seamlessly with Rust queries + DuckDB view
+    fp = compute_fingerprint([str(o_p), str(t_p)], {"v": "0.7"})
+    save_tape_cache(tape, tmp_path / "cache", fp)
+    loaded = load_tape_cache(tmp_path / "cache", fp)
+    assert loaded is not None and loaded.n == tape.n
+    assert loaded.book_l3_at(tape.n // 2)["bids"] == tape.book_l3_at(tape.n // 2)["bids"]
+    assert loaded.duck is not None and loaded.duck.execute("SELECT COUNT(*) FROM primitives_1s").fetchone()[0] > 15000
+
+    # 3. Verify FastAPI v0.7 endpoints: Maker v2 A-share fees + Chase + Regimes + 2D Sensitivity Heatmap
+    client = TestClient(app)
+    demo = client.post("/api/sessions/demo", json={"exchange": "SZSE", "density": "compact"}).json()
+    sid = demo["sessionId"]
+
+    ev_res = client.post(
+        f"/api/sessions/{sid}/alpha/eval",
+        json={
+            "name": "OFI_v07_Test",
+            "code": "alpha = ops.rolling_sum(cols.ofi_1, 10) / (cols.ask1_qty + cols.bid1_qty + 1.0)",
+            "grid": "1s",
+            "threshold": 1.2,
+            "signalMode": "symmetric",
+            "direction": 1,
+            "focusHorizon": 30,
+            "latencyMs": 20,
+            "feeBps": 1.5,
+            "stampDutyBps": 5.0,
+            "maxWaitMs": 8000,
+            "cancelLatencyMs": 20,
+            "chaseOnTimeout": True,
+        },
+    )
+    assert ev_res.status_code == 200
+    body = ev_res.json()
+    diag = body["diagnostics"]
+    mk = diag["maker"]
+    assert mk["available"] is True
+    assert mk["engine"] == "rust-maker-v2"
+    assert mk["roundTripCostBps"] == 8.0
+    assert "makerAfterFeeBps" in mk and "hybridAfterFeeBps" in mk
+    assert "filledPassive" in mk and "filledCancelRace" in mk and "filledChase" in mk
+    assert len(diag["regimes"]) == 6
+    assert {r["key"] for r in diag["regimes"]} == {"open_30m", "am_mid", "pm_mid", "close_27m", "high_vol", "low_vol"}
+
+    # 2D Parameter Sensitivity (5x5 Window x Threshold)
+    sens = client.post(
+        f"/api/sessions/{sid}/alpha/sensitivity",
+        json={
+            "code": "alpha = ops.rolling_sum(cols.ofi_1, 10) / (cols.ask1_qty + cols.bid1_qty + 1.0)",
+            "grid": "1s",
+            "threshold": 1.2,
+            "signalMode": "symmetric",
+            "direction": 1,
+            "focusHorizon": 30,
+            "latencyMs": 20,
+            "feeBps": 1.5,
+            "stampDutyBps": 5.0,
+            "chaseOnTimeout": True,
+        },
+    )
+    assert sens.status_code == 200
+    sb = sens.json()
+    assert len(sb["windows"]) == 5 and len(sb["thresholds"]) == 5
+    assert len(sb["cells"]) == 5 and all(len(row) == 5 for row in sb["cells"])
+    assert 0.0 <= sb["stabilityScore"] <= 100.0
+    assert sb["verdict"] in ("robust", "moderate", "overfit_spike")
+
+
+def test_lobster_nasdaq_l3_adapter_and_us_calendar(tmp_path: Path):
+    """Verify genuine NASDAQ TotalView-ITCH LOBSTER L3 adapter, US 09:30-16:00 calendar, hidden Type 5 fills & exact ob0."""
+    from tickatlas_bridge.adapters.lobster import load_lobster_csv
+    from tickatlas_bridge.engine.clock import US_DAY_BUFFER_END_S, parse_market_time
+
+    # Verbatim NASDAQ TotalView-ITCH message_10 + orderbook_10 opening rows (AMZN 2012-06-21)
+    msg_csv = tmp_path / "AMZN_2012-06-21_34200000_57600000_message_10.csv"
+    ob_csv = tmp_path / "AMZN_2012-06-21_34200000_57600000_orderbook_10.csv"
+    msg_csv.write_text(
+        "\n".join([
+            "34200.017459617,5,0,1,2238200,-1",          # Type 5 hidden iceberg fill (aggressor = +1 buy!)
+            "34200.18960767,1,11885113,21,2238100,1",    # Type 1 Bid ADD @ $223.81
+            "34200.18960767,1,3911376,20,2239600,-1",    # Type 1 Ask ADD @ $223.96
+            "34200.190226476,4,11885113,10,2238100,1",   # Type 4 Visible partial FILL on Bid 11885113 (aggressor = -1 sell)
+            "34200.191995029,2,11885113,5,2238100,1",    # Type 2 Partial CANCEL on Bid 11885113 (left=6)
+            "34200.250000000,3,3911376,20,2239600,-1",   # Type 3 Full DELETE on Ask 3911376
+            "34200.391412940,4,14585251,100,2239500,-1", # Type 4 Pre-open Ask1 @ $223.95 fully filled!
+            "51053.000000000,1,99800001,100,2239200,-1", # Midday Ask @ 14:10:53 (right after 72% cut for causality test)
+            "57599.500000000,1,99900001,100,2239000,-1", # Late-day Ask @ 15:59:59.500
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    ob_csv.write_text(
+        "2239500,100,2231800,100,2239900,100,2230700,200,2240000,220,2230400,100\n",
+        encoding="utf-8",
+    )
+
+    assert format_session_us(0, 0, calendar="US_NASDAQ") == "09:30:00"
+    assert format_session_us(23400 * SECOND, 0, calendar="US_NASDAQ") == "16:00:00"
+    assert parse_market_time("12:15:00", calendar="US_NASDAQ") == (2 * 3600 + 45 * 60) * SECOND
+
+    stream = load_lobster_csv(str(msg_csv), str(ob_csv))
+    assert stream.exchange == "NASDAQ"
+    assert stream.symbol == "AMZN"
+    assert stream.calendar == "US_NASDAQ"
+
+    tape = build_market_tape(stream)
+    assert tape.calendar == "US_NASDAQ"
+    assert tape.primitives.n_bars == US_DAY_BUFFER_END_S
+    assert tape.primitives_100ms.n_bars == US_DAY_BUFFER_END_S * 10
+    assert tape.stats["currency"] == "$"
+    assert tape.stats["limitUp"] == 0.0 and tape.stats["limitDown"] == 0.0
+    assert tape.stats["totalVol"] == 111  # 1 (Type 5) + 10 + 100
+    assert tape.audit.unmatched_cancels == 0
+    assert tape.audit.unmatched_passive_fills == 0
+
+    # Verify exact FIFO order remainder & opening Ask1 depletion via Rust L3 core
+    bk = tape.book_l3_at(tape.n - 1, depth=10, max_bricks_per_level=16)
+    assert bk["bids"][0]["tick"] == 22381 and bk["bids"][0]["qty"] == 6
+    assert bk["bids"][0]["bricks"][0]["orderId"] == 11885113
+    assert bk["asks"][0]["tick"] == 22390 and bk["asks"][0]["qty"] == 100
+    # Ask1 @ $223.95 (pre-open 100 shares) was completely filled by event 6!
+    assert all(r["tick"] != 22395 for r in bk["asks"])
+
+    # Verify US_NASDAQ frame + FastAPI load-paths auto-detect + US 6-regime diagnostics
+    fr = compute_frame(tape, clock="physical", agg="tw_avg", max_cols=120)
+    assert fr["calendar"]["id"] == "US_NASDAQ"
+    assert fr["calendar"]["currency"] == "$"
+    assert fr["calendar"]["lunchFoldUs"] == 0
+
+    client = TestClient(app)
+    cat_r = client.get("/api/datasets/lobster")
+    assert cat_r.status_code == 200
+    assert {d["symbol"] for d in cat_r.json()["datasets"]} >= {"AAPL", "AMZN", "GOOG", "MSFT", "INTC"}
+
+    ld = client.post("/api/sessions/load-paths", json={"orderCsv": str(msg_csv), "tradeCsv": str(ob_csv), "mode": "lobster"})
+    assert ld.status_code == 200
+    body = ld.json()
+    assert body["exchange"] == "NASDAQ" and body["calendar"]["id"] == "US_NASDAQ" and body["calendar"]["currency"] == "$"
+    ev = client.post(
+        f"/api/sessions/{body['sessionId']}/alpha/eval",
+        json={"name": "US_OFI", "code": "alpha = cols.ofi_1", "grid": "1s", "threshold": 1.0, "feeBps": 0.3, "stampDutyBps": 0.0},
+    )
+    assert ev.status_code == 200
+    reg_keys = {r["key"] for r in ev.json()["diagnostics"]["regimes"]}
+    assert {"open_60m", "am_mid", "pm_mid", "close_90m"}.issubset(reg_keys)
+
+    # Verify US_NASDAQ causality leak report uses US EST clock (14:10:xx EST, not A-share lunch-folded time)
+    leaky_us = evaluate_alpha_formula(tape, code="alpha = np.roll(cols.mid, -5) - cols.mid", grid="1s")
+    assert leaky_us["causality"]["passed"] is False
+    assert leaky_us["causality"]["firstLeakTime"].startswith("14:10:")
+
+    # Verify catalog auto-pairs LOBSTER message + orderbook CSVs
+    cat_lob = scan_local_catalog(str(tmp_path))
+    assert any(p["exchange"] == "LOBSTER" for p in cat_lob["pairs"])
+
+    # Verify corrupted mmap cache directory returns None cleanly instead of raising
+    from tickatlas_bridge.engine.cache import load_tape_cache, save_tape_cache
+
+    save_tape_cache(tape, tmp_path / "croot", "corrupt_test")
+    (tmp_path / "croot" / "sessions" / "corrupt_test" / "arrays" / "ts_us.npy").unlink()
+    assert load_tape_cache(tmp_path / "croot", "corrupt_test") is None

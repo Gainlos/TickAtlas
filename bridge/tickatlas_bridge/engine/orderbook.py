@@ -28,13 +28,11 @@ from ..adapters.schema import (
     DataCapabilities,
 )
 from .clock import (
-    CLOSE_AUCTION_START_S,
-    CONTINUOUS_START_S,
-    DAY_BUFFER_END_S,
     SECOND,
     format_session_us,
+    get_calendar,
 )
-from .rust_backend import N_100MS_BARS, is_rust_available, replay_batch_rust
+from .rust_backend import is_rust_available, reconstruct_book_l3_rust, replay_batch_rust
 
 DEPTH = 10
 L2_STRIDE = 256
@@ -284,7 +282,34 @@ class MarketTape:
     capabilities: DataCapabilities
     audit: DataAuditReport
     stats: dict[str, Any]
+    calendar: str = "CN_ASHARE"
     duck: duckdb.DuckDBPyConnection | None = field(default=None, repr=False)
+    l3_csr: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = field(
+        default=None, repr=False
+    )
+
+    def ensure_l3_csr(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return contiguous CSR L3 checkpoint arrays (cached once) for zero-copy Rust queries."""
+        if self.l3_csr is not None:
+            return self.l3_csr
+        offsets = [0]
+        oids, sides, ticks, qtys, seqs = [], [], [], [], []
+        for cp in self.l3_checkpoints:
+            oids.append(cp.oids)
+            sides.append(cp.sides)
+            ticks.append(cp.ticks)
+            qtys.append(cp.qtys)
+            seqs.append(cp.enter_seqs)
+            offsets.append(offsets[-1] + len(cp.oids))
+        self.l3_csr = (
+            np.array(offsets, dtype=np.int32),
+            np.concatenate(oids) if oids else np.empty(0, dtype=np.int64),
+            np.concatenate(sides) if sides else np.empty(0, dtype=np.int8),
+            np.concatenate(ticks) if ticks else np.empty(0, dtype=np.int32),
+            np.concatenate(qtys) if qtys else np.empty(0, dtype=np.int64),
+            np.concatenate(seqs) if seqs else np.empty(0, dtype=np.int32),
+        )
+        return self.l3_csr
 
     def before(self, exclusive_us: int) -> int:
         return int(np.searchsorted(self.ts_us, exclusive_us, side="left")) - 1
@@ -420,6 +445,32 @@ class MarketTape:
         depth: int = DEPTH,
         max_bricks_per_level: int = 16,
     ) -> dict[str, Any]:
+        if is_rust_available() and self.n > 0 and self.capabilities.has_order_lifecycle:
+            bids, asks = reconstruct_book_l3_rust(
+                self, event_idx, prev_event_idx=prev_event_idx, depth=depth, max_bricks=max_bricks_per_level
+            )
+            best_ask = asks[0]["tick"] if asks else 0
+            best_bid = bids[0]["tick"] if bids else 0
+            spread_ticks = (best_ask - best_bid) if (best_ask > 0 and best_bid > 0) else None
+            t_us = int(self.ts_us[min(max(0, event_idx), self.n - 1)])
+            sec = min(self.primitives.n_bars - 1, max(0, t_us // SECOND))
+            return {
+                "eventIdx": event_idx,
+                "tsUs": t_us,
+                "timeStr": format_session_us(t_us, 6, calendar=self.calendar),
+                "phase": int(self.phase[min(max(0, event_idx), self.n - 1)]),
+                "bids": bids,
+                "asks": asks,
+                "bidTotal": sum(r["qty"] for r in bids),
+                "askTotal": sum(r["qty"] for r in asks),
+                "spread": (spread_ticks / 100.0) if spread_ticks is not None else None,
+                "mid": ((best_ask + best_bid) / 200.0) if (best_ask > 0 and best_bid > 0) else None,
+                "farCancelAsk": float(self.primitives.far_cancel_ask[sec]),
+                "farCancelBid": float(self.primitives.far_cancel_bid[sec]),
+                "sealCancelBid": float(self.primitives.seal_cancel_bid[sec]),
+                "sealCancelAsk": float(self.primitives.seal_cancel_ask[sec]),
+            }
+
         active = self.reconstruct_l3_state(event_idx)
         prev_active = self.reconstruct_l3_state(prev_event_idx) if prev_event_idx is not None and prev_event_idx >= 0 else None
 
@@ -468,7 +519,7 @@ class MarketTape:
                             "orderId": oid,
                             "qty": q,
                             "rank": pos,
-                            "enterTime": format_session_us(int(self.ts_us[eseq]), 3),
+                            "enterTime": format_session_us(int(self.ts_us[eseq]), 3, calendar=self.calendar),
                             "isBig": q >= max(500, tot * 0.28),
                             "isAggregated": False,
                         })
@@ -480,7 +531,7 @@ class MarketTape:
                             "orderId": oid,
                             "qty": q,
                             "rank": pos,
-                            "enterTime": format_session_us(int(self.ts_us[eseq]), 3),
+                            "enterTime": format_session_us(int(self.ts_us[eseq]), 3, calendar=self.calendar),
                             "isBig": q >= max(500, tot * 0.28),
                             "isAggregated": False,
                         })
@@ -489,7 +540,7 @@ class MarketTape:
                         "qty": sum(x[2] for x in tail),
                         "rank": max_bricks_per_level,
                         "orderCount": len(tail),
-                        "enterTime": format_session_us(int(self.ts_us[tail[0][0]]), 3),
+                        "enterTime": format_session_us(int(self.ts_us[tail[0][0]]), 3, calendar=self.calendar),
                         "isBig": False,
                         "isAggregated": True,
                     })
@@ -516,7 +567,7 @@ class MarketTape:
         return {
             "eventIdx": event_idx,
             "tsUs": t_us,
-            "timeStr": format_session_us(t_us, 6),
+            "timeStr": format_session_us(t_us, 6, calendar=self.calendar),
             "phase": int(self.phase[min(max(0, event_idx), self.n - 1)]) if self.n else 0,
             "bids": bids,
             "asks": asks,
@@ -572,7 +623,7 @@ class MarketTape:
             rows.append({
                 "eventIdx": int(idx),
                 "tsUs": int(self.ts_us[idx]),
-                "timeStr": format_session_us(int(self.ts_us[idx]), 6),
+                "timeStr": format_session_us(int(self.ts_us[idx]), 6, calendar=self.calendar),
                 "kind": kd,
                 "kindLabel": ("新增", "成交", "撤单")[kd],
                 "side": ord_side,
@@ -584,11 +635,10 @@ class MarketTape:
                 "aggressor": int(self.aggressor[idx]),
             })
 
-        # Compute continuous rank + exact queue-ahead trajectory across order's active lifespan!
-        # Reconstruct active L3 orders right at first_idx, then step through up to min(last_idx, first_idx + 25000)
+        # Compute continuous rank + exact queue-ahead trajectory across order's active lifespan (capped at 50k events)
         traj: list[dict[str, Any]] = []
         active = self.reconstruct_l3_state(first_idx)
-        end_scan = min(self.n - 1, max(last_idx, first_idx))
+        end_scan = min(self.n - 1, max(last_idx, first_idx), first_idx + 50_000)
         # Build quick level totals for rank calculation
         side_totals: dict[int, int] = {}
         queue_ahead = 0
@@ -724,7 +774,7 @@ class MarketTape:
                 lq = max(0, int(self.level_qty[j])) if int(self.level_qty[j]) >= 0 else init_qty
                 bars.append({
                     "tsUs": int(self.ts_us[j]),
-                    "timeStr": format_session_us(int(self.ts_us[j]), 6),
+                    "timeStr": format_session_us(int(self.ts_us[j]), 6, calendar=self.calendar),
                     "eventIdx": j,
                     "orderId": int(self.order_id[j]),
                     "addQty": q if kd == KIND_ADD else 0,
@@ -762,7 +812,7 @@ class MarketTape:
                     ptr += 1
                 bars.append({
                     "tsUs": t_b,
-                    "timeStr": format_session_us(t_a, 3),
+                    "timeStr": format_session_us(t_a, 3, calendar=self.calendar),
                     "eventIdx": int(matched[ptr - 1]) if ptr > 0 else i0,
                     "orderId": 0,
                     "addQty": add_q,
@@ -786,7 +836,7 @@ class MarketTape:
 
 def build_market_tape(
     stream: RawMergedStream,
-    big_qty: int = BIG_QTY_DEFAULT,
+    big_qty: int | None = None,
     prev_close_yuan: float | None = None,
 ) -> MarketTape:
     """Build verified MarketTape using Native Rust L3 Core (5M+ events/s)."""
@@ -796,13 +846,23 @@ def build_market_tape(
             "Run `cd bridge/rust_core && cargo build --release`."
         )
 
-    limit_pct = infer_a_share_limit_pct(stream.symbol)
-    if prev_close_yuan and prev_close_yuan > 0:
-        lu_tk = int(round(prev_close_yuan * (1.0 + limit_pct) * 100))
-        ld_tk = int(round(prev_close_yuan * (1.0 - limit_pct) * 100))
+    cal = get_calendar(stream.calendar)
+    ns = cal.day_buffer_end_s
+    n100 = ns * 10
+    eff_big_qty = big_qty if big_qty is not None else (1_000 if cal.id == "US_NASDAQ" else BIG_QTY_DEFAULT)
+
+    if cal.has_price_limits:
+        limit_pct = infer_a_share_limit_pct(stream.symbol)
+        if prev_close_yuan and prev_close_yuan > 0:
+            lu_tk = int(round(prev_close_yuan * (1.0 + limit_pct) * 100))
+            ld_tk = int(round(prev_close_yuan * (1.0 - limit_pct) * 100))
+        else:
+            lu_tk = 0
+            ld_tk = 0
     else:
-        lu_tk = 0
-        ld_tk = 0
+        limit_pct = 0.0
+        lu_tk = -1
+        ld_tk = -1
 
     out = replay_batch_rust(
         stream.ts_us,
@@ -814,9 +874,10 @@ def build_market_tape(
         stream.tick,
         stream.qty,
         stream.ord_type,
-        big_qty=big_qty,
+        big_qty=eff_big_qty,
         limit_up_tick=lu_tk,
         limit_down_tick=ld_tk,
+        calendar=cal.id,
     )
 
     ev = out["events"]
@@ -854,7 +915,7 @@ def build_market_tape(
     ]
 
     pyramid = Pyramid1s(
-        n_seconds=DAY_BUFFER_END_S,
+        n_seconds=ns,
         sec_offsets=dyn["pyr_offsets"],
         side=dyn["pyr_side"],
         tick=dyn["pyr_tick"],
@@ -868,28 +929,31 @@ def build_market_tape(
         cancel_qty=dyn["pyr_cancel_q"],
     )
 
-    p1_cont = np.zeros(DAY_BUFFER_END_S, dtype=bool)
-    p1_cont[CONTINUOUS_START_S:CLOSE_AUCTION_START_S] = True
+    p1_cont = np.zeros(ns, dtype=bool)
+    p1_cont[cal.continuous_start_s : cal.close_auction_start_s] = True
     primitives = Primitives1s(
-        n_bars=DAY_BUFFER_END_S,
-        ts_us=(np.arange(DAY_BUFFER_END_S, dtype=np.int64) + 1) * SECOND,
+        n_bars=ns,
+        ts_us=(np.arange(ns, dtype=np.int64) + 1) * SECOND,
         is_continuous=p1_cont,
         has_trade=p1["has_trade"].astype(bool),
         **{k: v for k, v in p1.items() if k != "has_trade"},
     )
 
-    p100_cont = np.zeros(N_100MS_BARS, dtype=bool)
-    p100_cont[CONTINUOUS_START_S * 10 : CLOSE_AUCTION_START_S * 10] = True
+    p100_cont = np.zeros(n100, dtype=bool)
+    p100_cont[cal.continuous_start_s * 10 : cal.close_auction_start_s * 10] = True
     primitives_100ms = Primitives100ms(
-        n_bars=N_100MS_BARS,
-        ts_us=(np.arange(N_100MS_BARS, dtype=np.int64) + 1) * 100_000,
+        n_bars=n100,
+        ts_us=(np.arange(n100, dtype=np.int64) + 1) * 100_000,
         is_continuous=p100_cont,
         **p100,
     )
 
-    if lu_tk == 0 and meta.open_tick > 0:
+    if cal.has_price_limits and lu_tk == 0 and meta.open_tick > 0:
         lu_tk = int(round(meta.open_tick * (1.0 + limit_pct)))
         ld_tk = int(round(meta.open_tick * (1.0 - limit_pct)))
+    elif not cal.has_price_limits:
+        lu_tk = 0
+        ld_tk = 0
 
     duck_con = duckdb.connect(":memory:")
     duck_con.register("primitives_1s_view", _dict_to_arrow(primitives.as_dict()))
@@ -915,6 +979,8 @@ def build_market_tape(
         "farCancels": len(dyn["far_cancels"]),
         "maxLogQty": float(np.log1p(max(10_000, int(meta.max_peak_qty)))),
         "engineBackend": "rust-l3-core",
+        "calendar": cal.id,
+        "currency": cal.currency,
     }
 
     return MarketTape(
@@ -959,7 +1025,9 @@ def build_market_tape(
         capabilities=stream.capabilities,
         audit=audit,
         stats=stats,
+        calendar=cal.id,
         duck=duck_con,
+        l3_csr=(dyn["l3_offsets"], dyn["l3_oids"], dyn["l3_sides"], dyn["l3_ticks"], dyn["l3_qtys"], dyn["l3_seqs"]),
     )
 
 

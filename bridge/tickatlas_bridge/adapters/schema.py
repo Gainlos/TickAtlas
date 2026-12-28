@@ -23,15 +23,19 @@ ORD_BEST_OWN = 2
 
 @dataclass
 class DataCapabilities:
-    exchange: str  # "SZSE" | "SSE" | "MBO"
+    exchange: str  # "NASDAQ" | "SZSE" | "SSE" | "MBO"
     symbol: str
-    book_type: str = "L3_MBO"  # "L3_MBO" | "L2_MBP_SNAPSHOT"
+    book_type: str = "L3_MBO"  # "L3_NASDAQ_ITCH" | "L3_MBO" | "L2_MBP_SNAPSHOT"
     has_aggressor: bool = True
     has_order_lifecycle: bool = True
     has_call_auction: bool = True
     max_depth: int = 256
     time_unit: str = "us"
     source_files: list[str] = field(default_factory=list)
+    calendar: str = "CN_ASHARE"  # "CN_ASHARE" | "US_NASDAQ"
+    currency: str = "¥"          # "¥" | "$"
+    dataset_date: str = ""
+    data_source: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -44,6 +48,10 @@ class DataCapabilities:
             "maxDepth": self.max_depth,
             "timeUnit": self.time_unit,
             "sourceFiles": self.source_files,
+            "calendar": self.calendar,
+            "currency": self.currency,
+            "datasetDate": self.dataset_date,
+            "dataSource": self.data_source,
         }
 
 

@@ -19,7 +19,6 @@ const OPEN_AUCTION_END_US: i64 = 600 * SECOND;
 const CONTINUOUS_START_US: i64 = 900 * SECOND;
 const CLOSE_AUCTION_START_US: i64 = 15120 * SECOND;
 const DAY_BUFFER_END_S: usize = 15305;
-const N_100MS_BARS: usize = DAY_BUFFER_END_S * 10;
 
 const KIND_ADD: u8 = 0;
 const KIND_FILL: u8 = 1;
@@ -29,8 +28,10 @@ const BID: i8 = 1;
 const ASK: i8 = -1;
 const UNKNOWN_SIDE: i8 = 0;
 
+const ORD_LIMIT: u8 = 0;
 const ORD_MARKET: u8 = 1;
 const ORD_BEST_OWN: u8 = 2;
+const ORD_SYNTH_PRUNE: u8 = 9;
 
 const PHASE_OPEN_AUCTION: u8 = 0;
 const PHASE_PRE_OPEN: u8 = 1;
@@ -464,6 +465,9 @@ pub struct BatchInputs {
     pub big_qty: i64,
     pub limit_up_tick: i32,
     pub limit_down_tick: i32,
+    pub day_buffer_end_s: usize,
+    pub continuous_start_us: i64,
+    pub close_auction_start_us: i64,
     pub r_ts: *const i64,
     pub r_seq: *const i64,
     pub r_kind: *const u8,
@@ -617,7 +621,17 @@ pub unsafe extern "C" fn ta_replay_batch(
     let o_twa = slice::from_raw_parts_mut(ev.twap_area, n);
     let o_twc = slice::from_raw_parts_mut(ev.twap_covered, n);
 
-    let ns = DAY_BUFFER_END_S;
+    let ns = if inp.day_buffer_end_s > 0 {
+        inp.day_buffer_end_s
+    } else {
+        DAY_BUFFER_END_S
+    };
+    let cont_start_us = inp.continuous_start_us;
+    let close_start_us = if inp.close_auction_start_us > 0 {
+        inp.close_auction_start_us
+    } else {
+        CLOSE_AUCTION_START_US
+    };
     let p_ht = slice::from_raw_parts_mut(p1.has_trade, ns);
     let p_m4o = slice::from_raw_parts_mut(p1.m4_open, ns);
     let p_m4h = slice::from_raw_parts_mut(p1.m4_high, ns);
@@ -659,7 +673,7 @@ pub unsafe extern "C" fn ta_replay_batch(
     let p_ec = slice::from_raw_parts_mut(p1.event_count, ns);
     let p_ee = slice::from_raw_parts_mut(p1.event_end_idx, ns);
 
-    let n100 = N_100MS_BARS;
+    let n100 = ns * 10;
     let q_mid = slice::from_raw_parts_mut(p100.mid, n100);
     let q_micro = slice::from_raw_parts_mut(p100.micro_price, n100);
     let q_sp = slice::from_raw_parts_mut(p100.spread, n100);
@@ -684,7 +698,11 @@ pub unsafe extern "C" fn ta_replay_batch(
     let q_sa = slice::from_raw_parts_mut(p100.seal_cancel_ask, n100);
     let q_ee = slice::from_raw_parts_mut(p100.event_end_idx, n100);
 
-    let mut book = L3OrderBook::new(inp.limit_up_tick, inp.limit_down_tick);
+    let disable_limits = inp.limit_up_tick < 0;
+    let mut book = L3OrderBook::new(
+        if disable_limits { 0 } else { inp.limit_up_tick },
+        if disable_limits { 0 } else { inp.limit_down_tick },
+    );
     let mut res = Box::new(BatchResult {
         open_auction_events: 0,
         continuous_events: 0,
@@ -1055,7 +1073,21 @@ pub unsafe extern "C" fn ta_replay_batch(
             res.l3_offsets.push(res.l3_oids.len() as i32);
         }
 
-        let ph = session_phase(t);
+        let ph = if cont_start_us == 0 {
+            if t < close_start_us {
+                PHASE_CONTINUOUS
+            } else {
+                PHASE_CLOSE_AUCTION
+            }
+        } else if t < OPEN_AUCTION_END_US {
+            PHASE_OPEN_AUCTION
+        } else if t < cont_start_us {
+            PHASE_PRE_OPEN
+        } else if t < close_start_us {
+            PHASE_CONTINUOUS
+        } else {
+            PHASE_CLOSE_AUCTION
+        };
         match ph {
             PHASE_OPEN_AUCTION | PHASE_PRE_OPEN => res.open_auction_events += 1,
             PHASE_CONTINUOUS => res.continuous_events += 1,
@@ -1082,8 +1114,9 @@ pub unsafe extern "C" fn ta_replay_batch(
                 ev_ask_id = if sd == ASK { pid } else { 0 };
             } else {
                 let (old_q, new_q) = book.insert_order(pid, sd, tk, q, i as i32);
-                touch_cell(&mut sec_cells, cur_sec, sd, tk, t, old_q, new_q, KIND_ADD, q);
-                if book.rank_0based(sd, tk) >= DEPTH {
+                let is_synth = ot == ORD_SYNTH_PRUNE;
+                touch_cell(&mut sec_cells, cur_sec, sd, tk, t, old_q, new_q, if is_synth { 255 } else { KIND_ADD }, if is_synth { 0 } else { q });
+                if !is_synth && book.rank_0based(sd, tk) >= DEPTH {
                     book.record_far_add(sd, tk, t, q);
                 }
                 ev_oid = pid;
@@ -1091,70 +1124,75 @@ pub unsafe extern "C" fn ta_replay_batch(
                 ev_ask_id = if sd == ASK { pid } else { 0 };
                 ev_left = q;
                 ev_lvl_q = new_q;
-                if sd == BID {
-                    p_ab[cur_sec] += q as f64;
-                } else {
-                    p_aa[cur_sec] += q as f64;
-                }
-                if q >= inp.big_qty {
-                    res.big_adds.push(i as i32);
+                if !is_synth {
+                    if sd == BID {
+                        p_ab[cur_sec] += q as f64;
+                    } else {
+                        p_aa[cur_sec] += q as f64;
+                    }
+                    if q >= inp.big_qty {
+                        res.big_adds.push(i as i32);
+                    }
                 }
             }
         } else if kd == KIND_CANCEL {
+            let is_synth = ot == ORD_SYNTH_PRUNE;
             let pre_info = book.oid_map.get(&pid).map(|&sl| {
                 let nd = &book.arena[sl as usize];
                 (nd.side, nd.tick, book.rank_0based(nd.side, nd.tick))
             });
             if let Some((e_sd, e_tk, rank0)) = pre_info {
                 if let Some((_, _, actual_q, rem_after, old_q, new_q, over)) = book.reduce_order(pid, q) {
-                    if over {
+                    if over && !is_synth {
                         res.over_reduced_events += 1;
                     }
                     ev_side = e_sd;
                     tk = e_tk;
-                    touch_cell(&mut sec_cells, cur_sec, e_sd, e_tk, t, old_q, new_q, KIND_CANCEL, actual_q);
+                    touch_cell(&mut sec_cells, cur_sec, e_sd, e_tk, t, old_q, new_q, if is_synth { 255 } else { KIND_CANCEL }, if is_synth { 0 } else { actual_q });
                     ev_oid = pid;
                     ev_bid_id = if e_sd == BID { pid } else { 0 };
                     ev_ask_id = if e_sd == ASK { pid } else { 0 };
                     ev_left = rem_after;
                     ev_lvl_q = new_q;
-                    let aq_f = actual_q as f64;
-                    if e_sd == BID {
-                        p_cb[cur_sec] += aq_f;
-                        q_cb[cur_100] += aq_f;
-                        if book.limit_up_tick > 0 && e_tk == book.limit_up_tick {
-                            p_sb[cur_sec] += aq_f;
-                            q_sb[cur_100] += aq_f;
+                    if !is_synth {
+                        let aq_f = actual_q as f64;
+                        if e_sd == BID {
+                            p_cb[cur_sec] += aq_f;
+                            q_cb[cur_100] += aq_f;
+                            if book.limit_up_tick > 0 && e_tk == book.limit_up_tick {
+                                p_sb[cur_sec] += aq_f;
+                                q_sb[cur_100] += aq_f;
+                            }
+                        } else {
+                            p_ca[cur_sec] += aq_f;
+                            q_ca[cur_100] += aq_f;
+                            if book.limit_down_tick > 0 && e_tk == book.limit_down_tick {
+                                p_sa[cur_sec] += aq_f;
+                                q_sa[cur_100] += aq_f;
+                            }
                         }
-                    } else {
-                        p_ca[cur_sec] += aq_f;
-                        q_ca[cur_100] += aq_f;
-                        if book.limit_down_tick > 0 && e_tk == book.limit_down_tick {
-                            p_sa[cur_sec] += aq_f;
-                            q_sa[cur_100] += aq_f;
+                        p_ct[cur_sec] += aq_f;
+                        q_ct[cur_100] += aq_f;
+                        if actual_q >= inp.big_qty {
+                            res.big_cancels.push(i as i32);
                         }
-                    }
-                    p_ct[cur_sec] += aq_f;
-                    q_ct[cur_100] += aq_f;
-                    if actual_q >= inp.big_qty {
-                        res.big_cancels.push(i as i32);
-                    }
-                    if rank0 >= DEPTH {
-                        let net_far = book.filter_quote_shift(e_sd, e_tk, t, actual_q);
-                        if net_far > 0 {
-                            far_flag = 1;
-                            res.far_cancels.push(i as i32);
-                            if e_sd == ASK {
-                                p_fa[cur_sec] += net_far as f64;
-                                q_fa[cur_100] += net_far as f64;
-                            } else {
-                                p_fb[cur_sec] += net_far as f64;
-                                q_fb[cur_100] += net_far as f64;
+                        if rank0 >= DEPTH {
+                            let net_far = book.filter_quote_shift(e_sd, e_tk, t, actual_q);
+                            if net_far > 0 {
+                                far_flag = 1;
+                                res.far_cancels.push(i as i32);
+                                if e_sd == ASK {
+                                    p_fa[cur_sec] += net_far as f64;
+                                    q_fa[cur_100] += net_far as f64;
+                                } else {
+                                    p_fb[cur_sec] += net_far as f64;
+                                    q_fb[cur_100] += net_far as f64;
+                                }
                             }
                         }
                     }
                 }
-            } else {
+            } else if !is_synth {
                 res.unmatched_cancels += 1;
             }
         } else {
@@ -1224,8 +1262,8 @@ pub unsafe extern "C" fn ta_replay_batch(
                 let px_y = (tk as f64) / 100.0;
                 if book.open_tick == 0 {
                     book.open_tick = tk;
-                    // Auto-infer +/-10% limits if caller passed 0
-                    if book.limit_up_tick == 0 {
+                    // Auto-infer +/-10% limits for A-share if caller passed 0 (disabled when limit_up_tick < 0)
+                    if !disable_limits && book.limit_up_tick == 0 {
                         book.limit_up_tick = ((tk as f64) * 1.10).round() as i32;
                         book.limit_down_tick = ((tk as f64) * 0.90).round() as i32;
                     }
@@ -1526,7 +1564,13 @@ pub unsafe extern "C" fn ta_live_apply(
         });
         if let Some((e_sd, e_tk, rank0)) = pre {
             if let Some((_, _, actual_q, _, _, _, _)) = book.reduce_order(pid, qty) {
-                if actual_q >= 8_000 {
+                if ord_type == ORD_SYNTH_PRUNE {
+                    return 0;
+                }
+                let is_us = book.limit_up_tick < 0;
+                let spoof_thresh = if is_us { 1_500 } else { 8_000 };
+                let far_thresh = if is_us { 1_000 } else { 4_000 };
+                if actual_q >= spoof_thresh {
                     alerts |= ALERT_SPOOF;
                 }
                 if (e_sd == BID && book.limit_up_tick > 0 && e_tk == book.limit_up_tick && actual_q >= 2_000)
@@ -1553,7 +1597,7 @@ pub unsafe extern "C" fn ta_live_apply(
                         }
                         let ask_sum: i64 = book.far_cancel_ask_recent.iter().map(|x| x.1).sum();
                         let bid_sum: i64 = book.far_cancel_bid_recent.iter().map(|x| x.1).sum();
-                        if ask_sum >= 4_000 && bid_sum >= 4_000 {
+                        if ask_sum >= far_thresh && bid_sum >= far_thresh {
                             alerts |= ALERT_FAR_PULL;
                         }
                     }
@@ -1561,7 +1605,8 @@ pub unsafe extern "C" fn ta_live_apply(
             }
         }
     } else if raw_kind == KIND_FILL {
-        let ph = session_phase(ts_us);
+        let is_us = book.limit_up_tick < 0;
+        let ph = if is_us { PHASE_CONTINUOUS } else { session_phase(ts_us) };
         let agg = if ph != PHASE_CONTINUOUS {
             UNKNOWN_SIDE
         } else if side == BID || side == ASK {
@@ -1599,7 +1644,7 @@ pub unsafe extern "C" fn ta_live_apply(
                 book.cvd -= qty;
             }
 
-            // Detect live iceberg absorption: >= 500 lots traded at this tick within 5s while visible resting <= 220
+            // Detect real hidden iceberg fills (NASDAQ ITCH Type 5: pid==0 & sid==0) or visible level absorption
             let vis = if agg == BID {
                 book.level_qty(ASK, tick)
             } else {
@@ -1612,7 +1657,10 @@ pub unsafe extern "C" fn ta_live_apply(
                 entry.0 = ts_us;
                 entry.1 += qty;
             }
-            if entry.1 >= 550 && vis > 0 && vis <= 220 {
+            if is_us && pid == 0 && sid == 0 && qty >= 200 {
+                alerts |= ALERT_ICEBERG;
+                entry.1 = 0;
+            } else if entry.1 >= (if is_us { 350 } else { 550 }) && vis > 0 && vis <= 220 {
                 alerts |= ALERT_ICEBERG;
                 entry.1 = 0; // cooldown until next burst
             }
@@ -1677,4 +1725,1190 @@ pub unsafe extern "C" fn ta_live_snapshot(ptr: *const L3OrderBook, out: *mut Liv
         s.ask_orders[idx] = lvl.count;
     }
     *out = s;
+}
+
+// =========================================================================
+// v0.7 Native Rust Query & Execution Core (Zero-Copy Over Tape Arrays)
+//   1. ta_reconstruct_book_l3 : Sub-millisecond L3 FIFO DOM + Ghost Deltas
+//   2. ta_pyramid_frame_rg8   : Native 1s Pyramid Merge + WebGL2 RG8 Encoder
+//   3. ta_simulate_maker_v2   : Real L3 FIFO Maker + Cancel-Race + Chase + A-Share Fees
+// =========================================================================
+
+#[repr(C)]
+pub struct TapeQueryView {
+    pub n: usize,
+    pub ts_us: *const i64,
+    pub kind: *const u8,
+    pub side: *const i8,
+    pub tick: *const i32,
+    pub qty: *const i64,
+    pub order_id: *const i64,
+    pub buy_id: *const i64,
+    pub sell_id: *const i64,
+    pub best_bid_tick: *const i32,
+    pub best_ask_tick: *const i32,
+    pub mid_tick: *const f64,
+    pub l3_offsets_len: usize,
+    pub l3_offsets: *const i32,
+    pub l3_oids: *const i64,
+    pub l3_sides: *const i8,
+    pub l3_ticks: *const i32,
+    pub l3_qtys: *const i64,
+    pub l3_seqs: *const i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct BookLevelOut {
+    pub side: i8,
+    pub level: u32,
+    pub tick: i32,
+    pub qty: i64,
+    pub prev_qty: i64,
+    pub delta: i64,
+    pub order_count: u32,
+    pub brick_offset: u32,
+    pub brick_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct BookBrickOut {
+    pub order_id: i64,
+    pub qty: i64,
+    pub rank: u32,
+    pub enter_seq: i32,
+    pub order_count: u32,
+    pub is_big: u8,
+    pub is_aggregated: u8,
+}
+
+#[inline]
+fn load_l3_checkpoint(
+    view: &TapeQueryView,
+    cp_idx: usize,
+    active: &mut HashMap<i64, (i8, i32, i64, i32)>,
+) {
+    active.clear();
+    if view.l3_offsets_len < 2 || view.l3_offsets.is_null() {
+        return;
+    }
+    unsafe {
+        let offsets = slice::from_raw_parts(view.l3_offsets, view.l3_offsets_len);
+        let c = cp_idx.min(view.l3_offsets_len - 2);
+        let a = offsets[c] as usize;
+        let b = offsets[c + 1] as usize;
+        if b <= a || view.l3_oids.is_null() {
+            return;
+        }
+        let oids = slice::from_raw_parts(view.l3_oids, b);
+        let sides = slice::from_raw_parts(view.l3_sides, b);
+        let ticks = slice::from_raw_parts(view.l3_ticks, b);
+        let qtys = slice::from_raw_parts(view.l3_qtys, b);
+        let seqs = slice::from_raw_parts(view.l3_seqs, b);
+        active.reserve(b - a);
+        for i in a..b {
+            if qtys[i] > 0 {
+                active.insert(oids[i], (sides[i], ticks[i], qtys[i], seqs[i]));
+            }
+        }
+    }
+}
+
+#[inline]
+fn apply_l3_event(
+    j: usize,
+    kind: &[u8],
+    side: &[i8],
+    tick: &[i32],
+    qty: &[i64],
+    order_id: &[i64],
+    buy_id: &[i64],
+    sell_id: &[i64],
+    active: &mut HashMap<i64, (i8, i32, i64, i32)>,
+) {
+    let kd = kind[j];
+    let q = qty[j];
+    if kd == KIND_ADD {
+        let tk = tick[j];
+        let oid = order_id[j];
+        if tk > 0 && oid > 0 && q > 0 {
+            active.insert(oid, (side[j], tk, q, j as i32));
+        }
+    } else if kd == KIND_CANCEL {
+        let oid = order_id[j];
+        if let Some(ent) = active.get_mut(&oid) {
+            ent.2 -= q.min(ent.2);
+            if ent.2 <= 0 {
+                active.remove(&oid);
+            }
+        }
+    } else if kd == KIND_FILL {
+        let b_oid = buy_id[j];
+        if b_oid > 0 {
+            if let Some(ent) = active.get_mut(&b_oid) {
+                ent.2 -= q.min(ent.2);
+                if ent.2 <= 0 {
+                    active.remove(&b_oid);
+                }
+            }
+        }
+        let s_oid = sell_id[j];
+        if s_oid > 0 && s_oid != b_oid {
+            if let Some(ent) = active.get_mut(&s_oid) {
+                ent.2 -= q.min(ent.2);
+                if ent.2 <= 0 {
+                    active.remove(&s_oid);
+                }
+            }
+        }
+    }
+}
+
+fn reconstruct_l3_into(
+    view: &TapeQueryView,
+    target_idx: usize,
+    active: &mut HashMap<i64, (i8, i32, i64, i32)>,
+    capture_prev_at: Option<usize>,
+    prev_bids: &mut HashMap<i32, i64>,
+    prev_asks: &mut HashMap<i32, i64>,
+) -> bool {
+    if view.n == 0 {
+        active.clear();
+        return false;
+    }
+    let idx = target_idx.min(view.n - 1);
+    let max_cp = if view.l3_offsets_len >= 2 { view.l3_offsets_len - 2 } else { 0 };
+    let cp_idx = (idx / L3_STRIDE).min(max_cp);
+    load_l3_checkpoint(view, cp_idx, active);
+
+    let start_j = cp_idx * L3_STRIDE;
+    let kind = unsafe { slice::from_raw_parts(view.kind, view.n) };
+    let side = unsafe { slice::from_raw_parts(view.side, view.n) };
+    let tick = unsafe { slice::from_raw_parts(view.tick, view.n) };
+    let qty = unsafe { slice::from_raw_parts(view.qty, view.n) };
+    let order_id = unsafe { slice::from_raw_parts(view.order_id, view.n) };
+    let buy_id = unsafe { slice::from_raw_parts(view.buy_id, view.n) };
+    let sell_id = unsafe { slice::from_raw_parts(view.sell_id, view.n) };
+
+    let mut captured_prev = false;
+    for j in start_j..=idx {
+        apply_l3_event(j, kind, side, tick, qty, order_id, buy_id, sell_id, active);
+        if let Some(p_idx) = capture_prev_at {
+            if j == p_idx {
+                prev_bids.clear();
+                prev_asks.clear();
+                for (_, &(sd, tk, q, _)) in active.iter() {
+                    if q > 0 {
+                        if sd == BID {
+                            *prev_bids.entry(tk).or_insert(0) += q;
+                        } else {
+                            *prev_asks.entry(tk).or_insert(0) += q;
+                        }
+                    }
+                }
+                captured_prev = true;
+            }
+        }
+    }
+    captured_prev
+}
+
+/// Fast native Rust L3 FIFO top-K book + bricks + ghost delta reconstruction.
+#[no_mangle]
+pub unsafe extern "C" fn ta_reconstruct_book_l3(
+    view_ptr: *const TapeQueryView,
+    event_idx: i32,
+    prev_event_idx: i32,
+    depth: u32,
+    max_bricks: u32,
+    levels_out: *mut BookLevelOut,
+    bricks_out: *mut BookBrickOut,
+    out_n_levels: *mut u32,
+    out_n_bricks: *mut u32,
+) {
+    let view = &*view_ptr;
+    *out_n_levels = 0;
+    *out_n_bricks = 0;
+    if view.n == 0 || event_idx < 0 {
+        return;
+    }
+    let idx = (event_idx as usize).min(view.n - 1);
+    let has_prev = prev_event_idx >= 0;
+    let prev_idx_u = if has_prev { (prev_event_idx as usize).min(view.n - 1) } else { 0 };
+    let cap_in_pass = if has_prev && prev_idx_u <= idx { Some(prev_idx_u) } else { None };
+
+    let mut active: HashMap<i64, (i8, i32, i64, i32)> = HashMap::with_capacity(2048);
+    let mut prev_bids: HashMap<i32, i64> = HashMap::new();
+    let mut prev_asks: HashMap<i32, i64> = HashMap::new();
+
+    let captured = reconstruct_l3_into(view, idx, &mut active, cap_in_pass, &mut prev_bids, &mut prev_asks);
+    if has_prev && !captured {
+        let mut prev_active: HashMap<i64, (i8, i32, i64, i32)> = HashMap::with_capacity(2048);
+        reconstruct_l3_into(view, prev_idx_u, &mut prev_active, None, &mut prev_bids, &mut prev_asks);
+        prev_bids.clear();
+        prev_asks.clear();
+        for (_, &(sd, tk, q, _)) in prev_active.iter() {
+            if q > 0 {
+                if sd == BID {
+                    *prev_bids.entry(tk).or_insert(0) += q;
+                } else {
+                    *prev_asks.entry(tk).or_insert(0) += q;
+                }
+            }
+        }
+    }
+
+    let mut bid_groups: BTreeMap<i32, (i64, Vec<(i32, i64, i64)>)> = BTreeMap::new();
+    let mut ask_groups: BTreeMap<i32, (i64, Vec<(i32, i64, i64)>)> = BTreeMap::new();
+    for (&oid, &(sd, tk, q, eseq)) in active.iter() {
+        if q <= 0 {
+            continue;
+        }
+        let grp = if sd == BID {
+            bid_groups.entry(tk).or_insert_with(|| (0, Vec::new()))
+        } else {
+            ask_groups.entry(tk).or_insert_with(|| (0, Vec::new()))
+        };
+        grp.0 += q;
+        grp.1.push((eseq, oid, q));
+    }
+
+    let d_lim = (depth as usize).max(1);
+    let mb = (max_bricks as usize).max(1);
+    let lvls = slice::from_raw_parts_mut(levels_out, d_lim * 2);
+    let brks = slice::from_raw_parts_mut(bricks_out, d_lim * 2 * mb);
+    let mut lvl_w = 0usize;
+    let mut brk_w = 0usize;
+
+    let mut emit_level = |sd: i8, rank: u32, tk: i32, tot: i64, mut orders: Vec<(i32, i64, i64)>, prev_map: &HashMap<i32, i64>| {
+        orders.sort_unstable_by_key(|x| x.0);
+        let prev_q = if has_prev { *prev_map.get(&tk).unwrap_or(&0) } else { tot };
+        let b_start = brk_w;
+        let big_th = (tot as f64 * 0.28).max(500.0);
+        if orders.len() <= mb {
+            for (pos, &(eseq, oid, q)) in orders.iter().enumerate() {
+                brks[brk_w] = BookBrickOut {
+                    order_id: oid,
+                    qty: q,
+                    rank: (pos + 1) as u32,
+                    enter_seq: eseq,
+                    order_count: 1,
+                    is_big: if (q as f64) >= big_th { 1 } else { 0 },
+                    is_aggregated: 0,
+                };
+                brk_w += 1;
+            }
+        } else {
+            let head_n = mb - 1;
+            for (pos, &(eseq, oid, q)) in orders[..head_n].iter().enumerate() {
+                brks[brk_w] = BookBrickOut {
+                    order_id: oid,
+                    qty: q,
+                    rank: (pos + 1) as u32,
+                    enter_seq: eseq,
+                    order_count: 1,
+                    is_big: if (q as f64) >= big_th { 1 } else { 0 },
+                    is_aggregated: 0,
+                };
+                brk_w += 1;
+            }
+            let tail = &orders[head_n..];
+            let tail_sum: i64 = tail.iter().map(|x| x.2).sum();
+            brks[brk_w] = BookBrickOut {
+                order_id: 0,
+                qty: tail_sum,
+                rank: mb as u32,
+                enter_seq: tail[0].0,
+                order_count: tail.len() as u32,
+                is_big: 0,
+                is_aggregated: 1,
+            };
+            brk_w += 1;
+        }
+        lvls[lvl_w] = BookLevelOut {
+            side: sd,
+            level: rank,
+            tick: tk,
+            qty: tot,
+            prev_qty: prev_q,
+            delta: tot - prev_q,
+            order_count: orders.len() as u32,
+            brick_offset: b_start as u32,
+            brick_count: (brk_w - b_start) as u32,
+        };
+        lvl_w += 1;
+    };
+
+    for (i, (&tk, (tot, orders))) in ask_groups.iter().take(d_lim).enumerate() {
+        emit_level(ASK, (i + 1) as u32, tk, *tot, orders.clone(), &prev_asks);
+    }
+    for (i, (&tk, (tot, orders))) in bid_groups.iter().rev().take(d_lim).enumerate() {
+        emit_level(BID, (i + 1) as u32, tk, *tot, orders.clone(), &prev_bids);
+    }
+    *out_n_levels = lvl_w as u32;
+    *out_n_bricks = brk_w as u32;
+}
+
+// =========================================================================
+// 2. Native Rust 1s Pyramid Merger + Tight Bounds + WebGL2 RG8 Encoder
+// =========================================================================
+
+#[repr(C)]
+pub struct PyramidQueryView {
+    pub n_seconds: usize,
+    pub data_len: usize,
+    pub sec_offsets: *const i32,
+    pub side: *const i8,
+    pub tick: *const i32,
+    pub tw_area: *const f64,
+    pub peak_qty: *const i64,
+    pub last_qty: *const i64,
+    pub add_qty: *const i64,
+    pub fill_qty: *const i64,
+    pub cancel_qty: *const i64,
+}
+
+pub struct Rg8FrameOut {
+    pub low_tick: i32,
+    pub high_tick: i32,
+    pub width: u32,
+    pub height: u32,
+    pub tex: Vec<u8>,
+}
+
+#[repr(C)]
+pub struct Rg8MetaOut {
+    pub low_tick: i32,
+    pub high_tick: i32,
+    pub width: u32,
+    pub height: u32,
+    pub byte_len: usize,
+}
+
+/// Merge 1s pyramid CSR across requested [s0, s1) columns and encode WebGL2 RG8 texture in native Rust.
+#[no_mangle]
+pub unsafe extern "C" fn ta_pyramid_frame_rg8(
+    pyr_ptr: *const PyramidQueryView,
+    n_cols: usize,
+    col_s0: *const i32,
+    col_s1: *const i32,
+    col_b1_tick: *const i32,
+    col_a1_tick: *const i32,
+    agg_mode: u8, // 0=tw_avg, 1=max, 2=last
+    log_cap: f64,
+    out_add: *mut i64,
+    out_fill: *mut i64,
+    out_cancel: *mut i64,
+) -> *mut Rg8FrameOut {
+    let pyr = &*pyr_ptr;
+    let s0_arr = slice::from_raw_parts(col_s0, n_cols);
+    let s1_arr = slice::from_raw_parts(col_s1, n_cols);
+    let b1_arr = slice::from_raw_parts(col_b1_tick, n_cols);
+    let a1_arr = slice::from_raw_parts(col_a1_tick, n_cols);
+    let o_add = slice::from_raw_parts_mut(out_add, n_cols);
+    let o_fill = slice::from_raw_parts_mut(out_fill, n_cols);
+    let o_can = slice::from_raw_parts_mut(out_cancel, n_cols);
+
+    let sec_off = slice::from_raw_parts(pyr.sec_offsets, pyr.n_seconds + 1);
+    let p_side = slice::from_raw_parts(pyr.side, pyr.data_len);
+    let p_tick = slice::from_raw_parts(pyr.tick, pyr.data_len);
+    let p_area = slice::from_raw_parts(pyr.tw_area, pyr.data_len);
+    let p_pk = slice::from_raw_parts(pyr.peak_qty, pyr.data_len);
+    let p_last = slice::from_raw_parts(pyr.last_qty, pyr.data_len);
+    let p_add = slice::from_raw_parts(pyr.add_qty, pyr.data_len);
+    let p_fill = slice::from_raw_parts(pyr.fill_qty, pyr.data_len);
+    let p_can = slice::from_raw_parts(pyr.cancel_qty, pyr.data_len);
+
+    // Flat sparse storage of merged (col_idx, side, tick, value)
+    let mut col_offsets: Vec<usize> = Vec::with_capacity(n_cols + 1);
+    col_offsets.push(0);
+    let mut flat_cells: Vec<(i8, i32, f64)> = Vec::with_capacity(n_cols * 32);
+    let mut scratch: HashMap<(i8, i32), (f64, i64, i64)> = HashMap::with_capacity(96);
+    let mut b_ticks: Vec<i32> = Vec::with_capacity(48);
+    let mut a_ticks: Vec<i32> = Vec::with_capacity(48);
+
+    let mut low_tick: i32 = i32::MAX;
+    let mut high_tick: i32 = i32::MIN;
+
+    for c in 0..n_cols {
+        scratch.clear();
+        b_ticks.clear();
+        a_ticks.clear();
+        let s0 = (s0_arr[c].max(0) as usize).min(pyr.n_seconds.saturating_sub(1));
+        let s1 = (s1_arr[c].max((s0 + 1) as i32) as usize).min(pyr.n_seconds);
+        let off0 = sec_off[s0] as usize;
+        let off1 = sec_off[s1] as usize;
+
+        let mut t_add: i64 = 0;
+        let mut t_fill: i64 = 0;
+        let mut t_can: i64 = 0;
+
+        for j in off0..off1 {
+            let key = (p_side[j], p_tick[j]);
+            let ent = scratch.entry(key).or_insert((0.0, 0, 0));
+            ent.0 += p_area[j];
+            if p_pk[j] > ent.1 {
+                ent.1 = p_pk[j];
+            }
+            ent.2 = p_last[j];
+            t_add += p_add[j];
+            t_fill += p_fill[j];
+            t_can += p_can[j];
+        }
+        o_add[c] = t_add;
+        o_fill[c] = t_fill;
+        o_can[c] = t_can;
+
+        let span_us = ((s1 - s0) as f64) * (SECOND as f64);
+        for (&(sd, tk), &(area_v, pk_v, last_v)) in scratch.iter() {
+            let val = match agg_mode {
+                0 => area_v / span_us,
+                1 => pk_v as f64,
+                _ => last_v as f64,
+            };
+            if val > 0.0 {
+                flat_cells.push((sd, tk, val));
+                if sd == BID {
+                    b_ticks.push(tk);
+                } else {
+                    a_ticks.push(tk);
+                }
+            }
+        }
+        col_offsets.push(flat_cells.len());
+
+        // Focus Y-axis on top 12 bids & top 12 asks + best quotes
+        b_ticks.sort_unstable_by(|x, y| y.cmp(x));
+        a_ticks.sort_unstable();
+        for &tk in b_ticks.iter().take(12).chain(a_ticks.iter().take(12)) {
+            if tk < low_tick {
+                low_tick = tk;
+            }
+            if tk > high_tick {
+                high_tick = tk;
+            }
+        }
+        for tk in [b1_arr[c], a1_arr[c]] {
+            if tk > 0 {
+                if tk < low_tick {
+                    low_tick = tk;
+                }
+                if tk > high_tick {
+                    high_tick = tk;
+                }
+            }
+        }
+    }
+
+    if low_tick > high_tick || low_tick == i32::MAX {
+        low_tick = 100;
+        high_tick = 120;
+    } else {
+        let margin = (((high_tick - low_tick) as f64) * 0.08).ceil().max(2.0) as i32;
+        low_tick = (low_tick - margin).max(1);
+        high_tick += margin;
+    }
+
+    let n_ticks = ((high_tick - low_tick + 1).max(1)) as usize;
+    let mut tex = vec![0u8; n_ticks * n_cols * 2];
+    let inv_log = 255.0 / log_cap.max(1.0);
+
+    for c in 0..n_cols {
+        let a = col_offsets[c];
+        let b = col_offsets[c + 1];
+        for &(sd, tk, qty) in &flat_cells[a..b] {
+            if tk < low_tick || tk > high_tick || qty <= 0.0 {
+                continue;
+            }
+            let y = (tk - low_tick) as usize;
+            let idx = (y * n_cols + c) * 2;
+            let mut val = (qty.ln_1p() * inv_log).min(255.0) as u8;
+            if val == 0 {
+                val = 1;
+            }
+            let side_code: u8 = if sd == ASK { 255 } else { 1 };
+            let prev_g = tex[idx + 1];
+            if prev_g == 0 {
+                tex[idx] = val;
+                tex[idx + 1] = side_code;
+            } else {
+                if val > tex[idx] {
+                    tex[idx] = val;
+                }
+                if prev_g != side_code {
+                    tex[idx + 1] = 128;
+                }
+            }
+        }
+    }
+
+    Box::into_raw(Box::new(Rg8FrameOut {
+        low_tick,
+        high_tick,
+        width: n_cols as u32,
+        height: n_ticks as u32,
+        tex,
+    }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ta_rg8_meta(ptr: *const Rg8FrameOut, out: *mut Rg8MetaOut) {
+    let r = &*ptr;
+    *out = Rg8MetaOut {
+        low_tick: r.low_tick,
+        high_tick: r.high_tick,
+        width: r.width,
+        height: r.height,
+        byte_len: r.tex.len(),
+    };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ta_rg8_copy(ptr: *const Rg8FrameOut, dst: *mut u8) {
+    let r = &*ptr;
+    if !r.tex.is_empty() {
+        std::ptr::copy_nonoverlapping(r.tex.as_ptr(), dst, r.tex.len());
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ta_rg8_free(ptr: *mut Rg8FrameOut) {
+    if !ptr.is_null() {
+        drop(Box::from_raw(ptr));
+    }
+}
+
+// =========================================================================
+// 3. Native Rust L3 FIFO Maker v2 + Cancel-Race + Chase + A-Share Fee Model
+// =========================================================================
+
+#[repr(C)]
+pub struct MakerSimConfig {
+    pub horizon_s: i32,
+    pub latency_ms: i32,
+    pub sim_qty: i64,
+    pub max_wait_ms: i64,
+    pub cancel_latency_ms: i64,
+    pub chase_on_timeout: u8,
+    pub fee_bps: f64,
+    pub stamp_duty_bps: f64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct MakerSimOut {
+    pub simulated_signals: u32,
+    pub filled_passive: u32,
+    pub filled_cancel_race: u32,
+    pub filled_chase: u32,
+    pub unfilled: u32,
+    pub avg_wait_ms: f64,
+    pub avg_queue_ahead: f64,
+    pub maker_mid_bps: f64,
+    pub maker_gross_bps: f64,
+    pub maker_after_fee_bps: f64,
+    pub hybrid_after_fee_bps: f64,
+    pub adverse_sel_1s_bps: f64,
+    pub adverse_sel_5s_bps: f64,
+    pub round_trip_cost_bps: f64,
+}
+
+#[inline]
+fn upper_bound_i64(arr: &[i64], val: i64) -> usize {
+    arr.partition_point(|&x| x <= val)
+}
+
+#[inline]
+fn quote_at_us(ts_all: &[i64], b1_arr: &[i32], a1_arr: &[i32], mid_arr: &[f64], t_us: i64) -> (f64, f64, f64) {
+    let pos = upper_bound_i64(ts_all, t_us);
+    if pos == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let i = (pos - 1).min(ts_all.len() - 1);
+    let b1 = (b1_arr[i] as f64) / 100.0;
+    let a1 = (a1_arr[i] as f64) / 100.0;
+    let m = if mid_arr[i] > 0.0 {
+        mid_arr[i] / 100.0
+    } else if b1 > 0.0 && a1 > 0.0 {
+        (b1 + a1) * 0.5
+    } else {
+        0.0
+    };
+    (b1, a1, m)
+}
+
+/// Native Rust L3 FIFO Maker Simulator with A-share fees, cancel-race latency, and Maker-to-Taker timeout chase.
+#[no_mangle]
+pub unsafe extern "C" fn ta_simulate_maker_v2(
+    view_ptr: *const TapeQueryView,
+    n_sigs: usize,
+    sig_ts_ptr: *const i64,
+    sig_dir_ptr: *const i8,
+    cfg_ptr: *const MakerSimConfig,
+    out_ptr: *mut MakerSimOut,
+) {
+    let view = &*view_ptr;
+    let cfg = &*cfg_ptr;
+    let mut out = MakerSimOut::default();
+    let rt_cost = 2.0 * cfg.fee_bps.max(0.0) + cfg.stamp_duty_bps.max(0.0);
+    out.round_trip_cost_bps = rt_cost;
+
+    if view.n == 0 || n_sigs == 0 {
+        *out_ptr = out;
+        return;
+    }
+
+    let ts_all = slice::from_raw_parts(view.ts_us, view.n);
+    let kinds = slice::from_raw_parts(view.kind, view.n);
+    let ticks = slice::from_raw_parts(view.tick, view.n);
+    let qtys = slice::from_raw_parts(view.qty, view.n);
+    let oids = slice::from_raw_parts(view.order_id, view.n);
+    let buy_ids = slice::from_raw_parts(view.buy_id, view.n);
+    let sell_ids = slice::from_raw_parts(view.sell_id, view.n);
+    let b1_arr = slice::from_raw_parts(view.best_bid_tick, view.n);
+    let a1_arr = slice::from_raw_parts(view.best_ask_tick, view.n);
+    let mid_arr = slice::from_raw_parts(view.mid_tick, view.n);
+
+    let sig_ts = slice::from_raw_parts(sig_ts_ptr, n_sigs);
+    let sig_dir = slice::from_raw_parts(sig_dir_ptr, n_sigs);
+
+    let mut active: HashMap<i64, (i8, i32, i64, i32)> = HashMap::with_capacity(2048);
+    let mut ahead: HashMap<i64, i64> = HashMap::with_capacity(64);
+    let mut dummy_b: HashMap<i32, i64> = HashMap::new();
+    let mut dummy_a: HashMap<i32, i64> = HashMap::new();
+
+    let mut sum_wait_ms = 0.0f64;
+    let mut sum_q_ahead = 0.0f64;
+    let mut cnt_q_ahead = 0u32;
+
+    let mut sum_maker_mid = 0.0f64;
+    let mut sum_maker_gross = 0.0f64;
+    let mut cnt_maker_ret = 0u32;
+
+    let mut sum_hybrid_after = 0.0f64;
+    let mut cnt_hybrid = 0u32;
+
+    let mut sum_adv1 = 0.0f64;
+    let mut cnt_adv1 = 0u32;
+    let mut sum_adv5 = 0.0f64;
+    let mut cnt_adv5 = 0u32;
+
+    let sim_qty = cfg.sim_qty.max(100);
+    let lat_us = (cfg.latency_ms.max(0) as i64) * 1_000;
+    let max_wait_us = cfg.max_wait_ms.max(100) * 1_000;
+    let cancel_lat_us = cfg.cancel_latency_ms.max(0) * 1_000;
+    let hor_us = (cfg.horizon_s.max(1) as i64) * SECOND;
+
+    for s_i in 0..n_sigs {
+        let t_sig = sig_ts[s_i];
+        let s_dir = sig_dir[s_i] as f64;
+        if s_dir == 0.0 {
+            continue;
+        }
+        let t_arr = t_sig + lat_us;
+        let pos = upper_bound_i64(ts_all, t_arr);
+        if pos == 0 || pos >= view.n {
+            continue;
+        }
+        let arr_idx = pos - 1;
+        let my_side = if s_dir > 0.0 { BID } else { ASK };
+        let limit_tk = if my_side == BID { b1_arr[arr_idx] } else { a1_arr[arr_idx] };
+        if limit_tk <= 0 {
+            continue;
+        }
+
+        out.simulated_signals += 1;
+
+        reconstruct_l3_into(view, arr_idx, &mut active, None, &mut dummy_b, &mut dummy_a);
+        ahead.clear();
+        let mut q_ahead: i64 = 0;
+        for (&a_oid, &(sd, tk, rem_q, _)) in active.iter() {
+            if sd == my_side && tk == limit_tk && rem_q > 0 {
+                ahead.insert(a_oid, rem_q);
+                q_ahead += rem_q;
+            }
+        }
+        sum_q_ahead += q_ahead as f64;
+        cnt_q_ahead += 1;
+
+        let t_deadline = t_arr + max_wait_us;
+        let t_cancel_done = t_deadline + cancel_lat_us;
+        let end_idx = upper_bound_i64(ts_all, t_cancel_done).min(view.n);
+
+        let mut rem_me = sim_qty;
+        let mut fill_ts: i64 = -1;
+        let mut is_cancel_race = false;
+
+        for j in (arr_idx + 1)..end_idx {
+            let kd = kinds[j];
+            let tk = ticks[j];
+            let q = qtys[j];
+            if kd == KIND_CANCEL {
+                let oid = oids[j];
+                if let Some(prev_q) = ahead.get_mut(&oid) {
+                    let actual = q.min(*prev_q);
+                    q_ahead -= actual;
+                    *prev_q -= actual;
+                    if *prev_q <= 0 {
+                        ahead.remove(&oid);
+                    }
+                }
+            } else if kd == KIND_FILL {
+                if tk > 0 && ((my_side == BID && tk < limit_tk) || (my_side == ASK && tk > limit_tk)) {
+                    fill_ts = ts_all[j];
+                    is_cancel_race = fill_ts > t_deadline;
+                    break;
+                }
+                if tk == limit_tk {
+                    let p_oid = if my_side == BID { buy_ids[j] } else { sell_ids[j] };
+                    if let Some(prev_q) = ahead.get_mut(&p_oid) {
+                        let actual = q.min(*prev_q);
+                        q_ahead -= actual;
+                        *prev_q -= actual;
+                        if *prev_q <= 0 {
+                            ahead.remove(&p_oid);
+                        }
+                    } else if q_ahead <= 0 {
+                        rem_me -= q;
+                        if rem_me <= 0 {
+                            fill_ts = ts_all[j];
+                            is_cancel_race = fill_ts > t_deadline;
+                            break;
+                        }
+                    } else if p_oid == 0 {
+                        let take_a = q.min(q_ahead);
+                        q_ahead -= take_a;
+                        rem_me -= q - take_a;
+                        if rem_me <= 0 {
+                            fill_ts = ts_all[j];
+                            is_cancel_race = fill_ts > t_deadline;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if fill_ts >= 0 {
+            if is_cancel_race {
+                out.filled_cancel_race += 1;
+            } else {
+                out.filled_passive += 1;
+            }
+            sum_wait_ms += ((fill_ts - t_arr) as f64) / 1_000.0;
+            let limit_px = (limit_tk as f64) / 100.0;
+            let (b1_ex, a1_ex, mid_ex) = quote_at_us(ts_all, b1_arr, a1_arr, mid_arr, fill_ts + hor_us);
+            let (_, _, mid_1s) = quote_at_us(ts_all, b1_arr, a1_arr, mid_arr, fill_ts + SECOND);
+            let (_, _, mid_5s) = quote_at_us(ts_all, b1_arr, a1_arr, mid_arr, fill_ts + 5 * SECOND);
+
+            if mid_ex > 0.0 {
+                let exit_px = if s_dir > 0.0 { b1_ex } else { a1_ex };
+                if exit_px > 0.0 {
+                    let gross = ((exit_px - limit_px) / limit_px) * 10_000.0 * s_dir;
+                    sum_maker_mid += ((mid_ex - limit_px) / limit_px) * 10_000.0 * s_dir;
+                    sum_maker_gross += gross;
+                    cnt_maker_ret += 1;
+                    sum_hybrid_after += gross - rt_cost;
+                    cnt_hybrid += 1;
+                }
+            }
+            if mid_1s > 0.0 {
+                sum_adv1 += ((mid_1s - limit_px) / limit_px) * 10_000.0 * s_dir;
+                cnt_adv1 += 1;
+            }
+            if mid_5s > 0.0 {
+                sum_adv5 += ((mid_5s - limit_px) / limit_px) * 10_000.0 * s_dir;
+                cnt_adv5 += 1;
+            }
+        } else if cfg.chase_on_timeout != 0 {
+            // Maker-to-Taker Hybrid Chase after cancel arrives at exchange
+            let (b1_c, a1_c, _) = quote_at_us(ts_all, b1_arr, a1_arr, mid_arr, t_cancel_done);
+            let entry_px = if s_dir > 0.0 { a1_c } else { b1_c };
+            let (b1_ex, a1_ex, _) = quote_at_us(ts_all, b1_arr, a1_arr, mid_arr, t_cancel_done + hor_us);
+            let exit_px = if s_dir > 0.0 { b1_ex } else { a1_ex };
+            if entry_px > 0.0 && exit_px > 0.0 {
+                out.filled_chase += 1;
+                let gross = ((exit_px - entry_px) / entry_px) * 10_000.0 * s_dir;
+                sum_hybrid_after += gross - rt_cost;
+                cnt_hybrid += 1;
+            } else {
+                out.unfilled += 1;
+            }
+        } else {
+            out.unfilled += 1;
+        }
+    }
+
+    let tot_maker_fills = out.filled_passive + out.filled_cancel_race;
+    if tot_maker_fills > 0 {
+        out.avg_wait_ms = sum_wait_ms / (tot_maker_fills as f64);
+    }
+    if cnt_q_ahead > 0 {
+        out.avg_queue_ahead = sum_q_ahead / (cnt_q_ahead as f64);
+    }
+    if cnt_maker_ret > 0 {
+        out.maker_mid_bps = sum_maker_mid / (cnt_maker_ret as f64);
+        out.maker_gross_bps = sum_maker_gross / (cnt_maker_ret as f64);
+        out.maker_after_fee_bps = out.maker_gross_bps - rt_cost;
+    }
+    if cnt_hybrid > 0 {
+        out.hybrid_after_fee_bps = sum_hybrid_after / (cnt_hybrid as f64);
+    }
+    if cnt_adv1 > 0 {
+        out.adverse_sel_1s_bps = sum_adv1 / (cnt_adv1 as f64);
+    }
+    if cnt_adv5 > 0 {
+        out.adverse_sel_5s_bps = sum_adv5 / (cnt_adv5 as f64);
+    }
+    *out_ptr = out;
+}
+
+// =========================================================================
+// LOBSTER NASDAQ TotalView-ITCH Native L3 Normalizer
+// Enforces exact ob0 opening attribution, strict no-cross sweep, and
+// Top-K truncation boundary pruning without polluting real cancel metrics.
+// =========================================================================
+
+pub struct LobsterNormResult {
+    ts_us: Vec<i64>,
+    raw_kind: Vec<u8>,
+    primary_id: Vec<i64>,
+    secondary_id: Vec<i64>,
+    side: Vec<i8>,
+    tick: Vec<i32>,
+    qty: Vec<i64>,
+    ord_type: Vec<u8>,
+    n_seed: usize,
+    n_pruned: usize,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ta_normalize_lobster(
+    n_ob: usize,
+    ob_sides: *const i8,
+    ob_ticks: *const i32,
+    ob_qtys: *const i64,
+    n_msg: usize,
+    m_ts: *const i64,
+    m_type: *const i32,
+    m_oid: *const i64,
+    m_sz: *const i64,
+    m_tick: *const i32,
+    m_dir: *const i8,
+    max_keep_levels: usize,
+) -> *mut LobsterNormResult {
+    let ob_s = if n_ob > 0 { slice::from_raw_parts(ob_sides, n_ob) } else { &[] };
+    let ob_t = if n_ob > 0 { slice::from_raw_parts(ob_ticks, n_ob) } else { &[] };
+    let ob_q = if n_ob > 0 { slice::from_raw_parts(ob_qtys, n_ob) } else { &[] };
+
+    let ts = if n_msg > 0 { slice::from_raw_parts(m_ts, n_msg) } else { &[] };
+    let et = if n_msg > 0 { slice::from_raw_parts(m_type, n_msg) } else { &[] };
+    let oid = if n_msg > 0 { slice::from_raw_parts(m_oid, n_msg) } else { &[] };
+    let sz = if n_msg > 0 { slice::from_raw_parts(m_sz, n_msg) } else { &[] };
+    let tk = if n_msg > 0 { slice::from_raw_parts(m_tick, n_msg) } else { &[] };
+    let dr = if n_msg > 0 { slice::from_raw_parts(m_dir, n_msg) } else { &[] };
+
+    let mut res = Box::new(LobsterNormResult {
+        ts_us: Vec::with_capacity(n_msg + n_ob + 4096),
+        raw_kind: Vec::with_capacity(n_msg + n_ob + 4096),
+        primary_id: Vec::with_capacity(n_msg + n_ob + 4096),
+        secondary_id: Vec::with_capacity(n_msg + n_ob + 4096),
+        side: Vec::with_capacity(n_msg + n_ob + 4096),
+        tick: Vec::with_capacity(n_msg + n_ob + 4096),
+        qty: Vec::with_capacity(n_msg + n_ob + 4096),
+        ord_type: Vec::with_capacity(n_msg + n_ob + 4096),
+        n_seed: 0,
+        n_pruned: 0,
+    });
+
+    macro_rules! push_ev {
+        ($t:expr, $kd:expr, $pid:expr, $sid:expr, $sd:expr, $p:expr, $q:expr, $ot:expr) => {
+            res.ts_us.push($t);
+            res.raw_kind.push($kd);
+            res.primary_id.push($pid);
+            res.secondary_id.push($sid);
+            res.side.push($sd);
+            res.tick.push($p);
+            res.qty.push($q);
+            res.ord_type.push($ot);
+        };
+    }
+
+    let mut opening_map: HashMap<(i8, i32), i64> = HashMap::new();
+    for i in 0..n_ob {
+        if ob_q[i] > 0 && ob_t[i] > 0 {
+            *opening_map.entry((ob_s[i], ob_t[i])).or_insert(0) += ob_q[i];
+        }
+    }
+
+    let mut first_seen: HashMap<i64, (usize, i32, i8, i32)> = HashMap::with_capacity(n_msg / 2);
+    let mut reduce_sum: HashMap<i64, i64> = HashMap::new();
+    for i in 0..n_msg {
+        let o = oid[i];
+        if o <= 0 {
+            continue;
+        }
+        let t_i = et[i];
+        if (1..=4).contains(&t_i) {
+            first_seen.entry(o).or_insert((i, t_i, dr[i], tk[i]));
+            if (2..=4).contains(&t_i) {
+                *reduce_sum.entry(o).or_insert(0) += sz[i];
+            }
+        }
+    }
+
+    let mut pre_cands: Vec<(usize, i64, i8, i32, i64)> = Vec::new();
+    for (o, (idx0, t0, sd0, tk0)) in first_seen.into_iter() {
+        if (2..=4).contains(&t0) && opening_map.contains_key(&(sd0, tk0)) {
+            if let Some(&q_sum) = reduce_sum.get(&o) {
+                if q_sum > 0 {
+                    pre_cands.push((idx0, o, sd0, tk0, q_sum));
+                }
+            }
+        }
+    }
+    pre_cands.sort_unstable_by_key(|x| x.0);
+
+    let mut bids: BTreeMap<i32, Vec<i64>> = BTreeMap::new();
+    let mut asks: BTreeMap<i32, Vec<i64>> = BTreeMap::new();
+    let mut live: HashMap<i64, (i8, i32, i64)> = HashMap::with_capacity(8192);
+
+    let mut rem_open = opening_map.clone();
+    for (_, o, sd0, tk0, q_sum) in pre_cands {
+        if let Some(avail) = rem_open.get_mut(&(sd0, tk0)) {
+            if *avail > 0 {
+                let take = q_sum.min(*avail);
+                *avail -= take;
+                push_ev!(0, KIND_ADD, o, 0, sd0, tk0, take, ORD_SYNTH_PRUNE);
+                live.insert(o, (sd0, tk0, take));
+                let tree = if sd0 == BID { &mut bids } else { &mut asks };
+                tree.entry(tk0).or_default().push(o);
+                res.n_seed += 1;
+            }
+        }
+    }
+
+    let mut synth_oid: i64 = 900_000_001;
+    let mut open_keys: Vec<(i8, i32, i64)> = rem_open
+        .into_iter()
+        .filter(|&(_, q)| q > 0)
+        .map(|((s, p), q)| (s, p, q))
+        .collect();
+    open_keys.sort_unstable_by_key(|&(s, p, _)| (s, p));
+    for (sd0, tk0, rem_q) in open_keys {
+        let o = synth_oid;
+        synth_oid += 1;
+        push_ev!(0, KIND_ADD, o, 0, sd0, tk0, rem_q, ORD_SYNTH_PRUNE);
+        live.insert(o, (sd0, tk0, rem_q));
+        let tree = if sd0 == BID { &mut bids } else { &mut asks };
+        tree.entry(tk0).or_default().push(o);
+        res.n_seed += 1;
+    }
+
+    macro_rules! evict_level {
+        ($t_now:expr, $ev_sd:expr, $ev_tk:expr, $oids_vec:expr) => {
+            for s_oid in $oids_vec {
+                if let Some((_, _, sq)) = live.remove(&s_oid) {
+                    if sq > 0 {
+                        push_ev!($t_now, KIND_CANCEL, s_oid, 0, $ev_sd, $ev_tk, sq, ORD_SYNTH_PRUNE);
+                        res.n_pruned += 1;
+                    }
+                }
+            }
+        };
+    }
+
+    macro_rules! sweep_crossed {
+        ($t_now:expr, $cur_sd:expr, $cur_tk:expr) => {
+            if $cur_sd == BID {
+                let to_pop: Vec<i32> = asks.range(..=$cur_tk).map(|(&p, _)| p).collect();
+                for p in to_pop {
+                    if let Some(v) = asks.remove(&p) {
+                        evict_level!($t_now, ASK, p, v);
+                    }
+                }
+            } else if $cur_sd == ASK {
+                let to_pop: Vec<i32> = bids.range($cur_tk..).map(|(&p, _)| p).collect();
+                for p in to_pop {
+                    if let Some(v) = bids.remove(&p) {
+                        evict_level!($t_now, BID, p, v);
+                    }
+                }
+            }
+        };
+    }
+
+    macro_rules! reduce_synth_at {
+        ($sd:expr, $p:expr, $dq:expr) => {{
+            let tree = if $sd == BID { &mut bids } else { &mut asks };
+            let mut hit_oid: i64 = 0;
+            let mut hit_act: i64 = 0;
+            if let Some(vec_oids) = tree.get_mut(&$p) {
+                for &cand in vec_oids.iter() {
+                    if cand >= 900_000_000 {
+                        if let Some(ent) = live.get_mut(&cand) {
+                            if ent.2 > 0 {
+                                let act = $dq.min(ent.2);
+                                ent.2 -= act;
+                                hit_oid = cand;
+                                hit_act = act;
+                                if ent.2 <= 0 {
+                                    live.remove(&cand);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                if hit_oid > 0 && !live.contains_key(&hit_oid) {
+                    vec_oids.retain(|&x| x != hit_oid);
+                    if vec_oids.is_empty() {
+                        tree.remove(&$p);
+                    }
+                }
+            }
+            (hit_oid, hit_act)
+        }};
+    }
+
+    for i in 0..n_msg {
+        let t_now = ts[i];
+        let t_i = et[i];
+        let o = oid[i];
+        let q = sz[i];
+        let p = tk[i];
+        let sd = dr[i];
+        if q <= 0 || p <= 0 {
+            continue;
+        }
+
+        if t_i == 1 {
+            sweep_crossed!(t_now, sd, p);
+            push_ev!(t_now, KIND_ADD, o, 0, sd, p, q, ORD_LIMIT);
+            live.insert(o, (sd, p, q));
+            let tree = if sd == BID { &mut bids } else { &mut asks };
+            tree.entry(p).or_default().push(o);
+
+            if max_keep_levels > 0 && tree.len() > max_keep_levels {
+                let excess = tree.len() - max_keep_levels;
+                let evict_keys: Vec<i32> = if sd == BID {
+                    tree.keys().take(excess).copied().collect()
+                } else {
+                    tree.keys().rev().take(excess).copied().collect()
+                };
+                for ep in evict_keys {
+                    if let Some(v) = tree.remove(&ep) {
+                        evict_level!(t_now, sd, ep, v);
+                    }
+                }
+            }
+        } else if t_i == 2 || t_i == 3 {
+            sweep_crossed!(t_now, sd, p);
+            if let Some(ent) = live.get_mut(&o) {
+                let act = q.min(ent.2);
+                let e_sd = ent.0;
+                let e_p = ent.1;
+                ent.2 -= act;
+                let dead = ent.2 <= 0;
+                if dead {
+                    live.remove(&o);
+                    let tree = if e_sd == BID { &mut bids } else { &mut asks };
+                    if let Some(v) = tree.get_mut(&e_p) {
+                        v.retain(|&x| x != o);
+                        if v.is_empty() {
+                            tree.remove(&e_p);
+                        }
+                    }
+                }
+                if act > 0 {
+                    push_ev!(t_now, KIND_CANCEL, o, 0, e_sd, e_p, act, ORD_LIMIT);
+                }
+            } else {
+                let (soid, sact) = reduce_synth_at!(sd, p, q);
+                if soid > 0 && sact > 0 {
+                    push_ev!(t_now, KIND_CANCEL, soid, 0, sd, p, sact, ORD_LIMIT);
+                }
+            }
+        } else if t_i == 4 {
+            sweep_crossed!(t_now, sd, p);
+            let agg = -sd;
+            if let Some(ent) = live.get_mut(&o) {
+                let act = q.min(ent.2);
+                let e_sd = ent.0;
+                let e_p = ent.1;
+                ent.2 -= act;
+                if ent.2 <= 0 {
+                    live.remove(&o);
+                    let tree = if e_sd == BID { &mut bids } else { &mut asks };
+                    if let Some(v) = tree.get_mut(&e_p) {
+                        v.retain(|&x| x != o);
+                        if v.is_empty() {
+                            tree.remove(&e_p);
+                        }
+                    }
+                }
+                let (b_id, s_id) = if e_sd == BID { (o, 0) } else { (0, o) };
+                push_ev!(t_now, KIND_FILL, b_id, s_id, agg, p, q, ORD_LIMIT);
+            } else {
+                let (soid, _) = reduce_synth_at!(sd, p, q);
+                let (b_id, s_id) = if soid > 0 {
+                    if sd == BID { (soid, 0) } else { (0, soid) }
+                } else {
+                    (0, 0)
+                };
+                push_ev!(t_now, KIND_FILL, b_id, s_id, agg, p, q, ORD_LIMIT);
+            }
+        } else if t_i == 5 {
+            push_ev!(t_now, KIND_FILL, 0, 0, -sd, p, q, ORD_LIMIT);
+        }
+    }
+
+    Box::into_raw(res)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ta_lobster_norm_meta(
+    ptr: *const LobsterNormResult,
+    out_len: *mut usize,
+    out_seed: *mut usize,
+    out_pruned: *mut usize,
+) {
+    let r = &*ptr;
+    *out_len = r.ts_us.len();
+    *out_seed = r.n_seed;
+    *out_pruned = r.n_pruned;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ta_lobster_norm_copy(
+    ptr: *const LobsterNormResult,
+    ts_us: *mut i64,
+    raw_kind: *mut u8,
+    primary_id: *mut i64,
+    secondary_id: *mut i64,
+    side: *mut i8,
+    tick: *mut i32,
+    qty: *mut i64,
+    ord_type: *mut u8,
+) {
+    let r = &*ptr;
+    let n = r.ts_us.len();
+    if n > 0 {
+        std::ptr::copy_nonoverlapping(r.ts_us.as_ptr(), ts_us, n);
+        std::ptr::copy_nonoverlapping(r.raw_kind.as_ptr(), raw_kind, n);
+        std::ptr::copy_nonoverlapping(r.primary_id.as_ptr(), primary_id, n);
+        std::ptr::copy_nonoverlapping(r.secondary_id.as_ptr(), secondary_id, n);
+        std::ptr::copy_nonoverlapping(r.side.as_ptr(), side, n);
+        std::ptr::copy_nonoverlapping(r.tick.as_ptr(), tick, n);
+        std::ptr::copy_nonoverlapping(r.qty.as_ptr(), qty, n);
+        std::ptr::copy_nonoverlapping(r.ord_type.as_ptr(), ord_type, n);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ta_lobster_norm_free(ptr: *mut LobsterNormResult) {
+    if !ptr.is_null() {
+        drop(Box::from_raw(ptr));
+    }
 }

@@ -2,6 +2,7 @@ import type {
   ExecutionFill,
   FrameMarker,
   FramePayload,
+  MarketCalendarInfo,
   OrderLifecyclePayload,
   PriceStripPayload,
   SessionSummary,
@@ -39,9 +40,33 @@ const HALF_SESSION_US = 8100 * 1_000_000
 const FULL_DAY_US = 15300 * 1_000_000
 const FONT_MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
 
-export function formatSessionUs(us: number, decimals = 0, closing = false): string {
-  const t = Math.max(0, Math.min(15305 * 1_000_000, Math.round(us)))
-  const offset = t < HALF_SESSION_US || (t === HALF_SESSION_US && closing) ? 33300 : 38700
+export const DEFAULT_CN_CALENDAR: MarketCalendarInfo = {
+  id: 'CN_ASHARE',
+  currency: '¥',
+  tz: 'CST',
+  continuousStartUs: 900 * 1_000_000,
+  closeAuctionStartUs: 15120 * 1_000_000,
+  tradingEndUs: 15300 * 1_000_000,
+  dayBufferEndS: 15305,
+  lunchFoldUs: HALF_SESSION_US,
+  morningWallOffsetS: 33300,
+  afternoonWallOffsetS: 38700,
+  hasPriceLimits: true,
+}
+
+export function formatSessionUs(
+  us: number,
+  decimals = 0,
+  closing = false,
+  calendar?: MarketCalendarInfo | null,
+): string {
+  const cal = calendar ?? DEFAULT_CN_CALENDAR
+  const maxU = cal.dayBufferEndS * 1_000_000
+  const t = Math.max(0, Math.min(maxU, Math.round(us)))
+  let offset = cal.morningWallOffsetS
+  if (cal.lunchFoldUs > 0) {
+    offset = t < cal.lunchFoldUs || (t === cal.lunchFoldUs && closing) ? cal.morningWallOffsetS : cal.afternoonWallOffsetS
+  }
   const sec = Math.floor(t / 1_000_000) + offset
   const rem = t % 1_000_000
   const hh = String(Math.floor(sec / 3600)).padStart(2, '0')
@@ -286,14 +311,20 @@ export class WorkbenchCanvas {
     if (!Number.isFinite(minP)) return
     const spanP = Math.max(0.01, maxP - minP)
 
-    // Pre-open call auction shading (09:15 - 09:30)
-    const contX = (900 / 15300) * w
-    ctx.fillStyle = 'rgba(245, 158, 11, 0.08)'
-    ctx.fillRect(0, 0, contX, h)
+    const cal = summary.calendar ?? DEFAULT_CN_CALENDAR
+    const totalUs = Math.max(1, cal.tradingEndUs)
+
+    // Pre-open call auction shading (only for markets with opening auction like A-share)
+    if (cal.continuousStartUs > 0) {
+      const contX = (cal.continuousStartUs / totalUs) * w
+      ctx.fillStyle = 'rgba(245, 158, 11, 0.08)'
+      ctx.fillRect(0, 0, contX, h)
+    }
 
     // Far-depth pull vertical highlights on overview
+    const farThresh = cal.id === 'US_NASDAQ' ? 1200 : 3000
     for (let i = 0; i < far.length; i++) {
-      if (far[i] > 3000) {
+      if (far[i] > farThresh) {
         const x = (i / Math.max(1, far.length - 1)) * w
         ctx.fillStyle = 'rgba(239, 68, 68, 0.45)'
         ctx.fillRect(x - 1, 0, 2.5, h)
@@ -318,15 +349,17 @@ export class WorkbenchCanvas {
     ctx.fillStyle = 'rgba(59, 130, 246, 0.16)'
     ctx.fill()
 
-    // Lunch break divider (11:30 / 13:00 at 8100 / 15300)
-    const noonX = (8100 / 15300) * w
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)'
-    ctx.setLineDash([2, 3])
-    ctx.beginPath()
-    ctx.moveTo(noonX, 0)
-    ctx.lineTo(noonX, h)
-    ctx.stroke()
-    ctx.setLineDash([])
+    // Lunch break divider (only for folded-lunch markets like A-share)
+    if (cal.lunchFoldUs > 0) {
+      const noonX = (cal.lunchFoldUs / totalUs) * w
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)'
+      ctx.setLineDash([2, 3])
+      ctx.beginPath()
+      ctx.moveTo(noonX, 0)
+      ctx.lineTo(noonX, h)
+      ctx.stroke()
+      ctx.setLineDash([])
+    }
   }
 
   private schedule(gl: boolean, data: boolean, hover: boolean): void {
@@ -461,9 +494,10 @@ export class WorkbenchCanvas {
       ctx.stroke()
     }
 
-    // 1b. A-share Limit-Up (涨停) & Limit-Down (跌停) horizontal reference lines
+    // 1b. Limit-Up (涨停) & Limit-Down (跌停) horizontal reference lines (when market has price limits)
+    const cal = f.calendar ?? DEFAULT_CN_CALENDAR
     const { limitUp, limitDown } = f.priceBounds
-    if (limitUp && limitUp >= low && limitUp <= high) {
+    if (cal.hasPriceLimits && limitUp && limitUp >= low && limitUp <= high) {
       const ly = Math.round(yOf(limitUp)) + 0.5
       ctx.save()
       ctx.strokeStyle = 'rgba(255, 98, 122, 0.85)'
@@ -483,7 +517,7 @@ export class WorkbenchCanvas {
       ctx.fillText(`涨停 ${limitUp.toFixed(2)}`, plot.left + 10, ly + 10.5)
       ctx.restore()
     }
-    if (limitDown && limitDown >= low && limitDown <= high) {
+    if (cal.hasPriceLimits && limitDown && limitDown >= low && limitDown <= high) {
       const ly = Math.round(yOf(limitDown)) + 0.5
       ctx.save()
       ctx.strokeStyle = 'rgba(38, 212, 174, 0.85)'
@@ -504,9 +538,9 @@ export class WorkbenchCanvas {
       ctx.restore()
     }
 
-    // Lunch break divider when in physical clock
-    if (f.clock === 'physical' && start < HALF_SESSION_US && end > HALF_SESSION_US) {
-      const nx = Math.round(xOf(HALF_SESSION_US)) + 0.5
+    // Lunch break divider when in physical clock & market has lunch break
+    if (f.clock === 'physical' && cal.lunchFoldUs > 0 && start < cal.lunchFoldUs && end > cal.lunchFoldUs) {
+      const nx = Math.round(xOf(cal.lunchFoldUs)) + 0.5
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.42)'
       ctx.setLineDash([4, 4])
       ctx.beginPath()
@@ -758,15 +792,19 @@ export class WorkbenchCanvas {
     ctx.fillText('<买10', plot.left + plot.width + 6, botBandY + bandH / 2)
 
     const colW = Math.max(2.5, plot.width / Math.max(1, nCols))
+    const isUs = cal.id === 'US_NASDAQ'
+    const farHigh = isUs ? 1000 : 4000
+    const farLow = isUs ? 100 : 200
+    const farScale = isUs ? 3500 : 12000
     for (let i = 0; i < nCols; i++) {
       const fAsk = cols.farCancelAsk[i]
       const fBid = cols.farCancelBid[i]
       const x = xOf(cols.starts[i])
       const bw = Math.max(2.5, xOf(cols.ends[i]) - x)
-      const dualSync = fAsk >= 4000 && fBid >= 4000
-      if (fAsk > 200) {
-        const hr = Math.min(1, Math.sqrt(fAsk / 12000))
-        ctx.fillStyle = fAsk >= 4000 ? 'rgba(239, 68, 68, 0.92)' : 'rgba(251, 146, 60, 0.78)'
+      const dualSync = fAsk >= farHigh && fBid >= farHigh
+      if (fAsk > farLow) {
+        const hr = Math.min(1, Math.sqrt(fAsk / farScale))
+        ctx.fillStyle = fAsk >= farHigh ? 'rgba(239, 68, 68, 0.92)' : 'rgba(251, 146, 60, 0.78)'
         ctx.fillRect(x, topBandY + bandH - bandH * hr, Math.min(12, Math.max(bw, colW)), bandH * hr)
         if (dualSync) {
           ctx.strokeStyle = '#fde68a'
@@ -774,9 +812,9 @@ export class WorkbenchCanvas {
           ctx.strokeRect(x, topBandY + 1, Math.min(12, Math.max(bw, colW)), bandH - 2)
         }
       }
-      if (fBid > 200) {
-        const hr = Math.min(1, Math.sqrt(fBid / 12000))
-        ctx.fillStyle = fBid >= 4000 ? 'rgba(239, 68, 68, 0.92)' : 'rgba(251, 146, 60, 0.78)'
+      if (fBid > farLow) {
+        const hr = Math.min(1, Math.sqrt(fBid / farScale))
+        ctx.fillStyle = fBid >= farHigh ? 'rgba(239, 68, 68, 0.92)' : 'rgba(251, 146, 60, 0.78)'
         ctx.fillRect(x, botBandY, Math.min(12, Math.max(bw, colW)), bandH * hr)
         if (dualSync) {
           ctx.strokeStyle = '#fde68a'
@@ -809,17 +847,18 @@ export class WorkbenchCanvas {
     ctx.textAlign = 'center'
     ctx.textBaseline = 'top'
     const nTicks = Math.max(4, Math.min(8, Math.floor(plot.width / 110)))
+    const qtyUnit = cal.id === 'US_NASDAQ' ? '股' : '手'
     for (let t = 0; t <= nTicks; t++) {
       const coord = start + (t / nTicks) * span
       const x = plot.left + (t / nTicks) * plot.width
       let lbl = ''
       if (f.clock === 'physical') {
         const dec = span <= 10 * 1_000_000 ? 2 : 0
-        lbl = formatSessionUs(coord, dec, t === nTicks && coord === HALF_SESSION_US)
+        lbl = formatSessionUs(coord, dec, t === nTicks && cal.lunchFoldUs > 0 && coord === cal.lunchFoldUs, cal)
       } else if (f.clock === 'event') {
         lbl = `#${Math.round(coord).toLocaleString('en-US')}`
       } else {
-        lbl = `${Math.round(coord / 1000).toLocaleString('en-US')}k手`
+        lbl = `${Math.round(coord / 1000).toLocaleString('en-US')}k${qtyUnit}`
       }
       ctx.fillText(lbl, Math.max(plot.left + 32, Math.min(plot.left + plot.width - 32, x)), plot.top + plot.height + 25)
     }
@@ -865,6 +904,7 @@ export class WorkbenchCanvas {
       const yOf = (v: number) => topPad + plotH - ((v - minV) / vSpan) * (plotH - 8) - 4
 
       // Volume + cancel spike bars
+      const cancelSpikeMin = f.calendar?.id === 'US_NASDAQ' ? 800 : 2000
       for (let i = 0; i < nCols; i++) {
         const cx = xOf((cols.starts[i] + cols.ends[i]) * 0.5)
         const tv = cols.buyVol[i] + cols.sellVol[i]
@@ -873,7 +913,7 @@ export class WorkbenchCanvas {
           ctx.fillStyle = cols.buyVol[i] >= cols.sellVol[i] ? 'rgba(255, 98, 122, 0.36)' : 'rgba(38, 212, 174, 0.36)'
           ctx.fillRect(cx - barW / 2, topPad + plotH - bh, barW, bh)
         }
-        if (cols.cancelVol[i] > maxVol * 1.4 && cols.cancelVol[i] > 2000) {
+        if (cols.cancelVol[i] > maxVol * 1.4 && cols.cancelVol[i] > cancelSpikeMin) {
           ctx.fillStyle = 'rgba(239, 68, 68, 0.72)'
           ctx.fillRect(cx - Math.max(1.5, barW * 0.5), topPad + 2, Math.max(3, barW), plotH - 4)
         }
@@ -1102,23 +1142,37 @@ export class WorkbenchCanvas {
     sCtx.setLineDash([])
 
     // Trust-Contract Hover Tooltip disclosing real column compression & flow breakdown
+    const cal = f.calendar ?? DEFAULT_CN_CALENDAR
+    const cur = cal.currency
+    const unit = cal.id === 'US_NASDAQ' ? '股' : '手'
     const meta = f.columns.meta[col]
     const hit = this.markerAt(this.hoverX, this.hoverY)
     const rows: [string, string][] = []
     if (hit) {
       const kLabel = ['新增', '成交', '撤单'][hit.kind]
-      const agLabel = hit.kind === 1 ? (hit.aggressor > 0 ? '主买' : hit.aggressor < 0 ? '主卖' : '竞价') : hit.side > 0 ? '买盘' : '卖盘'
+      const agLabel =
+        hit.kind === 1
+          ? hit.orderId === 0
+            ? '隐藏冰山'
+            : hit.aggressor > 0
+              ? '主买'
+              : hit.aggressor < 0
+                ? '主卖'
+                : '竞价'
+          : hit.side > 0
+            ? '买盘'
+            : '卖盘'
       rows.push(
-        [`${agLabel} · ${kLabel}`, `#${hit.orderId}`],
-        ['价格 × 手数', `${hit.price.toFixed(2)} × ${hit.qty.toLocaleString('en-US')}`],
-        ['委托剩余', `${hit.left.toLocaleString('en-US')} 手`],
+        [`${agLabel} · ${kLabel}`, hit.orderId > 0 ? `#${hit.orderId}` : 'Hidden (Type 5)'],
+        ['价格 × 数量', `${cur}${hit.price.toFixed(2)} × ${hit.qty.toLocaleString('en-US')}${unit}`],
+        ['委托剩余', `${hit.left.toLocaleString('en-US')} ${unit}`],
       )
     } else {
       rows.push(
         ['区间事件', `${meta.events.toLocaleString('en-US')} 笔`],
-        ['M4 OHLC', `${f.columns.m4Open[col].toFixed(2)} / ${f.columns.m4High[col].toFixed(2)} / ${f.columns.m4Low[col].toFixed(2)} / ${f.columns.m4Close[col].toFixed(2)}`],
+        ['M4 OHLC', `${cur}${f.columns.m4Open[col].toFixed(2)} / ${f.columns.m4High[col].toFixed(2)} / ${f.columns.m4Low[col].toFixed(2)} / ${f.columns.m4Close[col].toFixed(2)}`],
         ['主买 / 主卖', `${Math.round(f.columns.buyVol[col]).toLocaleString('en-US')} / ${Math.round(f.columns.sellVol[col]).toLocaleString('en-US')}`],
-        ['撤单总量', `${Math.round(f.columns.cancelVol[col]).toLocaleString('en-US')} 手`],
+        ['撤单总量', `${Math.round(f.columns.cancelVol[col]).toLocaleString('en-US')} ${unit}`],
       )
       if (f.columns.farCancelAsk[col] > 0 || f.columns.farCancelBid[col] > 0) {
         rows.push([
@@ -1156,6 +1210,7 @@ export function drawOrderTrajectory(
   canvas: HTMLCanvasElement,
   lc: OrderLifecyclePayload,
   visibleRange?: { start: number; end: number },
+  calendar?: MarketCalendarInfo | null,
 ): void {
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
   const w = Math.max(320, canvas.clientWidth || 640)
@@ -1277,23 +1332,28 @@ export function drawOrderTrajectory(
   ctx.fillText(`${sidePrefix}1`, padL - 6, padT + 2)
   ctx.fillText(`${sidePrefix}${maxRank}`, padL - 6, padT + plotH - 2)
 
+  const unit = calendar?.id === 'US_NASDAQ' ? '股' : '手'
   ctx.fillStyle = '#38bdf8'
   ctx.textAlign = 'left'
-  ctx.fillText(`${Math.round(maxAhead).toLocaleString('en-US')}手`, padL + plotW + 6, padT + 2)
+  ctx.fillText(`${Math.round(maxAhead).toLocaleString('en-US')}${unit}`, padL + plotW + 6, padT + 2)
   ctx.fillText('队头 0', padL + plotW + 6, padT + plotH - 2)
 
   ctx.fillStyle = '#94a3b8'
   ctx.textAlign = 'left'
   ctx.textBaseline = 'top'
-  ctx.fillText(formatSessionUs(t0, 1), padL, padT + plotH + 5)
+  ctx.fillText(formatSessionUs(t0, 1, false, calendar), padL, padT + plotH + 5)
   ctx.textAlign = 'right'
-  ctx.fillText(formatSessionUs(t1, 1), padL + plotW, padT + plotH + 5)
+  ctx.fillText(formatSessionUs(t1, 1, false, calendar), padL + plotW, padT + plotH + 5)
 }
 
 /**
  * Draw v0.5 Single-Price Lossless Diverging Delta Strip (+ADD up / -FILL solid down / -CANCEL hollow down + Level Qty contour).
  */
-export function drawPriceDeltaStrip(canvas: HTMLCanvasElement, strip: PriceStripPayload): void {
+export function drawPriceDeltaStrip(
+  canvas: HTMLCanvasElement,
+  strip: PriceStripPayload,
+  calendar?: MarketCalendarInfo | null,
+): void {
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
   const w = Math.max(320, canvas.clientWidth || 640)
   const h = Math.max(100, canvas.clientHeight || 116)
@@ -1313,9 +1373,10 @@ export function drawPriceDeltaStrip(canvas: HTMLCanvasElement, strip: PriceStrip
   const yMid = padT + plotH * 0.52
 
   if (!strip.bars.length) {
+    const cur = calendar?.currency ?? '¥'
     ctx.fillStyle = '#94a3b8'
     ctx.font = `11px ${FONT_MONO}`
-    ctx.fillText(`视口内价位 ¥${strip.price.toFixed(2)} 无新增 / 成交 / 撤单变动`, padL, yMid)
+    ctx.fillText(`视口内价位 ${cur}${strip.price.toFixed(2)} 无新增 / 成交 / 撤单变动`, padL, yMid)
     return
   }
 

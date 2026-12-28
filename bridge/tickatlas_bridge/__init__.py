@@ -6,7 +6,7 @@ import json
 from typing import Any
 from urllib.request import Request, urlopen
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 
 def _http_json(url: str, payload: dict[str, Any] | None = None, method: str | None = None) -> Any:
@@ -38,13 +38,25 @@ class SessionHandle:
         direction: int = 1,
         focus_horizon: int = 30,
         latency_ms: int = 0,
+        fee_bps: float | None = None,
+        stamp_duty_bps: float | None = None,
+        max_wait_ms: int = 10_000,
+        cancel_latency_ms: int = 20,
+        chase_on_timeout: bool = False,
+        sim_qty: int = 100,
     ) -> dict[str, Any]:
+        is_us = self.summary.get("calendar", {}).get("id") == "US_NASDAQ"
+        eff_fee = (0.3 if is_us else 1.5) if fee_bps is None else fee_bps
+        eff_stamp = (0.0 if is_us else 5.0) if stamp_duty_bps is None else stamp_duty_bps
         return _http_json(
             f"{self.base_url}/api/sessions/{self.session_id}/alpha/eval",
             {
                 "code": code, "name": name, "grid": grid, "render": render,
                 "threshold": threshold, "signalMode": signal_mode, "direction": direction,
                 "focusHorizon": focus_horizon, "latencyMs": latency_ms,
+                "feeBps": eff_fee, "stampDutyBps": eff_stamp,
+                "maxWaitMs": max_wait_ms, "cancelLatencyMs": cancel_latency_ms,
+                "chaseOnTimeout": chase_on_timeout, "simQty": sim_qty,
             },
         )
 
@@ -85,10 +97,52 @@ class SessionHandle:
     def push_fills(self, fills: list[dict[str, Any]]) -> dict[str, Any]:
         return _http_json(f"{self.base_url}/api/sessions/{self.session_id}/fills/push", {"fills": fills})
 
-    def diagnose(self, factor_id: str, focus_horizon: int = 30, latency_ms: int = 0) -> dict[str, Any]:
+    def sensitivity_2d(
+        self,
+        code: str,
+        grid: str = "1s",
+        threshold: float = 2.0,
+        signal_mode: str = "upper",
+        direction: int = 1,
+        focus_horizon: int = 30,
+        latency_ms: int = 0,
+        fee_bps: float = 1.5,
+        stamp_duty_bps: float = 5.0,
+        chase_on_timeout: bool = False,
+    ) -> dict[str, Any]:
+        return _http_json(
+            f"{self.base_url}/api/sessions/{self.session_id}/alpha/sensitivity",
+            {
+                "code": code,
+                "grid": grid,
+                "threshold": threshold,
+                "signalMode": signal_mode,
+                "direction": direction,
+                "focusHorizon": focus_horizon,
+                "latencyMs": latency_ms,
+                "feeBps": fee_bps,
+                "stampDutyBps": stamp_duty_bps,
+                "chaseOnTimeout": chase_on_timeout,
+            },
+        )
+
+    def diagnose(
+        self,
+        factor_id: str,
+        focus_horizon: int = 30,
+        latency_ms: int = 0,
+        fee_bps: float = 1.5,
+        stamp_duty_bps: float = 5.0,
+        max_wait_ms: int = 10_000,
+        cancel_latency_ms: int = 20,
+        chase_on_timeout: bool = False,
+    ) -> dict[str, Any]:
         return _http_json(
             f"{self.base_url}/api/sessions/{self.session_id}/alpha/{factor_id}/diagnose"
             f"?focus_horizon={focus_horizon}&latency_ms={latency_ms}"
+            f"&fee_bps={fee_bps}&stamp_duty_bps={stamp_duty_bps}"
+            f"&max_wait_ms={max_wait_ms}&cancel_latency_ms={cancel_latency_ms}"
+            f"&chase_on_timeout={'true' if chase_on_timeout else 'false'}"
         )
 
 
@@ -105,6 +159,10 @@ class TickAtlasClient:
     def attach(self, session_id: str) -> SessionHandle:
         return SessionHandle(self.base_url, session_id, _http_json(f"{self.base_url}/api/sessions/{session_id}/summary"))
 
+    def load_lobster(self, symbol: str = "AAPL") -> SessionHandle:
+        s = _http_json(f"{self.base_url}/api/sessions/lobster", {"symbol": symbol})
+        return SessionHandle(self.base_url, s["sessionId"], s)
+
     def load_demo(self, exchange: str = "SZSE") -> SessionHandle:
         s = _http_json(f"{self.base_url}/api/sessions/demo", {"exchange": exchange})
         return SessionHandle(self.base_url, s["sessionId"], s)
@@ -118,6 +176,8 @@ class TickAtlasClient:
 
     def batch_eval(self, code: str, session_ids: list[str] | None = None, grid: str = "1s", **kw: Any) -> dict[str, Any]:
         return _http_json(f"{self.base_url}/api/alpha/batch", {"code": code, "sessionIds": session_ids, "grid": grid, **kw})
+
+    batch_alpha = batch_eval
 
     def push_live_ticks(self, symbol: str, events: list[dict[str, Any]], exchange: str = "SZSE") -> dict[str, Any]:
         return _http_json(f"{self.base_url}/api/live/ingest", {"symbol": symbol, "exchange": exchange, "events": events})

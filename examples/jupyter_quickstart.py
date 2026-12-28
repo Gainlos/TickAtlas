@@ -18,8 +18,8 @@ def main() -> None:
         handle = client.attach(sessions[0]["sessionId"])
         print("Attached to active session:", handle.session_id, sessions[0]["label"])
     else:
-        handle = client.load_demo("SZSE")
-        print("Loaded SZSE demo session:", handle.session_id)
+        handle = client.load_lobster("AAPL")
+        print("Loaded genuine NASDAQ L3 session (AAPL):", handle.session_id)
 
     # 1. Evaluate a custom causal Python/NumPy formula right on the bridge
     res = handle.eval_formula(
@@ -38,10 +38,19 @@ alpha = ofi_z - 0.6 * far_pull
     print("30s Focus Summary:", res["diagnostics"]["focusSummary"])
 
     # 2. Push simulated strategy execution fills for live slippage attribution on chart
-    fills = handle.push_fills([
-        {"time": "09:48:15", "side": "S", "price": 25.37, "qty": 500, "label": "Iceberg Fade"},
-        {"time": "13:13:02", "side": "S", "price": 25.32, "qty": 800, "label": "MM Pull Short"},
-    ])
+    is_us = handle.summary.get("calendar", {}).get("id") == "US_NASDAQ"
+    ref_px = handle.summary.get("stats", {}).get("open", 585.5 if is_us else 25.37)
+    fills = handle.push_fills(
+        [
+            {"time": "10:15:30", "side": "B", "price": round(ref_px, 2), "qty": 100, "label": "Entry#1"},
+            {"time": "13:13:02", "side": "S", "price": round(ref_px - 0.15, 2), "qty": 100, "label": "Exit#1"},
+        ]
+        if is_us
+        else [
+            {"time": "09:48:15", "side": "S", "price": round(ref_px, 2), "qty": 500, "label": "Iceberg Fade"},
+            {"time": "13:13:02", "side": "S", "price": round(ref_px - 0.05, 2), "qty": 800, "label": "MM Pull Short"},
+        ]
+    )
     print("Pushed fills:", fills["count"])
 
 

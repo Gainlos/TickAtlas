@@ -8,12 +8,15 @@ import type {
   ClockMode,
   DiagnosticsPayload,
   EventsPagePayload,
+  ExecConfig,
   FactorComparePayload,
   FactorMeta,
   FramePayload,
   LiveMonitorPayload,
+  LobsterDatasetEntry,
   OrderLifecyclePayload,
   PriceStripPayload,
+  Sensitivity2DPayload,
   SessionSummary,
   TapeFilter,
 } from './types.ts'
@@ -35,7 +38,13 @@ async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export class BridgeClient {
   private ws: WebSocket | null = null
+  private wsPing = 0
+  private wsRetry = 0
+  private wsActiveSid: string | null = null
   private liveWs: WebSocket | null = null
+  private livePing = 0
+  private liveRetry = 0
+  private liveActive = false
 
   async health(): Promise<{ ok: boolean; version: string; engine: string; rustAccelerated: boolean; sessions: number }> {
     return reqJson('/api/health')
@@ -45,6 +54,18 @@ export class BridgeClient {
     sessions: { sessionId: string; label: string; symbol: string; exchange: string; events: number; factors: number; fromCache?: boolean }[]
   }> {
     return reqJson('/api/sessions')
+  }
+
+  async listLobsterDatasets(): Promise<{ datasets: LobsterDatasetEntry[] }> {
+    return reqJson('/api/datasets/lobster')
+  }
+
+  async loadLobster(symbol: string): Promise<SessionSummary> {
+    return reqJson('/api/sessions/lobster', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol }),
+    })
   }
 
   async loadDemo(exchange: 'SZSE' | 'SSE', density: 'standard' | 'compact' = 'standard'): Promise<SessionSummary> {
@@ -183,9 +204,39 @@ export class BridgeClient {
       direction: number
       focusHorizon: number
       latencyMs: number
+      feeBps?: number
+      stampDutyBps?: number
+      maxWaitMs?: number
+      cancelLatencyMs?: number
+      chaseOnTimeout?: boolean
+      simQty?: number
     },
   ): Promise<FactorMeta> {
     return reqJson(`/api/sessions/${sid}/alpha/eval`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    })
+  }
+
+  async sensitivity2d(
+    sid: string,
+    req: {
+      code: string
+      grid: AlphaGrid
+      threshold: number
+      signalMode: 'upper' | 'symmetric'
+      direction: number
+      focusHorizon: number
+      latencyMs: number
+      feeBps?: number
+      stampDutyBps?: number
+      maxWaitMs?: number
+      cancelLatencyMs?: number
+      chaseOnTimeout?: boolean
+    },
+  ): Promise<Sensitivity2DPayload> {
+    return reqJson(`/api/sessions/${sid}/alpha/sensitivity`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(req),
@@ -264,9 +315,18 @@ export class BridgeClient {
     focusHorizon: number,
     latencyMs: number,
     direction?: number,
+    exec?: ExecConfig,
   ): Promise<DiagnosticsPayload> {
     const q = new URLSearchParams({ focus_horizon: String(focusHorizon), latency_ms: String(latencyMs) })
     if (direction !== undefined) q.set('direction', String(direction))
+    if (exec) {
+      q.set('fee_bps', String(exec.feeBps))
+      q.set('stamp_duty_bps', String(exec.stampDutyBps))
+      q.set('max_wait_ms', String(exec.maxWaitMs))
+      q.set('cancel_latency_ms', String(exec.cancelLatencyMs))
+      q.set('chase_on_timeout', String(exec.chaseOnTimeout))
+      if (exec.simQty) q.set('sim_qty', String(exec.simQty))
+    }
     return reqJson(`/api/sessions/${sid}/alpha/${factorId}/diagnose?${q}`)
   }
 
@@ -296,35 +356,83 @@ export class BridgeClient {
   }
 
   subscribe(sid: string, onMessage: (msg: Record<string, unknown>) => void): void {
-    this.ws?.close()
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const ws = new WebSocket(`${proto}//${location.host}/ws/${sid}`)
-    this.ws = ws
-    ws.onmessage = (ev) => {
-      try {
-        onMessage(JSON.parse(String(ev.data)) as Record<string, unknown>)
-      } catch {
-        /* ignore */
+    this.wsActiveSid = sid
+    clearInterval(this.wsPing)
+    clearTimeout(this.wsRetry)
+    if (this.ws) {
+      this.ws.onclose = null
+      this.ws.close()
+      this.ws = null
+    }
+    const connect = () => {
+      if (this.wsActiveSid !== sid) return
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+      const ws = new WebSocket(`${proto}//${location.host}/ws/${sid}`)
+      this.ws = ws
+      ws.onopen = () => {
+        clearInterval(this.wsPing)
+        this.wsPing = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) ws.send('ping')
+        }, 25_000)
+      }
+      ws.onmessage = (ev) => {
+        if (ev.data === 'pong') return
+        try {
+          onMessage(JSON.parse(String(ev.data)) as Record<string, unknown>)
+        } catch {
+          /* ignore */
+        }
+      }
+      ws.onclose = () => {
+        clearInterval(this.wsPing)
+        if (this.wsActiveSid === sid) {
+          this.wsRetry = window.setTimeout(connect, 2_000)
+        }
       }
     }
+    connect()
   }
 
   subscribeLive(onTick: (data: LiveMonitorPayload) => void): void {
-    this.liveWs?.close()
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const ws = new WebSocket(`${proto}//${location.host}/ws/live`)
-    this.liveWs = ws
-    ws.onmessage = (ev) => {
-      try {
-        onTick(JSON.parse(String(ev.data)) as LiveMonitorPayload)
-      } catch {
-        /* ignore */
+    this.unsubscribeLive()
+    this.liveActive = true
+    const connect = () => {
+      if (!this.liveActive) return
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+      const ws = new WebSocket(`${proto}//${location.host}/ws/live`)
+      this.liveWs = ws
+      ws.onopen = () => {
+        clearInterval(this.livePing)
+        this.livePing = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) ws.send('ping')
+        }, 25_000)
+      }
+      ws.onmessage = (ev) => {
+        if (ev.data === 'pong') return
+        try {
+          onTick(JSON.parse(String(ev.data)) as LiveMonitorPayload)
+        } catch {
+          /* ignore */
+        }
+      }
+      ws.onclose = () => {
+        clearInterval(this.livePing)
+        if (this.liveActive) {
+          this.liveRetry = window.setTimeout(connect, 1_500)
+        }
       }
     }
+    connect()
   }
 
   unsubscribeLive(): void {
-    this.liveWs?.close()
-    this.liveWs = null
+    this.liveActive = false
+    clearInterval(this.livePing)
+    clearTimeout(this.liveRetry)
+    if (this.liveWs) {
+      this.liveWs.onclose = null
+      this.liveWs.close()
+      this.liveWs = null
+    }
   }
 }

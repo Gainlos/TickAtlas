@@ -93,7 +93,7 @@ def synth_million_stream(n: int = 1_000_000) -> RawMergedStream:
 
 
 def main() -> None:
-    print(f"TickAtlas v0.6 Benchmark | Python {platform.python_version()} | {platform.machine()} | Rust Core: {is_rust_available()}")
+    print(f"TickAtlas v0.7 Benchmark | Python {platform.python_version()} | {platform.machine()} | Rust Core: {is_rust_available()}")
     n = 1_000_000
     t0 = time.perf_counter()
     stream = synth_million_stream(n)
@@ -131,7 +131,7 @@ def main() -> None:
         tape,
         "alpha = ops.rolling_sum(cols.ofi_1, 10) / (cols.ask1_qty + cols.bid1_qty + 1.0)",
         grid="100ms",
-        threshold=1.5,
+        threshold=0.05,
         signal_mode="symmetric",
         direction=1,
     )
@@ -147,11 +147,13 @@ def main() -> None:
         bar_sec_approx=res["bar_sec_approx"],
         focus_horizon=30,
         latency_ms=20,
+        chase_on_timeout=True,
     )
     t_diag = (time.perf_counter() - d0) * 1000
+    mk = diag["maker"]
     print(
         f"[5] 100ms Alpha ({len(res['values']):,} bars) eval+causality={t_alpha:.1f} ms | "
-        f"diagnostics+MakerSim={t_diag:.1f} ms (filled={diag['maker']['filledCount']}/{diag['maker']['simulatedSignals']})"
+        f"diagnostics+RustMakerV2={t_diag:.1f} ms (passive={mk['filledPassive']}, race={mk['filledCancelRace']}, chase={mk['filledChase']}, sims={mk['simulatedSignals']})"
     )
 
     with tempfile.TemporaryDirectory() as td:
@@ -165,7 +167,7 @@ def main() -> None:
         loaded = load_tape_cache(Path(td), key)
         t_load = (time.perf_counter() - c1) * 1000
         assert loaded is not None and loaded.n == n
-        print(f"[6] NPZ+Parquet cache save={t_save:.1f} ms | warm reload={t_load:.1f} ms")
+        print(f"[6] mmap_npy_v1+Parquet cache save={t_save:.1f} ms | warm reload={t_load:.1f} ms")
 
 
 if __name__ == "__main__":

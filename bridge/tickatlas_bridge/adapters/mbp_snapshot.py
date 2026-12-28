@@ -53,9 +53,12 @@ def load_mbp_snapshot_csv(
         con.register("_snap", rel)
         sym_col = _find_col(cols, ["SecurityID", "Symbol", "Code", "WindCode", "symbol"])
         if symbol and sym_col:
-            data = con.execute(f'SELECT * FROM _snap WHERE trim("{sym_col}") = ?', [symbol.strip()]).fetchnumpy()
+            data = con.execute(
+                f'SELECT * EXCLUDE (_rn) FROM (SELECT *, row_number() OVER () AS _rn FROM _snap) WHERE trim("{sym_col}") = ? ORDER BY _rn',
+                [symbol.strip()],
+            ).fetchnumpy()
         else:
-            data = con.execute("SELECT * FROM _snap").fetchnumpy()
+            data = con.execute("SELECT * EXCLUDE (_rn) FROM (SELECT *, row_number() OVER () AS _rn FROM _snap) ORDER BY _rn").fetchnumpy()
     finally:
         con.close()
 

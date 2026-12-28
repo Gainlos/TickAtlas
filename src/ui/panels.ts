@@ -11,7 +11,9 @@ import type {
   FactorComparePayload,
   FactorMeta,
   LiveMonitorPayload,
+  MarketCalendarInfo,
   OrderLifecyclePayload,
+  Sensitivity2DPayload,
 } from '../protocol/types.ts'
 
 export const fmtNum = (n: number) => Math.round(n).toLocaleString('en-US')
@@ -39,10 +41,13 @@ export function renderDomPanel(
     asks: HTMLElement
     bids: HTMLElement
   },
+  calendar?: MarketCalendarInfo | null,
 ): void {
+  const cur = calendar?.currency ?? '¥'
+  const unit = calendar?.id === 'US_NASDAQ' ? '股' : '手'
   els.timestamp.textContent = book.timeStr.slice(0, 12)
-  els.lastPx.textContent = book.mid ? `¥${book.mid.toFixed(2)}` : '—'
-  els.spread.textContent = book.spread !== null ? `¥${book.spread.toFixed(2)}` : '—'
+  els.lastPx.textContent = book.mid ? `${cur}${book.mid.toFixed(2)}` : '—'
+  els.spread.textContent = book.spread !== null ? `${cur}${book.spread.toFixed(2)}` : '—'
   const tot = Math.max(1, book.bidTotal + book.askTotal)
   const imb = ((book.bidTotal - book.askTotal) / tot) * 100
   els.imb.textContent = `${imb >= 0 ? '+' : ''}${imb.toFixed(0)}%`
@@ -55,15 +60,17 @@ export function renderDomPanel(
   const fAsk = Math.round(book.farCancelAsk)
   const fBid = Math.round(book.farCancelBid)
   const sealTot = Math.round((book.sealCancelBid ?? 0) + (book.sealCancelAsk ?? 0))
+  const farHigh = calendar?.id === 'US_NASDAQ' ? 1000 : 4000
+  const farLow = calendar?.id === 'US_NASDAQ' ? 200 : 500
   if (sealTot >= 2000) {
     els.deepAlert.className = 'deep-alert danger'
     els.deepTitle.textContent = '⚠ 涨跌停封单撤单加速'
     els.deepVal.textContent = `涨停封买撤:${fmtNum(book.sealCancelBid ?? 0)} | 跌停封卖撤:${fmtNum(book.sealCancelAsk ?? 0)}`
-  } else if (fAsk >= 4000 && fBid >= 4000) {
+  } else if (fAsk >= farHigh && fBid >= farHigh) {
     els.deepAlert.className = 'deep-alert danger'
     els.deepTitle.textContent = '⚠ 流动性枯竭预警 · 跨档位同步撤离'
     els.deepVal.textContent = `>卖10 净撤 ${fmtNum(fAsk)} | <买10 净撤 ${fmtNum(fBid)}`
-  } else if (fAsk > 500 || fBid > 500) {
+  } else if (fAsk > farLow || fBid > farLow) {
     els.deepAlert.className = 'deep-alert warn'
     els.deepTitle.textContent = '远端异常净撤单 (>10档)'
     els.deepVal.textContent = `卖:${fmtNum(fAsk)} | 买:${fmtNum(fBid)}`
@@ -92,7 +99,7 @@ export function renderDomPanel(
       .map((row) => {
         const sideLabel = `${isAsk ? '卖' : '买'}${row.level}`
         const cls = isAsk ? 'ask' : 'bid'
-        const pxBtn = `<button type="button" class="px-strip-btn ${cls}" data-strip-tick="${row.tick}" title="点击展开 ¥${row.price.toFixed(2)} 单价位无损差分带 (+ADD/-FILL/-CANCEL)">${row.price.toFixed(2)}</button>`
+        const pxBtn = `<button type="button" class="px-strip-btn ${cls}" data-strip-tick="${row.tick}" title="点击展开 ${cur}${row.price.toFixed(2)} 单价位无损差分带 (+ADD/-FILL/-CANCEL)">${row.price.toFixed(2)}</button>`
         if (domMode === 'l2') {
           const pct = Math.min(100, (row.qty / maxQty) * 100)
           return `<div class="dom-row-l2">
@@ -111,8 +118,8 @@ export function renderDomPanel(
             const wPct = Math.max(2.2, Math.min(98, (bk.qty / maxQty) * 100))
             const kindCls = bk.isAggregated ? 'tail' : bk.isBig ? `big ${cls}` : `small ${cls}`
             const title = bk.isAggregated
-              ? `队尾合并 ${bk.orderCount} 笔 · 共 ${fmtNum(bk.qty)} 手`
-              : `委托 #${bk.orderId} · 第${bk.rank}位 · ${fmtNum(bk.qty)}手 · 入队 ${bk.enterTime}（点击查看轨迹）`
+              ? `队尾合并 ${bk.orderCount} 笔 · 共 ${fmtNum(bk.qty)} ${unit}`
+              : `委托 #${bk.orderId} · 第${bk.rank}位 · ${fmtNum(bk.qty)}${unit} · 入队 ${bk.enterTime}（点击查看轨迹）`
             const attr = bk.orderId > 0 ? `data-oid="${bk.orderId}"` : ''
             return `<button type="button" class="l3-brick ${kindCls}" ${attr} style="width:${wPct.toFixed(1)}%" title="${escapeHtml(title)}"></button>`
           })
@@ -144,7 +151,9 @@ export function renderAlphaLab(
   allFactors: FactorMeta[],
   compareResult: FactorComparePayload | null,
   compareOtherId: string,
+  sensitivity: Sensitivity2DPayload | null,
   container: HTMLElement,
+  calendar?: MarketCalendarInfo | null,
 ): void {
   if (!factor || !diag) {
     container.innerHTML =
@@ -160,24 +169,38 @@ export function renderAlphaLab(
     factor.provenance === 'python_sdk' ? 'Jupyter SDK' : factor.provenance === 'sidecar_file' ? '外部文件侧载' : '因果沙盒'
   const gridBadge = factor.grid || diag.grid || '1s'
 
-  // L3 FIFO Maker Queue Fill Simulator Block
+  // v0.7 Native Rust L3 FIFO Maker v2 + Real Fees + Cancel-Race + Timeout Chase
+  const isUs = calendar?.id === 'US_NASDAQ'
+  const mktLabel = isUs ? 'NASDAQ 实盘' : 'A股实盘'
+  const unit = isUs ? '股' : '手'
   const mk = diag.maker
   let makerHtml = ''
   if (mk && mk.available) {
-    const adv = mk.makerAdvantageBps ?? 0
+    const adv = mk.makerAdvantageAfterFeeBps ?? mk.makerAdvantageBps ?? 0
+    const rtCost = mk.roundTripCostBps ?? 0
+    const tkAfter = mk.takerAfterFeeBps ?? ((mk.takerExecBps ?? 0) - rtCost)
+    const mkAfter = mk.makerAfterFeeBps ?? (mk.makerNetBps - rtCost)
+    const hybAfter = mk.hybridAfterFeeBps ?? mkAfter
+    const pFill = mk.filledPassive ?? mk.filledCount
+    const rFill = mk.filledCancelRace ?? 0
+    const cFill = mk.filledChase ?? 0
+    const uFill = mk.unfilledCount ?? Math.max(0, mk.simulatedSignals - mk.filledCount)
     makerHtml = `
       <div class="lab-block maker-box">
         <div class="maker-head">
-          <h4>真实 L3 FIFO 队列 Maker 模拟 (${diag.focusHorizonSec}s)</h4>
+          <h4>${mktLabel} L3 FIFO 模拟 (${diag.focusHorizonSec}s · 费率 ${rtCost.toFixed(1)}bp)</h4>
           <span class="badge ${adv >= 0 ? 'emerald' : 'amber'}">Maker ${adv >= 0 ? '+' : ''}${adv.toFixed(1)}bp</span>
         </div>
         <div class="maker-grid">
-          <div><small>Taker 扣点差</small><strong class="${(mk.takerExecBps ?? 0) >= 0 ? 'bid' : 'ask'}">${(mk.takerExecBps ?? 0) >= 0 ? '+' : ''}${(mk.takerExecBps ?? 0).toFixed(1)} bp</strong></div>
-          <div><small>Maker 排队净收益</small><strong class="${mk.makerNetBps >= 0 ? 'bid' : 'ask'}">${mk.makerNetBps >= 0 ? '+' : ''}${mk.makerNetBps.toFixed(1)} bp</strong></div>
-          <div><small>队列成交率</small><strong>${mk.fillRatePct.toFixed(1)}% (${mk.filledCount}/${mk.simulatedSignals})</strong></div>
-          <div><small>均排队 / 队前</small><strong>${Math.round(mk.avgWaitMs)}ms · ${fmtNum(mk.avgQueueAhead)}手</strong></div>
-          <div><small>1s 逆向选择</small><strong class="${mk.adverseSel1sBps >= 0 ? 'bid' : 'ask'}">${mk.adverseSel1sBps >= 0 ? '+' : ''}${mk.adverseSel1sBps.toFixed(1)} bp</strong></div>
-          <div><small>5s 逆向选择</small><strong class="${mk.adverseSel5sBps >= 0 ? 'bid' : 'ask'}">${mk.adverseSel5sBps >= 0 ? '+' : ''}${mk.adverseSel5sBps.toFixed(1)} bp</strong></div>
+          <div><small>Taker 费后净收益</small><strong class="${tkAfter >= 0 ? 'bid' : 'ask'}">${tkAfter >= 0 ? '+' : ''}${tkAfter.toFixed(1)} bp</strong></div>
+          <div><small>Maker 费后净收益</small><strong class="${mkAfter >= 0 ? 'bid' : 'ask'}">${mkAfter >= 0 ? '+' : ''}${mkAfter.toFixed(1)} bp</strong></div>
+          <div><small>${mk.execConfig?.chaseOnTimeout ? '追单混合 费后' : 'Maker 费前毛收益'}</small><strong class="${(mk.execConfig?.chaseOnTimeout ? hybAfter : mk.makerNetBps) >= 0 ? 'bid' : 'ask'}">${(mk.execConfig?.chaseOnTimeout ? hybAfter : mk.makerNetBps) >= 0 ? '+' : ''}${(mk.execConfig?.chaseOnTimeout ? hybAfter : mk.makerNetBps).toFixed(1)} bp</strong></div>
+          <div><small>被动/总执行率</small><strong>${mk.fillRatePct.toFixed(0)}% / ${(mk.totalExecRatePct ?? mk.fillRatePct).toFixed(0)}%</strong></div>
+          <div><small>均排队 / 队前</small><strong>${Math.round(mk.avgWaitMs)}ms · ${fmtNum(mk.avgQueueAhead)}${unit}</strong></div>
+          <div><small>1s / 5s 逆向选择</small><strong class="${mk.adverseSel1sBps >= 0 ? 'bid' : 'ask'}">${mk.adverseSel1sBps >= 0 ? '+' : ''}${mk.adverseSel1sBps.toFixed(1)} / ${mk.adverseSel5sBps >= 0 ? '+' : ''}${mk.adverseSel5sBps.toFixed(1)}bp</strong></div>
+        </div>
+        <div class="maker-breakdown mono">
+          被动成 <b>${pFill}</b> · 撤单竞态 <b class="${rFill > 0 ? 'warn' : ''}">${rFill}</b> · 超时追单 <b>${cFill}</b> · 未成 <b>${uFill}</b>
         </div>
       </div>`
   } else if (mk && !mk.available) {
@@ -223,6 +246,76 @@ export function renderAlphaLab(
       </div>`
     })
     .join('')
+
+  // v0.7 Intraday Time-Regime & Volatility Attribution Table
+  const regimes = diag.regimes ?? []
+  const regimeHtml = regimes.length
+    ? `<div class="lab-block">
+        <h4>${isUs ? '美股' : 'A股'}日内时段 &amp; 波动率归因 (${diag.focusHorizonSec}s)</h4>
+        <table class="mini-table">
+          <thead><tr><th>时段 / 波动环境</th><th>IC</th><th>Mid</th><th>Exec</th><th>次/胜率</th></tr></thead>
+          <tbody>
+            ${regimes
+              .map(
+                (rg) => `<tr class="${rg.kind === 'vol' ? 'vol-row' : ''}">
+              <td>${escapeHtml(rg.label.replace(/\s*\([^)]*\)/, ''))}</td>
+              <td class="${rg.rankIc >= 0 ? 'bid' : 'ask'}">${rg.rankIc.toFixed(3)}</td>
+              <td class="${rg.meanMidBps >= 0 ? 'bid' : 'ask'}">${rg.meanMidBps >= 0 ? '+' : ''}${rg.meanMidBps.toFixed(1)}</td>
+              <td class="${rg.meanExecBps >= 0 ? 'bid' : 'ask'}">${rg.meanExecBps >= 0 ? '+' : ''}${rg.meanExecBps.toFixed(1)}</td>
+              <td>${rg.signalCount}/${rg.hitRate.toFixed(0)}%</td>
+            </tr>`,
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>`
+    : ''
+
+  // v0.7 2D Parameter Sensitivity Anti-Overfitting Heatmap (Window × Threshold)
+  let sensHtml = ''
+  if (factor.provenance === 'sandbox' && factor.code) {
+    let gridBody = '<div class="empty-mini" style="padding:8px">点击「扫描 5×5 参数网格」检验当前窗口/阈值是否落于稳健高原或孤峰过拟合</div>'
+    let verdictBadge = ''
+    if (sensitivity) {
+      const vCls = sensitivity.verdict === 'robust' ? 'emerald' : sensitivity.verdict === 'overfit_spike' ? 'rose' : 'amber'
+      verdictBadge = `<span class="badge ${vCls}">${escapeHtml(sensitivity.verdictLabel)} (${sensitivity.stabilityScore})</span>`
+      const maxAbs = Math.max(
+        2,
+        ...sensitivity.cells.flatMap((row) => row.map((cell) => Math.abs(cell.makerNetBps || cell.meanMidBps))),
+      )
+      const thHeads = sensitivity.thresholds.map((t) => `<th>${t}</th>`).join('')
+      const rowsHtml = sensitivity.cells
+        .map((row, ri) => {
+          const wVal = sensitivity.windows[ri]
+          const tds = row
+            .map((cell, ci) => {
+              const v = cell.signalCount > 0 ? cell.makerNetBps : cell.meanMidBps
+              const alpha = Math.min(0.62, 0.1 + (Math.abs(v) / maxAbs) * 0.52)
+              const bg = v >= 0 ? `rgba(255, 98, 122, ${alpha.toFixed(2)})` : `rgba(38, 212, 174, ${alpha.toFixed(2)})`
+              const tip = `窗口=${cell.w}, 阈值=${cell.th} | IC=${cell.rankIc.toFixed(3)} | Maker毛=${cell.makerNetBps >= 0 ? '+' : ''}${cell.makerNetBps}bp | 税后=${cell.makerAfterFeeBps >= 0 ? '+' : ''}${cell.makerAfterFeeBps}bp | 触发=${cell.signalCount}次 (点击应用)`
+              return `<td><button type="button" class="sens-cell${cell.isCurrent ? ' cur' : ''}" style="background:${bg}" data-apply-sens="${ri}:${ci}" title="${escapeHtml(tip)}">${v >= 0 ? '+' : ''}${v.toFixed(1)}<small>${cell.rankIc.toFixed(2)}</small></button></td>`
+            })
+            .join('')
+          return `<tr><th>w=${wVal}</th>${tds}</tr>`
+        })
+        .join('')
+      gridBody = `
+        <div class="sens-meta mono muted">${escapeHtml(sensitivity.windowLabel)} × 阈值 · 正收益占比 ${sensitivity.positiveRatioPct}% · 点击格子一键应用</div>
+        <table class="sens-table">
+          <thead><tr><th>W\\Th</th>${thHeads}</tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>`
+    }
+    sensHtml = `
+      <div class="lab-block sens-box">
+        <div class="maker-head">
+          <h4>2D 参数敏感性 (防过拟合)</h4>
+          <button type="button" class="outline-btn" data-run-sensitivity="1">扫描 5×5 参数网格</button>
+        </div>
+        ${verdictBadge ? `<div style="margin:5px 0">${verdictBadge}</div>` : ''}
+        ${gridBody}
+      </div>`
+  }
 
   // Factor A/B Orthogonalized Comparison Block
   const others = allFactors.filter((x) => x.id !== factor.id)
@@ -302,6 +395,8 @@ export function renderAlphaLab(
       <h4>五分位分层 Mid 收益（Q1→Q5）</h4>
       <div class="q-grid">${qBars || '<div class="empty-mini">样本不足</div>'}</div>
     </div>
+    ${regimeHtml}
+    ${sensHtml}
     ${abHtml}
     <div class="lab-block">
       <div class="case-head">
@@ -492,18 +587,19 @@ export function renderLiveMonitor(
           return `<div class="live-lvl"><span class="bid">${b.price.toFixed(2)}</span><div class="live-bar-t"><i class="bid" style="width:${w.toFixed(0)}%"></i></div><span class="mono">${fmtNum(b.qty)}</span><small class="muted">${b.orders}笔</small></div>`
         })
         .join('')
-      const farWarn = st.farAsk5s > 2500 || st.farBid5s > 2500
+      const cur = st.currency || (st.calendar === 'US_NASDAQ' ? '$' : '¥')
+      const farWarn = st.farAsk5s > (st.calendar === 'US_NASDAQ' ? 1000 : 2500) || st.farBid5s > (st.calendar === 'US_NASDAQ' ? 1000 : 2500)
       return `<article class="live-card${farWarn ? ' alert-ring' : ''}">
         <div class="live-card-head">
           <div>
             <strong>${escapeHtml(st.symbol)}</strong>
             <span class="muted">${escapeHtml(st.name)}</span>
-            <span class="badge sky">${escapeHtml(st.exchange)}</span>
+            <span class="badge sky">${escapeHtml(st.exchange)}${st.datasetDate ? ` · ${escapeHtml(st.datasetDate)}` : ''}</span>
           </div>
           <span class="mono muted">${escapeHtml(st.timeStr)}</span>
         </div>
         <div class="live-px-row">
-          <div class="live-px ${tone}">${st.close.toFixed(2)}</div>
+          <div class="live-px ${tone}">${cur}${st.close.toFixed(2)}</div>
           <div class="live-chg ${tone}">${st.change >= 0 ? '+' : ''}${st.change.toFixed(2)} (${st.changePct >= 0 ? '+' : ''}${st.changePct.toFixed(2)}%)</div>
           <svg class="live-spark" viewBox="0 0 220 38" width="120" height="32" aria-hidden="true">
             <path d="${pathD}" fill="none" stroke="${up ? '#ff627a' : '#26d4ae'}" stroke-width="1.6" />
@@ -528,18 +624,20 @@ export function renderLiveMonitor(
   } else {
     alertsContainer.innerHTML = live.alerts
       .slice(0, 40)
-      .map(
-        (al) => `<button type="button" class="live-alert-row ${al.severity}" data-live-open="${escapeHtml(al.symbol)}">
+      .map((al) => {
+        const cur = al.currency || (al.calendar === 'US_NASDAQ' ? '$' : '¥')
+        const unit = al.calendar === 'US_NASDAQ' ? '股' : '手'
+        return `<button type="button" class="live-alert-row ${al.severity}" data-live-open="${escapeHtml(al.symbol)}">
         <div class="al-top">
           <strong>${escapeHtml(al.symbol)} · ${escapeHtml(al.title)}</strong>
           <span class="mono">${escapeHtml(al.timeStr)}</span>
         </div>
         <div class="al-bot mono">
           <span>${escapeHtml(al.code)}</span>
-          <span>¥${al.price.toFixed(2)} × ${fmtNum(al.qty)}手</span>
+          <span>${cur}${al.price.toFixed(2)} × ${fmtNum(al.qty)}${unit}</span>
         </div>
-      </button>`,
-      )
+      </button>`
+      })
       .join('')
   }
 }
@@ -554,26 +652,35 @@ export function renderTapeRows(data: EventsPagePayload, tbody: HTMLElement): voi
       const tone = r.kind === 1 ? (r.aggressor > 0 ? 'bid' : r.aggressor < 0 ? 'ask' : 'warn') : r.side > 0 ? 'bid' : 'ask'
       const dirTxt =
         r.kind === 1
-          ? r.aggressor > 0
-            ? '主买'
-            : r.aggressor < 0
-              ? '主卖'
-              : '竞价'
+          ? r.orderId === 0 && r.buyId === 0 && r.sellId === 0
+            ? r.aggressor > 0
+              ? '隐藏主买'
+              : '隐藏主卖'
+            : r.aggressor > 0
+              ? '主买'
+              : r.aggressor < 0
+                ? '主卖'
+                : '竞价'
           : r.side > 0
             ? '买盘'
             : '卖盘'
       const glyph = r.kind === 0 ? (r.side > 0 ? '▲' : '▼') : r.kind === 1 ? '◆' : '×'
       const badge = r.isFarCancel ? '<span class="pill-far">&gt;10档</span>' : ''
+      const oidCell = r.orderId > 0 ? String(r.orderId) : '<span class="muted">Hidden</span>'
+      const actionCell =
+        r.orderId > 0
+          ? `<button type="button" class="link-btn" data-inspect-oid="${r.orderId}">轨迹 ↗</button>`
+          : '<span class="muted">Type 5</span>'
       return `<tr data-ev-idx="${r.idx}" data-ev-ts="${r.tsUs}" data-oid="${r.orderId}">
         <td>${r.timeStr}</td>
-        <td>${r.orderId}</td>
+        <td>${oidCell}</td>
         <td><span class="${tone}">${glyph} ${r.kindLabel}</span> ${badge}</td>
         <td class="${tone}">${dirTxt}</td>
         <td class="${tone}">${r.price.toFixed(2)}</td>
         <td>${fmtNum(r.qty)}</td>
         <td>${fmtNum(r.left)}</td>
         <td>${fmtNum(r.levelQty)}</td>
-        <td><button type="button" class="link-btn" data-inspect-oid="${r.orderId}">轨迹 ↗</button></td>
+        <td>${actionCell}</td>
       </tr>`
     })
     .join('')
@@ -588,15 +695,14 @@ export function renderAuditPanel(
   fromCache?: boolean,
 ): void {
   const cards: [string, string][] = [
-    ['交易所协议', `${caps.exchange} · ${caps.bookType}`],
-    ['撮合引擎内核', `${engineBackend || 'Rust L3 Core'}${fromCache ? ' (缓存命中)' : ''}`],
+    ['真实数据源', caps.dataSource || `${caps.exchange} · ${caps.bookType}`],
+    ['市场日历 / 币种', `${caps.calendar || 'CN_ASHARE'} (${caps.currency || '¥'})${caps.datasetDate ? ` · ${caps.datasetDate}` : ''}`],
+    ['撮合引擎内核', `${engineBackend || 'Rust L3 Core'}${fromCache ? ' (mmap 缓存命中)' : ''}`],
     ['原始委托 / 成交行', `${fmtNum(audit.rawOrderRows)} / ${fmtNum(audit.rawTradeRows)}`],
     ['标准事件总数', fmtNum(audit.canonicalEvents)],
-    ['开盘集合竞价事件', fmtNum(audit.openAuctionEvents)],
     ['连续竞价事件', fmtNum(audit.continuousEvents)],
-    ['收盘集合竞价事件', fmtNum(audit.closeAuctionEvents)],
+    ['开/收盘集合竞价', `${fmtNum(audit.openAuctionEvents)} / ${fmtNum(audit.closeAuctionEvents)}`],
     ['主动方向推导笔数', fmtNum(audit.inferredAggressorFills)],
-    ['SSE 缺失主动委托（正常）', fmtNum(audit.missingAggressorOrders)],
     ['未匹配被动成交', fmtNum(audit.unmatchedPassiveFills)],
     ['未匹配撤单', fmtNum(audit.unmatchedCancels)],
     ['价格自动缩放因子', `÷ ${audit.detectedPriceScale}`],
@@ -620,7 +726,13 @@ s.push_fills([{"time": "09:48:15", "side": "S", "price": 25.37, "qty": 500, "lab
   `
 }
 
-export function renderOrderLifecycleModal(lc: OrderLifecyclePayload, container: HTMLElement): void {
+export function renderOrderLifecycleModal(
+  lc: OrderLifecyclePayload,
+  container: HTMLElement,
+  calendar?: MarketCalendarInfo | null,
+): void {
+  const cur = calendar?.currency ?? '¥'
+  const unit = calendar?.id === 'US_NASDAQ' ? '股' : '手'
   const tone = lc.side > 0 ? 'bid' : 'ask'
   const dirTxt = lc.side > 0 ? '买盘' : '卖盘'
   const traj = lc.trajectory ?? []
@@ -641,13 +753,13 @@ export function renderOrderLifecycleModal(lc: OrderLifecyclePayload, container: 
 
   container.innerHTML = `
     <div class="lc-summary">
-      <h3 class="${tone}">${dirTxt} ¥${lc.price.toFixed(2)} · 委托 #${lc.orderId}</h3>
-      <p>初始 <b>${fmtNum(lc.initQty)}</b> 手 · 成交 <b>${fmtNum(lc.filledQty)}</b> · 撤单 <b>${fmtNum(lc.canceledQty)}</b> · 剩余 <b>${fmtNum(lc.remainingQty)}</b>${traj.length ? ` · 入队排前 <b>${fmtNum(initAhead)}</b> 手 · 最高达 <b>${dirTxt[0]}${minRank}</b>` : ''}</p>
+      <h3 class="${tone}">${dirTxt} ${cur}${lc.price.toFixed(2)} · 委托 #${lc.orderId}</h3>
+      <p>初始 <b>${fmtNum(lc.initQty)}</b> ${unit} · 成交 <b>${fmtNum(lc.filledQty)}</b> · 撤单 <b>${fmtNum(lc.canceledQty)}</b> · 剩余 <b>${fmtNum(lc.remainingQty)}</b>${traj.length ? ` · 入队排前 <b>${fmtNum(initAhead)}</b> ${unit} · 最高达 <b>${dirTxt[0]}${minRank}</b>` : ''}</p>
       <div class="lc-actions">
         <button type="button" class="primary-btn" data-trace-span="${lc.startUs}:${lc.endUs}" data-trace-oid="${lc.orderId}">在主图高亮轨迹 & 展开排队副轨 ↗</button>
       </div>
     </div>
-    <div class="lc-head"><span>时间</span><span>事件</span><span>手数</span><span>剩余</span><span>实时档位</span></div>
+    <div class="lc-head"><span>时间</span><span>事件</span><span>数量(${unit})</span><span>剩余</span><span>实时档位</span></div>
     <div class="lc-list">${rows}</div>
     <p class="lc-hint">点击任一事件将视口收窄至 2 秒并固定该时刻的 L3 队列盘口。</p>
   `

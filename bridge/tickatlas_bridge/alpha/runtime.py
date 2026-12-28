@@ -360,9 +360,9 @@ def evaluate_alpha_formula(
                     "checked": True,
                     "passed": False,
                     "firstLeakIdx": first_bad,
-                    "firstLeakTime": format_session_us(int(fg.ts_us[first_bad]), 3 if fg.grid != "1s" else 0),
+                    "firstLeakTime": format_session_us(int(fg.ts_us[first_bad]), 3 if fg.grid != "1s" else 0, calendar=fg.calendar),
                     "maxDiff": max_diff if math.isfinite(max_diff) else -1.0,
-                    "message": f"检测到未来函数泄露！[{fg.grid}] 截断尾部 28% 数据后，从 {format_session_us(int(fg.ts_us[first_bad]), 3)} 起历史因子值发生变化。",
+                    "message": f"检测到未来函数泄露！[{fg.grid}] 截断尾部 28% 数据后，从 {format_session_us(int(fg.ts_us[first_bad]), 3, calendar=fg.calendar)} 起历史因子值发生变化。",
                 }
             else:
                 causality = {
@@ -408,7 +408,7 @@ def export_factor_module(
     """Export a validated sandbox Alpha formula as a clean standalone Python/Polars backtest module."""
     indented = "\n".join(f"    {line}" for line in code.strip().splitlines())
     if fmt == "polars":
-        return f'''"""Auto-exported from TickAtlas v0.3 Alpha Lab
+        return f'''"""Auto-exported from TickAtlas v0.7 Alpha Lab
 Factor: {name}
 Grid:   {grid} | Threshold: {threshold} | SignalMode: {signal_mode} | Direction: {direction}
 """
@@ -438,7 +438,7 @@ def compute_alpha_polars(df: pl.DataFrame) -> pl.DataFrame:
         pl.Series("signal", sig),
     ])
 '''
-    return f'''"""Auto-exported from TickAtlas v0.3 Alpha Lab (NumPy)
+    return f'''"""Auto-exported from TickAtlas v0.7 Alpha Lab (NumPy)
 Factor: {name}
 Grid:   {grid} | Threshold: {threshold} | SignalMode: {signal_mode} | Direction: {direction}
 """

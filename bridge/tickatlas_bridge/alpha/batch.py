@@ -52,6 +52,7 @@ def run_batch_alpha(
         )
         if not ev["causality"]["passed"]:
             all_causal_ok = False
+        is_us = sess.tape.calendar == "US_NASDAQ"
         diag = diagnose_factor(
             sess.tape,
             ev["values"],
@@ -64,6 +65,8 @@ def run_batch_alpha(
             latency_ms=latency_ms,
             direction=direction,
             run_maker_sim=True,
+            fee_bps=0.3 if is_us else 1.5,
+            stamp_duty_bps=0.0 if is_us else 5.0,
         )
         fs = diag["focusSummary"] or {}
         mk = diag["maker"] or {}

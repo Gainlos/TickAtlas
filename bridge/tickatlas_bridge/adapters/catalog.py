@@ -38,7 +38,11 @@ def scan_local_catalog(directory: str, max_files: int = 80) -> dict[str, Any]:
                 cols = list(rel.columns)
                 lower = {c.lower() for c in cols}
                 kind = "mbo"
-                if any(k in lower for k in ("bid_px1", "bidprice1", "bp1", "bid1")):
+                if "_message_" in p.name.lower() and len(cols) == 6:
+                    kind = "lobster_l3"
+                elif "_orderbook_" in p.name.lower():
+                    kind = "lobster_orderbook"
+                elif any(k in lower for k in ("bid_px1", "bidprice1", "bp1", "bid1")):
                     kind = "mbp_snapshot"
                 elif any(k in lower for k in ("bidapplseqnum", "offerapplseqnum", "exectype")):
                     kind = "szse_trade"
@@ -97,6 +101,24 @@ def scan_local_catalog(directory: str, max_files: int = 80) -> dict[str, Any]:
                 "tradeCsv": match["path"],
                 "symbols": o["symbols"] or match["symbols"],
                 "label": f"{Path(o['path']).stem} + {Path(match['path']).stem}",
+            })
+
+    # Also auto-pair LOBSTER message + orderbook files in same directory
+    lob_msgs = [e for e in entries if e["kind"] == "lobster_l3"]
+    lob_obs = [e for e in entries if e["kind"] == "lobster_orderbook"]
+    for m in lob_msgs:
+        m_dir = Path(m["path"]).parent
+        ob_match = next(
+            (ob for ob in lob_obs if Path(ob["path"]).parent == m_dir),
+            None,
+        )
+        if ob_match:
+            pairs.append({
+                "exchange": "LOBSTER",
+                "orderCsv": m["path"],
+                "tradeCsv": ob_match["path"],
+                "symbols": [Path(m["path"]).name.split("_")[0].upper()],
+                "label": f"{Path(m['path']).name} + {Path(ob_match['path']).name}",
             })
 
     return {"root": str(root), "files": entries, "pairs": pairs}

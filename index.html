@@ -4,14 +4,14 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#080c14" />
-    <title>TickAtlas v0.6 · Rust L3 A股微结构与 QR Alpha 工作台</title>
+    <title>TickAtlas v0.7 · Rust L3 多市场微结构与 QR Alpha 工作台</title>
     <link rel="icon" href="/mark.svg" />
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
     <header class="topbar">
       <div class="brand-group">
-        <div class="brand"><img src="/mark.svg" width="24" height="24" alt="" />TickAtlas <span class="ver">v0.6</span></div>
+        <div class="brand"><img src="/mark.svg" width="24" height="24" alt="" />TickAtlas <span class="ver">v0.7</span></div>
         <div class="seg mode-seg" role="group" aria-label="系统运行模式">
           <button type="button" id="btnModeResearch" class="active">盘后研究</button>
           <button type="button" id="btnModeLive"><i id="liveNavDot" class="live-dot"></i>盘中监控</button>
@@ -19,16 +19,21 @@
         <select id="sessionSelect" aria-label="切换研究会话" class="session-select"></select>
         <div class="badges">
           <span id="badgeCore" class="badge rose">Rust L3 Core</span>
-          <span id="badgeExchange" class="badge sky">SZSE · L3+主被动</span>
+          <span id="badgeExchange" class="badge sky">NASDAQ · 真实 L3</span>
           <span id="badgeCache" class="badge emerald" hidden>缓存命中</span>
           <span id="badgeEngine" class="badge violet">WebGL2 RG8</span>
           <span id="badgeFidelity" class="badge emerald" title="数据采样与时间对齐保真契约">均量 TW-Avg · M4保真</span>
         </div>
       </div>
       <div class="top-actions">
-        <button type="button" id="btnLoadSzse" class="ghost-btn">深交所示例</button>
-        <button type="button" id="btnLoadSse" class="ghost-btn">上交所示例</button>
-        <button type="button" id="btnImportDual" class="primary-btn">导入 / 扫描目录</button>
+        <div class="seg ticker-seg" role="group" aria-label="真实 NASDAQ TotalView-ITCH L3 数据">
+          <button type="button" data-lobster="AAPL" class="active" title="Apple Inc. 2012-06-21 真实 NASDAQ TotalView-ITCH L3 (~40万笔)">AAPL</button>
+          <button type="button" data-lobster="AMZN" title="Amazon.com 2012-06-21 真实 NASDAQ TotalView-ITCH L3 (~27万笔)">AMZN</button>
+          <button type="button" data-lobster="MSFT" title="Microsoft 2012-06-21 真实 NASDAQ TotalView-ITCH L3 (~67万笔)">MSFT</button>
+          <button type="button" data-lobster="INTC" title="Intel Corp. 2012-06-21 真实 NASDAQ TotalView-ITCH L3 (~62万笔)">INTC</button>
+          <button type="button" data-lobster="GOOG" title="Google Inc. 2012-06-21 真实 NASDAQ TotalView-ITCH L3 (~15万笔)">GOOG</button>
+        </div>
+        <button type="button" id="btnImportDual" class="primary-btn">导入 CSV / 目录</button>
         <button type="button" id="btnSdkGuide" class="outline-btn">Python SDK</button>
       </div>
     </header>
@@ -51,13 +56,12 @@
             <div><dt>逐笔事件</dt><dd id="kpiEvents">—</dd></div>
           </dl>
         </div>
-        <div class="regime-bar" aria-label="快捷微观视窗">
-          <button type="button" data-regime="continuous" class="pill active">连续竞价</button>
-          <button type="button" data-regime="all_day" class="pill">含集合竞价</button>
-          <button type="button" data-regime="iceberg" class="pill">冰山吸收</button>
-          <button type="button" data-regime="spoofing" class="pill">晃骗假墙</button>
-          <button type="button" data-regime="mmpull" class="pill">远端撤离</button>
-          <button type="button" data-regime="algo" class="pill">TWAP/VWAP</button>
+        <div id="regimeBar" class="regime-bar" aria-label="快捷交易时段视窗">
+          <button type="button" data-regime="all_day" class="pill active">全天 (09:30–16:00)</button>
+          <button type="button" data-regime="us_open" class="pill">开盘冲锋</button>
+          <button type="button" data-regime="us_am" class="pill">上午主力</button>
+          <button type="button" data-regime="us_pm" class="pill">午盘博弈</button>
+          <button type="button" data-regime="us_close" class="pill">尾盘放量</button>
         </div>
       </section>
 
@@ -252,7 +256,7 @@
                     </div>
                     <div class="run-btn-pair">
                       <button type="button" id="btnRunAlpha" class="primary-btn">运行诊断 + Maker</button>
-                      <button type="button" id="btnRunBatch" class="outline-btn" title="在多日/多股会话上计算跨日 ICIR 与全局案例">跨日批量 (ICIR)</button>
+                      <button type="button" id="btnRunBatch" class="outline-btn" title="在多只真实 NASDAQ L3 标的或本地会话上计算跨股 ICIR 与全局案例">跨股批量 (ICIR)</button>
                     </div>
                     <div class="sideload-row">
                       <input id="sideloadPath" type="text" placeholder="外部因子 CSV/Parquet 路径（ASOF 对齐）" />
@@ -278,7 +282,7 @@
                     <button type="button" data-tfilter="add">新增</button>
                     <button type="button" data-tfilter="fill">成交</button>
                     <button type="button" data-tfilter="cancel">撤单</button>
-                    <button type="button" data-tfilter="big_add">万手新增</button>
+                    <button type="button" data-tfilter="big_add">大额新增</button>
                     <button type="button" data-tfilter="big_cancel">大额撤单</button>
                     <button type="button" data-tfilter="far_cancel">&gt;10档撤单</button>
                   </div>
@@ -316,7 +320,7 @@
           <div class="tablist" role="tablist" aria-label="右侧分析面板">
             <button type="button" role="tab" id="tabDom" aria-selected="true" data-rpanel="panelDom">十档盘口 (L3)</button>
             <button type="button" role="tab" id="tabAlphaLab" aria-selected="false" data-rpanel="panelAlphaLab">Alpha 诊断台</button>
-            <button type="button" role="tab" id="tabBatchLab" aria-selected="false" data-rpanel="panelBatchLab">跨日批量</button>
+            <button type="button" role="tab" id="tabBatchLab" aria-selected="false" data-rpanel="panelBatchLab">跨股批量</button>
           </div>
 
           <div role="tabpanel" id="panelDom" aria-labelledby="tabDom" class="right-panel-body">
@@ -394,6 +398,28 @@
                   </select>
                 </label>
               </div>
+              <div class="lab-exec-bar" aria-label="实盘执行与费率模型参数">
+                <select id="execFeePreset" aria-label="费率模型">
+                  <option value="us_nasdaq" selected>美股 NASDAQ (佣0.3bp)</option>
+                  <option value="ashare">A股实盘 (印5+佣1.5bp)</option>
+                  <option value="etf">ETF/免印花 (佣1bp)</option>
+                  <option value="zero">理论零费率 (0bp)</option>
+                </select>
+                <select id="execChase" aria-label="挂单超时策略">
+                  <option value="0" selected>纯 Maker 排队</option>
+                  <option value="1">超时追单 (Chase)</option>
+                </select>
+                <select id="execWaitMs" aria-label="挂单等待超时">
+                  <option value="5000">超时 5s</option>
+                  <option value="10000" selected>超时 10s</option>
+                  <option value="20000">超时 20s</option>
+                </select>
+                <select id="execCancelLat" aria-label="撤单延迟竞态">
+                  <option value="0">撤单 0ms</option>
+                  <option value="20" selected>撤单竞态 20ms</option>
+                  <option value="100">撤单竞态 100ms</option>
+                </select>
+              </div>
               <div id="alphaLabBody"></div>
             </div>
           </div>
@@ -401,8 +427,8 @@
           <div role="tabpanel" id="panelBatchLab" aria-labelledby="tabBatchLab" class="right-panel-body" hidden>
             <div class="panel-inner lab-wrap">
               <div class="batch-head-bar">
-                <span class="muted">跨日 / 多股稳健性检验</span>
-                <button type="button" id="btnBatchRerun" class="primary-btn">重新跑跨日批量</button>
+                <span class="muted">真实多股 / 跨日稳健性检验</span>
+                <button type="button" id="btnBatchRerun" class="primary-btn">重新跑批量 ICIR</button>
               </div>
               <div id="batchLabBody"></div>
             </div>
@@ -448,24 +474,25 @@
     <!-- Data Import & Local Directory / Parquet Catalog Modal -->
     <dialog id="importDialog" closedby="any" aria-labelledby="importTitle">
       <div class="dlg-bar">
-        <h2 id="importTitle">导入 A 股逐笔双表 / MBP 快照 / 本地多股目录</h2>
+        <h2 id="importTitle">导入真实 L2/L3 行情（A 股深/沪双表 · NASDAQ LOBSTER · MBP · Parquet）</h2>
         <button type="button" data-close aria-label="关闭">✕</button>
       </div>
       <div class="dlg-body">
         <div class="dlg-section">
-          <h3>方式一：本地路径直读（支持双表 CSV、Parquet、MBP 十档快照，自动命中磁盘缓存）</h3>
+          <h3>方式一：本地路径直读（支持 A 股深/沪双表、NASDAQ LOBSTER、MBP 快照、Parquet，自动命中 mmap 缓存）</h3>
           <div class="form-row">
-            <label for="pathOrderCsv">逐笔委托 CSV/Parquet 路径（或单表 MBO / MBP 十档快照）</label>
-            <input id="pathOrderCsv" type="text" placeholder="/path/to/000001_orders.csv" />
+            <label for="pathOrderCsv">逐笔委托 / LOBSTER message / MBP 快照路径</label>
+            <input id="pathOrderCsv" type="text" placeholder="/path/to/orders.csv 或 AAPL_..._message_10.csv" />
           </div>
           <div class="form-row">
-            <label for="pathTradeCsv">逐笔成交 CSV/Parquet 路径（双表必填，MBP/单表留空）</label>
-            <input id="pathTradeCsv" type="text" placeholder="/path/to/000001_trades.csv" />
+            <label for="pathTradeCsv">逐笔成交 CSV / LOBSTER orderbook 路径（A 股双表必填，其余可选）</label>
+            <input id="pathTradeCsv" type="text" placeholder="/path/to/trades.csv 或 AAPL_..._orderbook_10.csv" />
           </div>
           <div class="form-row inline-3">
             <label>协议 / 格式
               <select id="importExchange">
                 <option value="auto" selected>自动探测</option>
+                <option value="LOBSTER">美股 NASDAQ LOBSTER L3</option>
                 <option value="SZSE">深交所双表 (SZSE)</option>
                 <option value="SSE">上交所双表 (SSE)</option>
                 <option value="MBP">L2 十档快照 (MBP)</option>
@@ -556,7 +583,7 @@
       <div class="dlg-body" id="sdkDialogBody"></div>
     </dialog>
 
-    <div id="loadingBanner" class="loading-banner" hidden role="status"><span></span><em id="loadingMsg">正在重建 A 股 L2/L3 盘口索引…</em></div>
+    <div id="loadingBanner" class="loading-banner" hidden role="status"><span></span><em id="loadingMsg">正在拉取真实 NASDAQ TotalView-ITCH L3 数据并重建盘口…</em></div>
     <div id="toast" class="toast" hidden role="status"></div>
 
     <script type="module" src="/src/main.ts"></script>

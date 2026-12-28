@@ -24,7 +24,7 @@ from .engine.frame import compute_frame
 from .engine.rust_backend import is_rust_available
 from .live.stream import LiveMonitorHub
 
-app = FastAPI(title="TickAtlas Rust + DuckDB Research Bridge", version="0.6.0")
+app = FastAPI(title="TickAtlas Rust + DuckDB Research Bridge", version="0.7.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -60,6 +60,10 @@ live_hub = LiveMonitorHub(store.cache_dir, _broadcast_live)
 
 
 # --- Request Models ---
+class LobsterReq(BaseModel):
+    symbol: str = "AAPL"
+
+
 class DemoReq(BaseModel):
     exchange: str = "SZSE"
     density: str = "standard"
@@ -96,6 +100,27 @@ class AlphaEvalReq(BaseModel):
     direction: int = 1
     focusHorizon: int = 30
     latencyMs: int = 0
+    feeBps: float = 1.5
+    stampDutyBps: float = 5.0
+    maxWaitMs: int = 10_000
+    cancelLatencyMs: int = 20
+    chaseOnTimeout: bool = False
+    simQty: int = 100
+
+
+class AlphaSensitivityReq(BaseModel):
+    code: str
+    grid: str = "1s"
+    threshold: float = 2.0
+    signalMode: str = "upper"
+    direction: int = 1
+    focusHorizon: int = 30
+    latencyMs: int = 0
+    feeBps: float = 1.5
+    stampDutyBps: float = 5.0
+    maxWaitMs: int = 10_000
+    cancelLatencyMs: int = 20
+    chaseOnTimeout: bool = False
 
 
 class AlphaPushReq(BaseModel):
@@ -167,12 +192,26 @@ class LiveIngestReq(BaseModel):
 def health() -> dict[str, Any]:
     return {
         "ok": True,
-        "version": "0.6.0",
+        "version": "0.7.0",
         "engine": "rust-l3-core" if is_rust_available() else "python-duckdb",
         "rustAccelerated": is_rust_available(),
+        "defaultDataSource": "NASDAQ TotalView-ITCH (LOBSTER Real L3)",
         "sessions": len(store.sessions),
         "liveRunning": live_hub.running,
     }
+
+
+@app.get("/api/datasets/lobster")
+def list_lobster_datasets() -> dict[str, Any]:
+    return {"datasets": store.list_lobster_catalog()}
+
+
+@app.post("/api/sessions/lobster")
+def load_lobster(req: LobsterReq) -> dict[str, Any]:
+    try:
+        return store.load_lobster(symbol=req.symbol).summary()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/sessions")
@@ -207,7 +246,15 @@ def inspect_csv(req: InspectCsvReq) -> dict[str, Any]:
 @app.post("/api/sessions/load-paths")
 def load_paths(req: LoadPathsReq) -> dict[str, Any]:
     try:
-        if req.tradeCsv and req.mode != "mbp":
+        ex_u = req.exchange.upper()
+        if req.mode == "lobster" or ex_u in ("LOBSTER", "NASDAQ"):
+            sess = store.load_lobster_paths(
+                req.orderCsv,
+                orderbook_csv=req.tradeCsv or None,
+                symbol=req.symbol,
+                label=req.label,
+            )
+        elif req.tradeCsv and req.mode != "mbp":
             sess = store.load_dual_csv(
                 req.orderCsv,
                 req.tradeCsv,
@@ -218,11 +265,13 @@ def load_paths(req: LoadPathsReq) -> dict[str, Any]:
                 price_scale=req.priceScale,
                 label=req.label,
             )
-        elif req.mode == "mbp" or req.exchange.upper() == "MBP":
+        elif req.mode == "mbp" or ex_u == "MBP":
             sess = store.load_mbp_snapshot(req.orderCsv, symbol=req.symbol, price_scale=req.priceScale, label=req.label)
         else:
             info = inspect_csv_headers(req.orderCsv)
-            if info["guessedExchange"] == "mbp":
+            if info["guessedExchange"] == "lobster":
+                sess = store.load_lobster_paths(req.orderCsv, symbol=req.symbol, label=req.label)
+            elif info["guessedExchange"] == "mbp":
                 sess = store.load_mbp_snapshot(req.orderCsv, symbol=req.symbol, price_scale=req.priceScale, label=req.label)
             else:
                 sess = store.load_single_mbo(req.orderCsv, symbol=req.symbol, label=req.label)
@@ -242,14 +291,27 @@ async def load_upload(
     order_path = tmp_dir / (order_file.filename or "orders.csv")
     order_path.write_bytes(await order_file.read())
     try:
-        if trade_file is not None:
+        ex_u = exchange.upper()
+        if ex_u in ("LOBSTER", "NASDAQ"):
+            ob_path = None
+            if trade_file is not None:
+                ob_path = tmp_dir / (trade_file.filename or "orderbook.csv")
+                ob_path.write_bytes(await trade_file.read())
+            sess = store.load_lobster_paths(str(order_path), orderbook_csv=str(ob_path) if ob_path else None, symbol=symbol or None)
+        elif trade_file is not None:
             trade_path = tmp_dir / (trade_file.filename or "trades.csv")
             trade_path.write_bytes(await trade_file.read())
             sess = store.load_dual_csv(str(order_path), str(trade_path), exchange=exchange, symbol=symbol or None)
-        elif exchange.upper() == "MBP" or inspect_csv_headers(str(order_path))["guessedExchange"] == "mbp":
+        elif ex_u == "MBP":
             sess = store.load_mbp_snapshot(str(order_path), symbol=symbol or None)
         else:
-            sess = store.load_single_mbo(str(order_path), symbol=symbol or None)
+            guessed = inspect_csv_headers(str(order_path))["guessedExchange"]
+            if guessed == "lobster":
+                sess = store.load_lobster_paths(str(order_path), symbol=symbol or None)
+            elif guessed == "mbp":
+                sess = store.load_mbp_snapshot(str(order_path), symbol=symbol or None)
+            else:
+                sess = store.load_single_mbo(str(order_path), symbol=symbol or None)
         return sess.summary()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -385,7 +447,7 @@ def get_events(
             rows.append({
                 "idx": idx,
                 "tsUs": int(tape.ts_us[idx]),
-                "timeStr": format_session_us(int(tape.ts_us[idx]), 6),
+                "timeStr": format_session_us(int(tape.ts_us[idx]), 6, calendar=tape.calendar),
                 "orderId": int(tape.order_id[idx]),
                 "buyId": int(tape.buy_id[idx]),
                 "sellId": int(tape.sell_id[idx]),
@@ -453,10 +515,38 @@ async def eval_alpha(sid: str, req: AlphaEvalReq) -> dict[str, Any]:
             direction=req.direction,
             focus_horizon=req.focusHorizon,
             latency_ms=req.latencyMs,
+            fee_bps=req.feeBps,
+            stamp_duty_bps=req.stampDutyBps,
+            max_wait_ms=req.maxWaitMs,
+            cancel_latency_ms=req.cancelLatencyMs,
+            chase_on_timeout=req.chaseOnTimeout,
+            sim_qty=req.simQty,
         )
         meta = rec.to_meta()
         await _broadcast(sid, {"type": "factor_updated", "factor": meta, "activeFactorId": rec.id})
         return meta
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/sessions/{sid}/alpha/sensitivity")
+def alpha_sensitivity(sid: str, req: AlphaSensitivityReq) -> dict[str, Any]:
+    try:
+        return store.sensitivity_2d(
+            sid,
+            code=req.code,
+            grid=req.grid,
+            threshold=req.threshold,
+            signal_mode=req.signalMode,
+            direction=req.direction,
+            focus_horizon=req.focusHorizon,
+            latency_ms=req.latencyMs,
+            fee_bps=req.feeBps,
+            stamp_duty_bps=req.stampDutyBps,
+            max_wait_ms=req.maxWaitMs,
+            cancel_latency_ms=req.cancelLatencyMs,
+            chase_on_timeout=req.chaseOnTimeout,
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -565,6 +655,12 @@ def diagnose_alpha(
     focus_horizon: int = Query(30),
     latency_ms: int = Query(0),
     direction: int | None = Query(None),
+    fee_bps: float = Query(1.5),
+    stamp_duty_bps: float = Query(5.0),
+    max_wait_ms: int = Query(10_000),
+    cancel_latency_ms: int = Query(20),
+    chase_on_timeout: bool = Query(False),
+    sim_qty: int = Query(100),
 ) -> dict[str, Any]:
     try:
         sess = store.get(sid)
@@ -583,6 +679,12 @@ def diagnose_alpha(
             focus_horizon=focus_horizon,
             latency_ms=latency_ms,
             direction=d,
+            fee_bps=fee_bps,
+            stamp_duty_bps=stamp_duty_bps,
+            max_wait_ms=max_wait_ms,
+            cancel_latency_ms=cancel_latency_ms,
+            chase_on_timeout=chase_on_timeout,
+            sim_qty=sim_qty,
         )
         rec.diagnostics = diag
         return diag
@@ -665,12 +767,21 @@ async def live_ingest(req: LiveIngestReq) -> dict[str, Any]:
 def live_open_session(symbol: str) -> dict[str, Any]:
     live_hub.ensure_initialized()
     feed = live_hub.feeds.get(symbol)
-    if not feed or not feed.order_csv or not feed.trade_csv:
-        raise HTTPException(status_code=404, detail=f"标的 {symbol} 无可切换的历史双表文件")
-    sess = store.load_dual_csv(
-        feed.order_csv, feed.trade_csv, exchange=feed.exchange, symbol=feed.symbol, label=f"{feed.name} {feed.symbol} ({feed.exchange} 实盘回溯)"
-    )
-    return sess.summary()
+    if not feed:
+        raise HTTPException(status_code=404, detail=f"标的 {symbol} 不存在")
+    if feed.message_csv:
+        sess = store.load_lobster(feed.symbol)
+        return sess.summary()
+    if feed.order_csv and feed.trade_csv:
+        sess = store.load_dual_csv(
+            feed.order_csv,
+            feed.trade_csv,
+            exchange=feed.exchange,
+            symbol=feed.symbol,
+            label=f"{feed.name} {feed.symbol} ({feed.exchange} 实盘回溯)",
+        )
+        return sess.summary()
+    raise HTTPException(status_code=404, detail=f"标的 {symbol} 无可切换的历史文件")
 
 
 @app.websocket("/ws/live")
@@ -680,8 +791,10 @@ async def ws_live(websocket: WebSocket) -> None:
     try:
         await websocket.send_json({**live_hub.snapshot_all(), "type": "live_tick"})
         while True:
-            _ = await asyncio.wait_for(websocket.receive_text(), timeout=60.0)
-    except (WebSocketDisconnect, asyncio.TimeoutError, Exception):
+            msg = await websocket.receive_text()
+            if msg == "ping":
+                await websocket.send_text("pong")
+    except (WebSocketDisconnect, Exception):
         live_ws_clients.discard(websocket)
 
 
@@ -691,8 +804,10 @@ async def ws_session(websocket: WebSocket, sid: str) -> None:
     ws_clients.setdefault(sid, set()).add(websocket)
     try:
         while True:
-            _ = await asyncio.wait_for(websocket.receive_text(), timeout=60.0)
-    except (WebSocketDisconnect, asyncio.TimeoutError, Exception):
+            msg = await websocket.receive_text()
+            if msg == "ping":
+                await websocket.send_text("pong")
+    except (WebSocketDisconnect, Exception):
         ws_clients.get(sid, set()).discard(websocket)
 
 

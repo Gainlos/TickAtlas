@@ -17,8 +17,9 @@ from typing import Any
 import numpy as np
 
 from ..adapters.schema import ASK, BID, KIND_ADD, KIND_CANCEL, KIND_FILL
-from .clock import CONTINUOUS_START_US, DAY_BUFFER_END_S, SECOND, TRADING_END_US, format_session_us
+from .clock import SECOND, format_session_us, get_calendar
 from .orderbook import MarketTape
+from .rust_backend import is_rust_available, pyramid_frame_rg8_rust
 
 BUDGET_COLS = 640
 PHYSICAL_STEPS_US = [
@@ -86,13 +87,19 @@ def compute_frame(
     agg = agg if agg in ("tw_avg", "max", "last") else "tw_avg"
     max_cols = max(64, min(960, int(max_cols)))
 
+    cal = get_calendar(tape.calendar)
+    trading_end_us = cal.trading_end_s * SECOND
+    cont_start_us = cal.continuous_start_s * SECOND
+    day_buf_end_us = cal.day_buffer_end_s * SECOND
+    lunch_fold_us = cal.lunch_fold_s * SECOND
+
     # 1. Resolve viewport range in the active clock coordinate system
     if clock == "physical":
-        domain_min, domain_max = 0.0, float(TRADING_END_US)
-        c_start = float(CONTINUOUS_START_US if start is None else start)
-        c_end = float(TRADING_END_US if end is None else end)
+        domain_min, domain_max = 0.0, float(trading_end_us)
+        c_start = float(cont_start_us if start is None else start)
+        c_end = float(trading_end_us if end is None else end)
         c_start = max(domain_min, min(domain_max - 200_000, c_start))
-        c_end = max(c_start + 200_000, min(float(DAY_BUFFER_END_S * SECOND), c_end))
+        c_end = max(c_start + 200_000, min(float(day_buf_end_us), c_end))
         first_idx = max(0, tape.before(int(c_start)) + 1)
         stop_idx = min(tape.n, tape.before(int(c_end)) + 1)
     elif clock == "event":
@@ -148,6 +155,7 @@ def compute_frame(
     low_tick = 10**9
     high_tick = -10**9
     step_label = "1:1 逐笔"
+    rust_rg8_result: tuple[str, int, int, int, int] | None = None
 
     def _update_tick_bounds(level_map: dict[tuple[int, int], float], tk_a: int = 0, tk_b: int = 0) -> None:
         nonlocal low_tick, high_tick
@@ -338,8 +346,8 @@ def compute_frame(
         far_ask_col.append(f_ask)
         far_bid_col.append(f_bid)
         col_meta.append({
-            "tStart": format_session_us(int(tape.ts_us[i0]) if i0 < tape.n else t_end_us, 3),
-            "tEnd": format_session_us(t_end_us, 3),
+            "tStart": format_session_us(int(tape.ts_us[i0]) if i0 < tape.n else t_end_us, 3, calendar=tape.calendar),
+            "tEnd": format_session_us(t_end_us, 3, calendar=tape.calendar),
             "events": i1 - i0,
             "firstIdx": i0,
             "stopIdx": i1,
@@ -379,46 +387,151 @@ def compute_frame(
             step = next((s for s in PHYSICAL_STEPS_US if span / s <= max_cols), PHYSICAL_STEPS_US[-1])
             step_label = f"{step // SECOND}s/列" if step >= SECOND else f"{step // 1000}ms/列"
             if step >= SECOND:
-                step_s = step // SECOND
+                # Build aligned [cur_t, nxt_t) grid + [s0, s1) second ranges
+                grid_starts: list[int] = []
+                grid_ends: list[int] = []
+                s0_list: list[int] = []
+                s1_list: list[int] = []
                 cur_t = int(c_start)
                 while cur_t < int(c_end):
                     nxt_t = min(int(c_end), ((cur_t // step) + 1) * step)
-                    s0 = cur_t // SECOND
-                    s1 = max(s0 + 1, (nxt_t + SECOND - 1) // SECOND)
-                    lmap, info = _merge_seconds_range(s0, s1)
-                    _update_tick_bounds(lmap, int(round(info["bid1"] * 100)), int(round(info["ask1"] * 100)))
-                    cols_levels.append(lmap)
-                    col_starts.append(float(cur_t))
-                    col_ends.append(float(nxt_t))
-                    col_end_idxs.append(info["endIdx"])
-                    fo, fh, fl, fc = info["m4"]
-                    m4_o.append(fo)
-                    m4_h.append(fh)
-                    m4_l.append(fl)
-                    m4_c.append(fc)
-                    mid_line.append(info["mid"])
-                    vwap_line.append(info["vwap"])
-                    twap_line.append(info["twap"])
-                    best_bid_line.append(info["bid1"])
-                    best_ask_line.append(info["ask1"])
-                    cvd_line.append(info["cvd"])
-                    buy_vol_col.append(info["buyVol"])
-                    sell_vol_col.append(info["sellVol"])
-                    cancel_vol_col.append(info["cancelVol"])
-                    ofi_col.append(info["ofi"])
-                    spread_col.append(info["spread"])
-                    far_ask_col.append(info["farAsk"])
-                    far_bid_col.append(info["farBid"])
-                    col_meta.append({
-                        "tStart": format_session_us(cur_t, 0),
-                        "tEnd": format_session_us(nxt_t, 0, closing=(nxt_t == 8100 * SECOND)),
-                        "events": info["events"],
-                        "addQty": info["addQty"],
-                        "fillQty": info["fillQty"],
-                        "cancelQty": info["cancelQty"],
-                        "stopIdx": info["endIdx"],
-                    })
+                    s0 = max(0, min(pyr.n_seconds - 1, cur_t // SECOND))
+                    s1 = max(s0 + 1, min(pyr.n_seconds, (nxt_t + SECOND - 1) // SECOND))
+                    grid_starts.append(cur_t)
+                    grid_ends.append(nxt_t)
+                    s0_list.append(s0)
+                    s1_list.append(s1)
                     cur_t = nxt_t
+
+                n_c = len(s0_list)
+                if n_c > 0 and is_rust_available():
+                    s0_arr = np.array(s0_list, dtype=np.int32)
+                    s1_arr = np.array(s1_list, dtype=np.int32)
+                    end_s = s1_arr - 1
+
+                    # Vectorized prefix sums for all scalar 1s primitives (< 0.3ms!)
+                    def _csum_range(arr: np.ndarray) -> np.ndarray:
+                        cs = np.empty(len(arr) + 1, dtype=np.float64)
+                        cs[0] = 0.0
+                        np.cumsum(arr, dtype=np.float64, out=cs[1:])
+                        return cs[s1_arr] - cs[s0_arr]
+
+                    buy_v_a = _csum_range(prim.buy_vol)
+                    sell_v_a = _csum_range(prim.sell_vol)
+                    can_v_a = _csum_range(prim.cancel_vol)
+                    ofi_a = _csum_range(prim.ofi_1)
+                    fa_a = _csum_range(prim.far_cancel_ask)
+                    fb_a = _csum_range(prim.far_cancel_bid)
+                    ev_cnt_a = _csum_range(prim.event_count).astype(np.int64)
+
+                    b1_px = prim.bid1_px[end_s]
+                    a1_px = prim.ask1_px[end_s]
+                    b1_tk = np.rint(b1_px * 100.0).astype(np.int32)
+                    a1_tk = np.rint(a1_px * 100.0).astype(np.int32)
+
+                    log_cap_fast = (
+                        float(np.log1p(color_scale_max_qty))
+                        if color_scale_max_qty and color_scale_max_qty > 0
+                        else tape.stats["maxLogQty"]
+                    )
+                    tex_b64_r, tex_w_r, tex_h_r, lt_r, ht_r, add_a, fill_a, can_a = pyramid_frame_rg8_rust(
+                        pyr, s0_arr, s1_arr, b1_tk, a1_tk, agg, log_cap_fast
+                    )
+                    rust_rg8_result = (tex_b64_r, tex_w_r, tex_h_r, lt_r, ht_r)
+                    low_tick, high_tick = lt_r, ht_r
+
+                    col_starts = [float(x) for x in grid_starts]
+                    col_ends = [float(x) for x in grid_ends]
+                    col_end_idxs = prim.event_end_idx[end_s].astype(int).tolist()
+                    mid_line = prim.mid[end_s].tolist()
+                    vwap_line = prim.vwap[end_s].tolist()
+                    twap_line = prim.twap[end_s].tolist()
+                    best_bid_line = b1_px.tolist()
+                    best_ask_line = a1_px.tolist()
+                    cvd_line = prim.cvd[end_s].tolist()
+                    spread_col = prim.spread[end_s].tolist()
+                    buy_vol_col = buy_v_a.tolist()
+                    sell_vol_col = sell_v_a.tolist()
+                    cancel_vol_col = can_v_a.tolist()
+                    ofi_col = ofi_a.tolist()
+                    far_ask_col = fa_a.tolist()
+                    far_bid_col = fb_a.tolist()
+
+                    ht_arr = prim.has_trade
+                    p_m4o = prim.m4_open
+                    p_m4h = prim.m4_high
+                    p_m4l = prim.m4_low
+                    p_m4c = prim.m4_close
+                    for ci in range(n_c):
+                        sa = s0_list[ci]
+                        sb = s1_list[ci]
+                        tr_s = ht_arr[sa:sb]
+                        if np.any(tr_s):
+                            idxs = np.nonzero(tr_s)[0] + sa
+                            m4_o.append(float(p_m4o[idxs[0]]))
+                            m4_h.append(float(np.max(p_m4h[idxs])))
+                            m4_l.append(float(np.min(p_m4l[idxs])))
+                            m4_c.append(float(p_m4c[idxs[-1]]))
+                        else:
+                            ref = float(p_m4c[sb - 1])
+                            m4_o.append(ref)
+                            m4_h.append(ref)
+                            m4_l.append(ref)
+                            m4_c.append(ref)
+                        col_meta.append({
+                            "tStart": format_session_us(grid_starts[ci], 0, calendar=tape.calendar),
+                            "tEnd": format_session_us(
+                                grid_ends[ci],
+                                0,
+                                closing=(lunch_fold_us > 0 and grid_ends[ci] == lunch_fold_us),
+                                calendar=tape.calendar,
+                            ),
+                            "events": int(ev_cnt_a[ci]),
+                            "addQty": int(add_a[ci]),
+                            "fillQty": int(fill_a[ci]),
+                            "cancelQty": int(can_a[ci]),
+                            "stopIdx": col_end_idxs[ci],
+                        })
+                else:
+                    for ci in range(n_c):
+                        lmap, info = _merge_seconds_range(s0_list[ci], s1_list[ci])
+                        _update_tick_bounds(lmap, int(round(info["bid1"] * 100)), int(round(info["ask1"] * 100)))
+                        cols_levels.append(lmap)
+                        col_starts.append(float(grid_starts[ci]))
+                        col_ends.append(float(grid_ends[ci]))
+                        col_end_idxs.append(info["endIdx"])
+                        fo, fh, fl, fc = info["m4"]
+                        m4_o.append(fo)
+                        m4_h.append(fh)
+                        m4_l.append(fl)
+                        m4_c.append(fc)
+                        mid_line.append(info["mid"])
+                        vwap_line.append(info["vwap"])
+                        twap_line.append(info["twap"])
+                        best_bid_line.append(info["bid1"])
+                        best_ask_line.append(info["ask1"])
+                        cvd_line.append(info["cvd"])
+                        buy_vol_col.append(info["buyVol"])
+                        sell_vol_col.append(info["sellVol"])
+                        cancel_vol_col.append(info["cancelVol"])
+                        ofi_col.append(info["ofi"])
+                        spread_col.append(info["spread"])
+                        far_ask_col.append(info["farAsk"])
+                        far_bid_col.append(info["farBid"])
+                        col_meta.append({
+                            "tStart": format_session_us(grid_starts[ci], 0, calendar=tape.calendar),
+                            "tEnd": format_session_us(
+                                grid_ends[ci],
+                                0,
+                                closing=(lunch_fold_us > 0 and grid_ends[ci] == lunch_fold_us),
+                                calendar=tape.calendar,
+                            ),
+                            "events": info["events"],
+                            "addQty": info["addQty"],
+                            "fillQty": info["fillQty"],
+                            "cancelQty": info["cancelQty"],
+                            "stopIdx": info["endIdx"],
+                        })
             else:
                 cur_t = int(c_start)
                 i_cur = first_idx
@@ -439,7 +552,8 @@ def compute_frame(
         else:
             v_span = max(1.0, c_end - c_start)
             step_v = v_span / max_cols
-            step_label = f"{int(round(step_v)):,} 手/列"
+            vol_unit = "股" if cal.id == "US_NASDAQ" else "手"
+            step_label = f"{int(round(step_v)):,} {vol_unit}/列"
             for c_k in range(max_cols):
                 v0 = c_start + c_k * step_v
                 v1 = c_start + (c_k + 1) * step_v
@@ -472,7 +586,7 @@ def compute_frame(
             "idx": int(idx),
             "x": _coord_of_event(idx),
             "tsUs": int(tape.ts_us[idx]),
-            "timeStr": format_session_us(int(tape.ts_us[idx]), 6),
+            "timeStr": format_session_us(int(tape.ts_us[idx]), 6, calendar=tape.calendar),
             "tick": tk,
             "price": tk / 100.0,
             "qty": int(tape.qty[idx]),
@@ -510,17 +624,18 @@ def compute_frame(
 
     markers.sort(key=lambda m: m["idx"])
 
-    # Ensure valid tick bounds with margin
-    if low_tick > high_tick:
-        ref_t = int(round(tape.stats["close"] * 100)) or 2500
-        low_tick, high_tick = ref_t - 10, ref_t + 10
-    margin = max(2, int(np.ceil((high_tick - low_tick) * 0.08)))
-    low_tick = max(1, low_tick - margin)
-    high_tick = high_tick + margin
-
     # Encode dynamic-window WebGL2 RG8 texture using locked log color scale
     log_cap = float(np.log1p(color_scale_max_qty)) if color_scale_max_qty and color_scale_max_qty > 0 else tape.stats["maxLogQty"]
-    tex_b64, tex_w, tex_h = _encode_heatmap_rg8(cols_levels, low_tick, high_tick, log_cap)
+    if rust_rg8_result is not None:
+        tex_b64, tex_w, tex_h, low_tick, high_tick = rust_rg8_result
+    else:
+        if low_tick > high_tick:
+            ref_t = int(round(tape.stats["close"] * 100)) or 2500
+            low_tick, high_tick = ref_t - 10, ref_t + 10
+        margin = max(2, int(np.ceil((high_tick - low_tick) * 0.08)))
+        low_tick = max(1, low_tick - margin)
+        high_tick = high_tick + margin
+        tex_b64, tex_w, tex_h = _encode_heatmap_rg8(cols_levels, low_tick, high_tick, log_cap)
 
     # Align active Alpha factor series (supports ANY grid: 1s, 100ms, 500ms, event_bar, volume_bar!)
     alpha_payload = None
@@ -555,6 +670,7 @@ def compute_frame(
         "empty": False,
         "clock": clock,
         "agg": agg,
+        "calendar": cal.to_dict(),
         "range": {"start": c_start, "end": c_end, "domainMin": domain_min, "domainMax": domain_max},
         "eventRange": {"first": first_idx, "stop": stop_idx, "visible": visible_events},
         "priceBounds": {
