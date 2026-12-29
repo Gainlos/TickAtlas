@@ -55,6 +55,7 @@ export const DEFAULT_CN_CALENDAR: MarketCalendarInfo = {
   hasPriceLimits: true,
   qtyScale: 1,
   qtyUnit: '手',
+  tickSizeCents: 1,
 }
 
 export function formatSessionUs(
@@ -340,7 +341,8 @@ export class WorkbenchCanvas {
     // Far-depth pull vertical highlights on overview
     const scale = cal.qtyScale ?? 1
     const isCrypto = cal.id.startsWith('CRYPTO_')
-    const farThresh = isCrypto ? 5 * scale : cal.id === 'US_NASDAQ' ? 1200 : 3000
+    const isCme = cal.id.startsWith('CME_')
+    const farThresh = isCrypto ? 5 * scale : isCme ? 80 : cal.id === 'US_NASDAQ' ? 1200 : 3000
     for (let i = 0; i < far.length; i++) {
       if (far[i] > farThresh) {
         const x = (i / Math.max(1, far.length - 1)) * w
@@ -499,11 +501,21 @@ export class WorkbenchCanvas {
     ctx.rect(plot.left, plot.top, plot.width, plot.height)
     ctx.clip()
 
-    // 1. Price horizontal grid
+    // 1. Price horizontal grid (snapped to native exchange tickSizeCents for CME ES/GC/NQ)
+    const cal = f.calendar ?? DEFAULT_CN_CALENDAR
+    const baseTick = Math.max(1, cal.tickSizeCents ?? 1)
     const pxPerTick = plot.height / Math.max(1, f.priceBounds.highTick - f.priceBounds.lowTick)
-    const rawTickStep = Math.max(1, Math.ceil(36 / Math.max(1e-6, pxPerTick)))
-    const mag = 10 ** Math.floor(Math.log10(rawTickStep))
-    const tickStep = ([1, 2, 5, 10].find((k) => k * mag >= rawTickStep) ?? 10) * mag
+    const rawTickStep = Math.max(baseTick, Math.ceil(36 / Math.max(1e-6, pxPerTick)))
+    let tickStep: number
+    if (baseTick > 1) {
+      const mult = Math.ceil(rawTickStep / baseTick)
+      const mMag = 10 ** Math.floor(Math.log10(Math.max(1, mult)))
+      const niceM = ([1, 2, 4, 5, 10].find((k) => k * mMag >= mult) ?? 10) * mMag
+      tickStep = baseTick * niceM
+    } else {
+      const mag = 10 ** Math.floor(Math.log10(rawTickStep))
+      tickStep = ([1, 2, 5, 10].find((k) => k * mag >= rawTickStep) ?? 10) * mag
+    }
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.11)'
     ctx.lineWidth = 0.75
     for (let tk = Math.ceil(f.priceBounds.lowTick / tickStep) * tickStep; tk <= f.priceBounds.highTick; tk += tickStep) {
@@ -515,7 +527,6 @@ export class WorkbenchCanvas {
     }
 
     // 1b. Limit-Up (涨停) & Limit-Down (跌停) horizontal reference lines (when market has price limits)
-    const cal = f.calendar ?? DEFAULT_CN_CALENDAR
     const { limitUp, limitDown } = f.priceBounds
     if (cal.hasPriceLimits && limitUp && limitUp >= low && limitUp <= high) {
       const ly = Math.round(yOf(limitUp)) + 0.5
@@ -660,8 +671,17 @@ export class WorkbenchCanvas {
     // 4. Foreground Discrete Events (Trades, Cancels, Big Adds, Focus Order Lifeline)
     const qtyScale = cal.qtyScale ?? 1
     const isCrypto = cal.id.startsWith('CRYPTO_')
-    const qtyNorm = qtyScale > 1 ? qtyScale / 100 : 1
-    const majorCancelThresh = isCrypto ? 10 * qtyScale : 5000
+    const isCme = cal.id.startsWith('CME_')
+    let maxMarkerQ = 1
+    if (this.layers.markers && f.markers.length > 0) {
+      for (const m of f.markers) {
+        if (m.qty > maxMarkerQ) maxMarkerQ = m.qty
+      }
+    }
+    const baseNorm = qtyScale > 1 ? qtyScale / 100 : isCme ? 0.08 : 1
+    const qtyNorm = Math.max(baseNorm, maxMarkerQ / 2500)
+    const majorCancelThresh = Math.max(isCrypto ? 10 * qtyScale : isCme ? 40 : 5000, maxMarkerQ * 0.22)
+    const maxR = f.trust.isLossless ? 9.0 : 6.8
     if (this.layers.markers) {
       const focusedPts: { x: number; y: number; r: number }[] = []
       for (const m of f.markers) {
@@ -672,10 +692,10 @@ export class WorkbenchCanvas {
         const effQ = m.qty / qtyNorm
         const r =
           m.kind === 1
-            ? Math.max(2.6, Math.min(10, 1.8 + Math.sqrt(effQ) * 0.14))
+            ? Math.max(2.2, Math.min(maxR, 1.8 + Math.sqrt(effQ) * 0.11))
             : m.kind === 2
-              ? Math.max(3.5, Math.min(9.5, 2.5 + Math.sqrt(effQ) * 0.08))
-              : Math.max(3.2, Math.min(8, 2.2 + Math.sqrt(effQ) * 0.05))
+              ? Math.max(3.0, Math.min(maxR, 2.2 + Math.sqrt(effQ) * 0.09))
+              : Math.max(2.6, Math.min(maxR - 0.8, 2.0 + Math.sqrt(effQ) * 0.06))
 
         if (m.kind === 1) {
           // FILL: bubble colored by real aggressor (+1 Buy = red-pink, -1 Sell = teal, 0 Auction = amber)
@@ -820,9 +840,9 @@ export class WorkbenchCanvas {
     const isUs = cal.id === 'US_NASDAQ'
     const colSec = f.clock === 'physical' ? Math.max(1, fSpan / Math.max(1, nCols) / 1_000_000) : 5
     const cryptoScale = Math.max(1, Math.sqrt(colSec))
-    const farHigh = isCrypto ? 60 * cryptoScale * qtyScale : isUs ? 1000 : 4000
-    const farLow = isCrypto ? 15 * cryptoScale * qtyScale : isUs ? 100 : 200
-    const farScale = isCrypto ? 160 * cryptoScale * qtyScale : isUs ? 3500 : 12000
+    const farHigh = isCrypto ? 60 * cryptoScale * qtyScale : isCme ? 150 : isUs ? 1000 : 4000
+    const farLow = isCrypto ? 15 * cryptoScale * qtyScale : isCme ? 25 : isUs ? 100 : 200
+    const farScale = isCrypto ? 160 * cryptoScale * qtyScale : isCme ? 450 : isUs ? 3500 : 12000
     ctx.save()
     ctx.beginPath()
     ctx.rect(plot.left, 0, plot.width, h)
@@ -927,6 +947,7 @@ export class WorkbenchCanvas {
     const cal = f.calendar ?? DEFAULT_CN_CALENDAR
     const qtyScale = cal.qtyScale ?? 1
     const isCrypto = cal.id.startsWith('CRYPTO_')
+    const isCme = cal.id.startsWith('CME_')
     let labelTop = ''
     let labelBot = ''
 
@@ -975,7 +996,13 @@ export class WorkbenchCanvas {
         for (let i = iVis0; i <= iVis1; i++) sumC += cols.cancelVol[i]
         avgCancel = sumC / Math.max(1, iVis1 - iVis0 + 1)
       }
-      const cancelSpikeMin = isCrypto ? Math.max(50 * qtyScale, avgCancel * 3.2) : cal.id === 'US_NASDAQ' ? 800 : 2000
+      const cancelSpikeMin = isCrypto
+        ? Math.max(50 * qtyScale, avgCancel * 3.2)
+        : isCme
+          ? 120
+          : cal.id === 'US_NASDAQ'
+            ? 800
+            : 2000
       for (let i = 0; i < nCols; i++) {
         const cx = xOf((cols.starts[i] + cols.ends[i]) * 0.5)
         if (cx + barW < PAD.left || cx - barW > PAD.left + plotW) continue

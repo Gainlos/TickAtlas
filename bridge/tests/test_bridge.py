@@ -564,3 +564,213 @@ def test_binance_btcusdt_raw_slice_and_price_binning(tmp_path: Path) -> None:
     assert ev.status_code == 200
     reg_keys = {r["key"] for r in ev.json()["diagnostics"]["regimes"]}
     assert {"crypto_q1", "crypto_q2", "crypto_q3", "crypto_q4", "high_vol", "low_vol"}.issubset(reg_keys)
+
+
+def test_cme_databento_mbo_l3_and_ashare_cn_catalog(tmp_path: Path) -> None:
+    """Verify CME Globex / Databento MBO L3 state machine (R/A/M/C/F/T), FIFO queue priority,
+    native $0.25 tick heatmap binning (zero black gaps), L3 Maker sim, and Chinese A-share Parquet pairing."""
+    import base64
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    import duckdb
+
+    from tickatlas_bridge.adapters.cme_mbo import load_cme_mbo_slice
+    from tickatlas_bridge.engine.clock import SECOND, format_session_us
+
+    ny = ZoneInfo("America/New_York")
+    t0800 = int(datetime(2026, 11, 9, 8, 0, 0, tzinfo=ny).timestamp() * 1e9)
+    t0930 = int(datetime(2026, 11, 9, 9, 30, 0, tzinfo=ny).timestamp() * 1e9)
+    ns_s = 1_000_000_000
+    px = lambda d: int(round(d * 1e9))
+
+    # Build real-schema Databento/CME MBO Parquet with outright ESZ6 + spread ESZ6-ESH7
+    rows = [
+        # Book clear + pre-slice snapshot orders at 08:00 NY
+        (t0800, t0800, 1, "R", "N", 9223372036854775807, 0, 1, 0, 128, 0, 1, "ESZ6"),
+        (t0800 + 1000, t0800 + 1000, 1, "A", "B", px(6000.00), 80, 1, 1001, 32, 0, 2, "ESZ6"),
+        (t0800 + 2000, t0800 + 2000, 1, "A", "B", px(6000.00), 50, 1, 1002, 32, 0, 3, "ESZ6"),
+        (t0800 + 3000, t0800 + 3000, 1, "A", "B", px(5999.75), 120, 1, 1003, 32, 0, 4, "ESZ6"),
+        (t0800 + 4000, t0800 + 4000, 1, "A", "A", px(6000.25), 90, 1, 2001, 32, 0, 5, "ESZ6"),
+        (t0800 + 5000, t0800 + 5000, 1, "A", "A", px(6000.50), 140, 1, 2002, 32, 0, 6, "ESZ6"),
+        # Calendar spread row (must be ignored when auto-selecting front outright ESZ6)
+        (t0800 + 6000, t0800 + 6000, 2, "A", "B", px(-12.50), 20, 1, 9001, 32, 0, 7, "ESZ6-ESH7"),
+        # --- Inside 09:30–10:30 NY slice ---
+        # 09:30:01: In-place Modify size down on 1001 (80 -> 60): must KEEP FIFO rank #1 ahead of 1002!
+        (t0930 + 1 * ns_s, t0930 + 1 * ns_s, 1, "M", "B", px(6000.00), 60, 1, 1001, 128, 0, 8, "ESZ6"),
+        # 09:30:02: Passive fill of 30 contracts on Ask 2001 @ 6000.25 (+ matching 'T' print -> zero double-count!)
+        (t0930 + 2 * ns_s, t0930 + 2 * ns_s, 1, "T", "B", px(6000.25), 30, 1, 0, 0, 0, 9, "ESZ6"),
+        (t0930 + 2 * ns_s + 50, t0930 + 2 * ns_s + 50, 1, "F", "A", px(6000.25), 30, 1, 2001, 128, 0, 10, "ESZ6"),
+        # 09:30:03: Price-move Modify on 1003 (5999.75 -> 6000.00, size 40): moves behind 1001 & 1002!
+        (t0930 + 3 * ns_s, t0930 + 3 * ns_s, 1, "M", "B", px(6000.00), 40, 1, 1003, 128, 0, 11, "ESZ6"),
+        # 09:30:04: Partial cancel 10 on Ask 2002 (140 -> 130)
+        (t0930 + 4 * ns_s, t0930 + 4 * ns_s, 1, "C", "A", px(6000.50), 10, 1, 2002, 128, 0, 12, "ESZ6"),
+        # 09:30:05: Aggressive sell hitting Bid 1001 @ 6000.00 for 25 contracts (leaves 35 on 1001)
+        (t0930 + 5 * ns_s, t0930 + 5 * ns_s, 1, "T", "A", px(6000.00), 25, 1, 0, 0, 0, 13, "ESZ6"),
+        (t0930 + 5 * ns_s + 50, t0930 + 5 * ns_s + 50, 1, "F", "B", px(6000.00), 25, 1, 1001, 128, 0, 14, "ESZ6"),
+    ]
+    mbo_pq = tmp_path / "es-mbo-2026-11-09.parquet"
+    con = duckdb.connect(":memory:")
+    con.execute(
+        """
+        CREATE TABLE m (
+            ts_recv UBIGINT, ts_event UBIGINT, instrument_id UINTEGER,
+            action VARCHAR, side VARCHAR, price BIGINT, size UINTEGER,
+            channel_id UTINYINT, order_id UBIGINT, flags UTINYINT,
+            ts_in_delta INTEGER, sequence UINTEGER, symbol VARCHAR
+        )
+        """
+    )
+    con.executemany("INSERT INTO m VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    con.execute(f"COPY m TO '{mbo_pq.as_posix()}' (FORMAT PARQUET)")
+    con.close()
+
+    stream = load_cme_mbo_slice(str(mbo_pq), start_min=9 * 60 + 30, end_min=10 * 60 + 30)
+    assert stream.exchange == "CME"
+    assert stream.symbol == "ESZ6"
+    assert stream.calendar == "CME_EST_0930_1030_T25"
+    assert format_session_us(0, 0, calendar=stream.calendar) == "09:30:00"
+    assert format_session_us(3600 * SECOND, 0, calendar=stream.calendar) == "10:30:00"
+
+    tape = build_market_tape(stream)
+    # Zero double-counting: totalVol = 30 (buy) + 25 (sell) = 55 contracts
+    assert tape.stats["totalVol"] == 55
+    assert tape.stats["buyVol"] == 30
+    assert tape.stats["sellVol"] == 25
+    assert tape.stats["cvd"] == 5
+    vb = (tape.best_bid_tick > 0) & (tape.best_ask_tick > 0)
+    assert int(np.count_nonzero(tape.best_bid_tick[vb] >= tape.best_ask_tick[vb])) == 0
+
+    # Verify exact L3 FIFO queue order at 6000.00: [1001 (rem 35), 1002 (50), 1003 (40)]!
+    bk = tape.book_l3_at(tape.n - 1, depth=10, max_bricks_per_level=16)
+    bid1 = bk["bids"][0]
+    assert bid1["tick"] == 600_000 and bid1["qty"] == 125
+    assert [b["orderId"] for b in bid1["bricks"]] == [1001, 1002, 1003]
+    assert [b["qty"] for b in bid1["bricks"]] == [35, 50, 40]
+    assert bk["asks"][0]["tick"] == 600_025 and bk["asks"][0]["qty"] == 60
+    assert bk["asks"][1]["tick"] == 600_050 and bk["asks"][1]["qty"] == 130
+
+    # Verify full single-order lifecycle for 1001
+    lc = tape.order_lifecycle(1001)
+    assert lc is not None and lc["initQty"] == 80 and lc["canceledQty"] == 20 and lc["filledQty"] == 25 and lc["remainingQty"] == 35
+
+    # Verify native $0.25 tick binning (priceBinTicks == 25 -> zero empty black gaps!)
+    fr = compute_frame(tape, clock="physical", agg="tw_avg", max_cols=120)
+    assert fr["calendar"]["tickSizeCents"] == 25
+    assert fr["heatmap"]["priceBinTicks"] == 25
+    raw_rg8 = np.frombuffer(base64.b64decode(fr["heatmap"]["data"]), dtype=np.uint8)
+    assert raw_rg8.size == fr["heatmap"]["width"] * fr["heatmap"]["height"] * 2
+    assert int(raw_rg8.max()) > 0
+
+    # Verify FastAPI CME catalog, inspect-csv auto-detect, load-paths & 6-regime CME diagnostics
+    client = TestClient(app)
+    cat_c = client.get("/api/datasets/cme")
+    assert cat_c.status_code == 200
+    assert {"ES", "GC", "NQ"}.issubset({d["symbol"] for d in cat_c.json()["datasets"]})
+
+    insp = client.post("/api/sessions/inspect-csv", json={"path": str(mbo_pq)})
+    assert insp.status_code == 200 and insp.json()["guessedExchange"] == "cme_mbo"
+
+    ld = client.post(
+        "/api/sessions/load-paths",
+        json={"orderCsv": str(mbo_pq), "mode": "cme_mbo", "startMin": 570, "endMin": 630},
+    )
+    assert ld.status_code == 200 and ld.json()["exchange"] == "CME"
+    ev = client.post(
+        f"/api/sessions/{ld.json()['sessionId']}/alpha/eval",
+        json={"name": "ES_OFI", "code": "alpha = cols.ofi_1", "grid": "1s", "threshold": 1.0, "feeBps": 0.05, "stampDutyBps": 0.0, "simQty": 5},
+    )
+    assert ev.status_code == 200
+    reg_keys = {r["key"] for r in ev.json()["diagnostics"]["regimes"]}
+    assert {"cme_q1", "cme_q2", "cme_q3", "cme_q4", "high_vol", "low_vol"}.issubset(reg_keys)
+
+    # Verify Chinese A-share HuggingFace Parquet directory auto-pairing (逐笔委托.parquet + 逐笔成交.parquet)
+    cn_dir = tmp_path / "20260105"
+    cn_dir.mkdir()
+    con2 = duckdb.connect(":memory:")
+    con2.execute("CREATE TABLE o (证券代码 VARCHAR, 时间 VARCHAR, 委托序号 BIGINT, 价格 DOUBLE, 数量 BIGINT, 方向 VARCHAR)")
+    con2.execute("INSERT INTO o VALUES ('000001.SZ', '09:30:00.100', 1, 10.50, 1000, 'B')")
+    con2.execute(f"COPY o TO '{(cn_dir / '逐笔委托.parquet').as_posix()}' (FORMAT PARQUET)")
+    con2.execute("CREATE TABLE t (证券代码 VARCHAR, 时间 VARCHAR, 成交序号 BIGINT, 叫买序号 BIGINT, 叫卖序号 BIGINT, 价格 DOUBLE, 数量 BIGINT, 买卖标志 VARCHAR)")
+    con2.execute("INSERT INTO t VALUES ('000001.SZ', '09:30:01.100', 2, 1, 0, 10.50, 500, 'B')")
+    con2.execute(f"COPY t TO '{(cn_dir / '逐笔成交.parquet').as_posix()}' (FORMAT PARQUET)")
+    con2.close()
+    cat_cn = scan_local_catalog(str(tmp_path))
+    assert any("逐笔委托" in p["orderCsv"] and "逐笔成交" in p["tradeCsv"] for p in cat_cn["pairs"])
+    assert any(f["kind"] == "databento_mbo" for f in cat_cn["files"])
+
+
+def test_wind_szse_ex_order_id_best_own_and_chinext_price_cage(tmp_path: Path) -> None:
+    """Verify Wind/SZSE HF Parquet schema (ex_order_id over all-zero order_id),
+    ORD_BEST_OWN ('U') dummy-price snapping, ChiNext 300xxx ±2% price-cage holding queue,
+    and full-market multi-symbol auto-selection."""
+    import duckdb
+
+    ord_pq = tmp_path / "逐笔委托.parquet"
+    trd_pq = tmp_path / "逐笔成交.parquet"
+    con = duckdb.connect(":memory:")
+    con.execute(
+        """
+        CREATE TABLE o (
+            wind_code VARCHAR, ex_code VARCHAR, date INTEGER, time UINTEGER,
+            order_id BIGINT, ex_order_id BIGINT, order_type VARCHAR,
+            order_code VARCHAR, price DOUBLE, volume DOUBLE
+        )
+        """
+    )
+    con.execute(
+        """
+        CREATE TABLE t (
+            wind_code VARCHAR, ex_code VARCHAR, date INTEGER, time UINTEGER,
+            trade_id BIGINT, trade_code VARCHAR, order_code VARCHAR,
+            bs_flag VARCHAR, price DOUBLE, volume DOUBLE,
+            ask_order_id BIGINT, bid_order_id BIGINT
+        )
+        """
+    )
+    # 300059.SZ (ChiNext 20% + ±2% price cage) with Wind all-zero order_id + real ex_order_id
+    o_rows = [
+        # 09:30:00.100: Normal BBO @ 35.69 / 35.70 (price * 10000)
+        ("300059.SZ", "SZ", 20210208, 93000100, 0, 1001, "0", "B", 356900.0, 1000.0),
+        ("300059.SZ", "SZ", 20210208, 93000100, 0, 1002, "0", "S", 357000.0, 1000.0),
+        # 09:30:01.000: Wind SZSE 'U' (BestOwn) Ask with dummy price=10000 (¥1.00) -> MUST snap to Ask1 (¥35.70)!
+        ("300059.SZ", "SZ", 20210208, 93001000, 0, 1003, "U", "S", 10000.0, 500.0),
+        # 09:30:02.000: Extreme ChiNext limit buy @ ¥42.44 (> +2% cage ¥36.41) & sell @ ¥28.30 (< -2% cage ¥34.98) -> PARKED!
+        ("300059.SZ", "SZ", 20210208, 93002000, 0, 1004, "0", "B", 424400.0, 300.0),
+        ("300059.SZ", "SZ", 20210208, 93002100, 0, 1005, "0", "S", 283000.0, 400.0),
+        # Another stock with fewer rows to test multi-symbol auto-selection when symbol=None
+        ("000001.SZ", "SZ", 20210208, 93000100, 0, 2001, "0", "B", 200000.0, 100.0),
+    ]
+    t_rows = [
+        # 09:30:03.000: Partial fill of 200 on BestOwn Ask 1003 @ ¥35.70
+        ("300059.SZ", "SZ", 20210208, 93003000, 5001, "0", "0", "B", 357000.0, 200.0, 1003, 9999),
+        # 09:30:05.000: Cancel parked ChiNext cage orders 1004 & 1005 -> MUST cancel cleanly with unmatched_cancels == 0!
+        ("300059.SZ", "SZ", 20210208, 93005000, 5002, "C", "0", " ", 0.0, 300.0, 0, 1004),
+        ("300059.SZ", "SZ", 20210208, 93005100, 5003, "C", "0", " ", 0.0, 400.0, 1005, 0),
+    ]
+    con.executemany("INSERT INTO o VALUES (?,?,?,?,?,?,?,?,?,?)", o_rows)
+    con.executemany("INSERT INTO t VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", t_rows)
+    con.execute(f"COPY o TO '{ord_pq.as_posix()}' (FORMAT PARQUET)")
+    con.execute(f"COPY t TO '{trd_pq.as_posix()}' (FORMAT PARQUET)")
+    con.close()
+
+    # Auto-selects most active equity (300059.SZ) when symbol=None!
+    stream = load_dual_table_csv(str(ord_pq), str(trd_pq), exchange="auto", symbol=None)
+    assert stream.symbol == "300059.SZ"
+    tape = build_market_tape(stream)
+
+    # Zero crossed ticks across entire continuous trading!
+    cont = (tape.phase == 2) & (tape.best_bid_tick > 0) & (tape.best_ask_tick > 0)
+    assert int(np.count_nonzero(tape.best_bid_tick[cont] >= tape.best_ask_tick[cont])) == 0
+    assert tape.audit.unmatched_cancels == 0
+    assert tape.stats["totalVol"] == 200
+
+    # Verify BestOwn order 1003 snapped to ¥35.70 (1000 + 500 - 200 = 1300) and NO ¥1.00 / ¥42.44 / ¥28.30 in L3 DOM!
+    bk = tape.book_l3_at(tape.n - 1, depth=10, max_bricks_per_level=16)
+    assert len(bk["bids"]) == 1 and bk["bids"][0]["tick"] == 3569 and bk["bids"][0]["qty"] == 1000
+    assert len(bk["asks"]) == 1 and bk["asks"][0]["tick"] == 3570 and bk["asks"][0]["qty"] == 1300
+    assert sorted(b["orderId"] for b in bk["asks"][0]["bricks"]) == [1002, 1003]
+
+    # Verify bare 6-digit symbol filter also matches 300059.SZ
+    stream_bare = load_dual_table_csv(str(ord_pq), str(trd_pq), exchange="auto", symbol="300059")
+    assert stream_bare.symbol == "300059.SZ" and stream_bare.n == stream.n

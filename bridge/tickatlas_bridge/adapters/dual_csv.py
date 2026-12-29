@@ -129,7 +129,11 @@ def inspect_csv_headers(path: str, preview_rows: int = 3) -> dict[str, Any]:
         trade_map = resolve_columns(cols, TRADE_ALIASES)
         lower_set = {c.lower() for c in cols}
         guess = "mbo"
-        if "incremental_book_l2" in p.name.lower() or (
+        if {"ts_recv", "action", "order_id", "price", "size"} <= lower_set or (
+            {"ts_event", "action", "order_id", "price", "size"} <= lower_set
+        ):
+            guess = "cme_mbo"
+        elif "incremental_book_l2" in p.name.lower() or (
             {"exchange", "symbol", "timestamp", "is_snapshot", "side", "price", "amount"} <= lower_set
         ):
             guess = "binance"
@@ -168,7 +172,14 @@ def inspect_csv_headers(path: str, preview_rows: int = 3) -> dict[str, Any]:
 def _detect_exchange_auto(order_cols: list[str], trade_cols: list[str]) -> str:
     ol = {c.lower() for c in order_cols}
     tl = {c.lower() for c in trade_cols}
-    if "exectype" in tl or "bidapplseqnum" in tl or "offerapplseqnum" in tl or "applseqnum" in ol:
+    if (
+        "exectype" in tl
+        or "bidapplseqnum" in tl
+        or "offerapplseqnum" in tl
+        or "applseqnum" in ol
+        or "ex_order_id" in ol
+        or "bid_order_id" in tl
+    ):
         return "SZSE"
     if "bizindex" in ol or "bizindex" in tl or "tradebsflag" in tl or "tradebuyno" in tl or "buyorderno" in tl:
         return "SSE"
@@ -210,23 +221,56 @@ def load_dual_table_csv(
         con.register("_raw_orders", o_rel)
         con.register("_raw_trades", t_rel)
 
-        # Optional symbol predicate pushdown
+        # Optional symbol predicate pushdown; if full-market file has >1 symbols and none requested,
+        # auto-pick the most active A-share equity (avoid mixing multiple tickers into one order book!)
         o_where = ""
         t_where = ""
-        params: list[Any] = []
-        if symbol and omap["symbol"]:
-            o_where = f'WHERE trim(CAST("{omap["symbol"]}" AS VARCHAR)) = \'{symbol.strip().replace(chr(39), chr(39)*2)}\''
-        if symbol and tmap["symbol"]:
-            t_where = f'WHERE trim(CAST("{tmap["symbol"]}" AS VARCHAR)) = \'{symbol.strip().replace(chr(39), chr(39)*2)}\''
+        auto_picked_note: str | None = None
+        eff_sym = symbol.strip() if symbol else None
+        if not eff_sym and omap["symbol"]:
+            sc = omap["symbol"]
+            distinct_two = con.execute(f'SELECT DISTINCT trim(CAST("{sc}" AS VARCHAR)) FROM _raw_orders LIMIT 2').fetchall()
+            if len(distinct_two) > 1:
+                # Pick most active A-share stock (00/30/60/68 prefix) before falling back to any ticker
+                top_eq = con.execute(
+                    f"""
+                    SELECT trim(CAST("{sc}" AS VARCHAR)) AS s, COUNT(*) AS c
+                    FROM _raw_orders
+                    WHERE left(trim(CAST("{sc}" AS VARCHAR)), 2) IN ('00','30','60','68')
+                    GROUP BY 1 ORDER BY c DESC LIMIT 1
+                    """
+                ).fetchone()
+                if not top_eq:
+                    top_eq = con.execute(
+                        f'SELECT trim(CAST("{sc}" AS VARCHAR)) AS s, COUNT(*) AS c FROM _raw_orders GROUP BY 1 ORDER BY c DESC LIMIT 1'
+                    ).fetchone()
+                if top_eq and top_eq[0]:
+                    eff_sym = str(top_eq[0])
+                    auto_picked_note = f"检测到全市场多股文件且未指定代码，已自动筛选最活跃 A 股标的 {eff_sym}（可在导入框「股票代码过滤」中切换任意个股）"
+
+        if eff_sym and omap["symbol"]:
+            esc = eff_sym.replace("'", "''")
+            o_where = f'WHERE trim(CAST("{omap["symbol"]}" AS VARCHAR)) = \'{esc}\''
+            # Also support matching bare 6-digit code like '000725' against '000725.SZ'
+            if "." not in eff_sym:
+                o_where = f'WHERE (trim(CAST("{omap["symbol"]}" AS VARCHAR)) = \'{esc}\' OR split_part(trim(CAST("{omap["symbol"]}" AS VARCHAR)), \'.\', 1) = \'{esc}\')'
+        if eff_sym and tmap["symbol"]:
+            esc = eff_sym.replace("'", "''")
+            t_where = f'WHERE trim(CAST("{tmap["symbol"]}" AS VARCHAR)) = \'{esc}\''
+            if "." not in eff_sym:
+                t_where = f'WHERE (trim(CAST("{tmap["symbol"]}" AS VARCHAR)) = \'{esc}\' OR split_part(trim(CAST("{tmap["symbol"]}" AS VARCHAR)), \'.\', 1) = \'{esc}\')'
 
         n_ord = int(con.execute(f"SELECT count(*) FROM _raw_orders {o_where}").fetchone()[0])
         n_trd = int(con.execute(f"SELECT count(*) FROM _raw_trades {t_where}").fetchone()[0])
         audit = DataAuditReport(raw_order_rows=n_ord, raw_trade_rows=n_trd)
+        if auto_picked_note:
+            audit.warnings.append(auto_picked_note)
 
-        det_sym = symbol or ""
-        if not det_sym and omap["symbol"] and n_ord > 0:
+        det_sym = eff_sym or ""
+        if (not det_sym or "." not in det_sym) and omap["symbol"] and n_ord > 0:
             row0 = con.execute(f'SELECT trim(CAST("{omap["symbol"]}" AS VARCHAR)) FROM _raw_orders {o_where} LIMIT 1').fetchone()
-            det_sym = row0[0] if row0 and row0[0] else ""
+            if row0 and row0[0]:
+                det_sym = row0[0]
         if not det_sym:
             det_sym = Path(order_csv).stem
 

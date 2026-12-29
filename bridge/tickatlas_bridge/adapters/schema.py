@@ -94,28 +94,67 @@ class DataAuditReport:
 
 
 ORDER_ALIASES: dict[str, list[str]] = {
-    "seq": ["ApplSeqNum", "BizIndex", "MainSeq", "SeqNum", "OrderIndex", "OrderSeq", "seq_num", "seq"],
-    "order_id": ["OrderNo", "ApplSeqNum", "OrderIndex", "OrderID", "OrdID", "order_id", "OriOrderNo"],
-    "channel": ["ChannelNo", "Channel", "ChannelID", "channel_no", "channel"],
-    "time": ["TransactTime", "OrderTime", "TickTime", "MDTime", "Time", "time", "timestamp", "Timestamp"],
-    "price": ["Price", "OrderPrice", "OrdPrice", "price"],
-    "qty": ["OrderQty", "Qty", "OrderVolume", "Volume", "Balance", "qty"],
-    "side": ["Side", "OrderBSFlag", "BSFlag", "Direction", "FunctionCode", "side"],
-    "ord_type": ["OrdType", "OrderType", "Type", "OrderKind", "action", "Action"],
-    "symbol": ["SecurityID", "Symbol", "Code", "WindCode", "InstrumentID", "symbol"],
+    "seq": [
+        "ApplSeqNum", "BizIndex", "MainSeq", "ex_order_id", "SeqNum", "OrderIndex", "OrderSeq", "seq_num", "seq",
+        "nOrder", "Order", "委托序号", "委托编号", "序号", "消息序号",
+    ],
+    "order_id": [
+        "OrderNo", "ApplSeqNum", "ex_order_id", "OrderIndex", "OrderID", "OrdID", "order_id", "OriOrderNo",
+        "nOrder", "Order", "委托号", "委托编号", "委托序号", "原始委托号",
+    ],
+    "channel": ["ChannelNo", "Channel", "ChannelID", "channel_no", "channel", "频道代码", "通道号"],
+    "time": [
+        "TransactTime", "OrderTime", "TickTime", "MDTime", "Time", "time", "timestamp", "Timestamp",
+        "nTime", "委托时间", "时间", "业务时间", "成交时间",
+    ],
+    "price": ["Price", "OrderPrice", "OrdPrice", "price", "nPrice", "委托价格", "价格"],
+    "qty": ["OrderQty", "Qty", "OrderVolume", "Volume", "Balance", "qty", "nVolume", "委托数量", "数量", "委托量"],
+    "side": [
+        "Side", "OrderBSFlag", "BSFlag", "Direction", "FunctionCode", "order_code", "side",
+        "chFunctionCode", "买卖方向", "买卖标志", "方向", "标志",
+    ],
+    "ord_type": [
+        "OrdType", "OrderType", "order_type", "Type", "OrderKind", "action", "Action",
+        "chOrderKind", "委托类型", "委托类别", "订单类型",
+    ],
+    "symbol": [
+        "SecurityID", "wind_code", "Symbol", "Code", "WindCode", "InstrumentID", "ex_code", "symbol",
+        "szWindCode", "szCode", "股票代码", "证券代码", "万得代码", "代码",
+    ],
 }
 
 TRADE_ALIASES: dict[str, list[str]] = {
-    "seq": ["ApplSeqNum", "BizIndex", "MainSeq", "TradeIndex", "SeqNum", "TradeSeq", "seq_num", "seq"],
-    "channel": ["ChannelNo", "Channel", "ChannelID", "channel_no", "channel"],
-    "time": ["TransactTime", "TradeTime", "TickTime", "MDTime", "Time", "time", "timestamp", "Timestamp"],
-    "price": ["LastPx", "TradePrice", "Price", "price"],
-    "qty": ["LastQty", "TradeQty", "Qty", "TradeVolume", "Volume", "qty"],
-    "buy_id": ["BidApplSeqNum", "BuyOrderNo", "TradeBuyNo", "BidOrderNo", "BuyNo", "buy_order_id"],
-    "sell_id": ["OfferApplSeqNum", "SellOrderNo", "TradeSellNo", "AskOrderNo", "SellNo", "sell_order_id"],
-    "exec_type": ["ExecType", "TradeType", "Type", "ExecFlag", "action", "Action"],
-    "bs_flag": ["TradeBSFlag", "BSFlag", "ActiveSide", "Aggressor", "aggressor", "Side"],
-    "symbol": ["SecurityID", "Symbol", "Code", "WindCode", "InstrumentID", "symbol"],
+    "seq": [
+        "ApplSeqNum", "BizIndex", "MainSeq", "trade_id", "TradeIndex", "SeqNum", "TradeSeq", "seq_num", "seq",
+        "nIndex", "成交序号", "成交编号", "序号", "消息序号",
+    ],
+    "channel": ["ChannelNo", "Channel", "ChannelID", "channel_no", "channel", "频道代码", "通道号"],
+    "time": [
+        "TransactTime", "TradeTime", "TickTime", "MDTime", "Time", "time", "timestamp", "Timestamp",
+        "nTime", "成交时间", "时间", "业务时间",
+    ],
+    "price": ["LastPx", "TradePrice", "Price", "price", "nPrice", "成交价格", "价格"],
+    "qty": ["LastQty", "TradeQty", "Qty", "TradeVolume", "Volume", "qty", "nVolume", "成交数量", "数量", "成交量"],
+    "buy_id": [
+        "BidApplSeqNum", "bid_order_id", "BuyOrderNo", "TradeBuyNo", "BidOrderNo", "BuyNo", "buy_order_id",
+        "nBidOrder", "BidOrder", "叫买序号", "买方委托号", "买方委托序号", "买单编号",
+    ],
+    "sell_id": [
+        "OfferApplSeqNum", "ask_order_id", "SellOrderNo", "TradeSellNo", "AskOrderNo", "SellNo", "sell_order_id",
+        "nAskOrder", "AskOrder", "叫卖序号", "卖方委托号", "卖方委托序号", "卖单编号",
+    ],
+    "exec_type": [
+        "ExecType", "trade_code", "TradeType", "Type", "ExecFlag", "action", "Action",
+        "chFunctionCode", "FunctionCode", "成交类别", "成交类型", "执行类型",
+    ],
+    "bs_flag": [
+        "TradeBSFlag", "bs_flag", "BSFlag", "ActiveSide", "Aggressor", "aggressor", "Side",
+        "chBSFlag", "买卖标志", "内外盘标志", "主动方向", "方向",
+    ],
+    "symbol": [
+        "SecurityID", "wind_code", "Symbol", "Code", "WindCode", "InstrumentID", "ex_code", "symbol",
+        "szWindCode", "szCode", "股票代码", "证券代码", "万得代码", "代码",
+    ],
 }
 
 

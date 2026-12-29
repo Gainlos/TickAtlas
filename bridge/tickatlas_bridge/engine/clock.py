@@ -33,7 +33,7 @@ US_WALL_OFFSET_S = 9 * 3600 + 30 * 60  # 34,200 (09:30:00 EST)
 
 @dataclass(frozen=True)
 class MarketCalendar:
-    id: str                     # "CN_ASHARE" | "US_NASDAQ" | "CRYPTO_UTC_HH_HH"
+    id: str                     # "CN_ASHARE" | "US_NASDAQ" | "CME_EST_HHMM_HHMM_Txx" | "CRYPTO_UTC_HH_HH"
     currency: str               # "¥" | "$"
     tz: str                     # "CST" | "EST" | "UTC"
     continuous_start_s: int
@@ -44,12 +44,17 @@ class MarketCalendar:
     morning_wall_offset_s: int
     afternoon_wall_offset_s: int
     has_price_limits: bool
-    qty_scale: int = 1          # Fixed-point divisor (1 for shares/lots, 100_000 for 0.00001 BTC)
+    qty_scale: int = 1          # Fixed-point divisor (1 for shares/contracts/lots, 100_000 for 0.00001 BTC)
     qty_unit: str = "手"        # "手" | "股" | "BTC"
+    tick_size_cents: int = 1    # Native exchange price tick in cents (1=$0.01, 10=$0.10 GC, 25=$0.25 ES/NQ)
 
     @property
     def is_crypto(self) -> bool:
         return self.id.startswith("CRYPTO_")
+
+    @property
+    def is_cme(self) -> bool:
+        return self.id.startswith("CME_")
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -66,6 +71,7 @@ class MarketCalendar:
             "hasPriceLimits": self.has_price_limits,
             "qtyScale": self.qty_scale,
             "qtyUnit": self.qty_unit,
+            "tickSizeCents": self.tick_size_cents,
         }
 
 
@@ -103,6 +109,7 @@ CALENDARS: dict[str, MarketCalendar] = {
 }
 
 _CRYPTO_CAL_RE = re.compile(r"^CRYPTO_UTC_(\d{2})_(\d{2})(?:_([A-Z0-9]+))?$")
+_CME_CAL_RE = re.compile(r"^CME_EST_(\d{2})(\d{2})_(\d{2})(\d{2})(?:_T(\d+))?$")
 
 
 def make_crypto_calendar_id(start_hour: int, end_hour: int, base_asset: str = "BTC") -> str:
@@ -112,10 +119,41 @@ def make_crypto_calendar_id(start_hour: int, end_hour: int, base_asset: str = "B
     return f"CRYPTO_UTC_{h0:02d}_{h1:02d}_{unit}"
 
 
+def make_cme_calendar_id(start_min: int, end_min: int, tick_size_cents: int = 25) -> str:
+    m0 = max(0, min(23 * 60 + 59, int(start_min)))
+    m1 = max(m0 + 15, min(24 * 60, int(end_min)))
+    ts = max(1, int(tick_size_cents))
+    return f"CME_EST_{m0 // 60:02d}{m0 % 60:02d}_{m1 // 60:02d}{m1 % 60:02d}_T{ts}"
+
+
 def get_calendar(calendar_id: str | None) -> MarketCalendar:
     cid = calendar_id or "CN_ASHARE"
     if cid in CALENDARS:
         return CALENDARS[cid]
+    m_cme = _CME_CAL_RE.match(cid)
+    if m_cme:
+        m0 = int(m_cme.group(1)) * 60 + int(m_cme.group(2))
+        m1 = int(m_cme.group(3)) * 60 + int(m_cme.group(4))
+        ts = max(1, int(m_cme.group(5) or "25"))
+        dur_s = max(60, (m1 - m0) * 60)
+        cal = MarketCalendar(
+            id=cid,
+            currency="$",
+            tz="EST",
+            continuous_start_s=0,
+            close_auction_start_s=dur_s,
+            trading_end_s=dur_s,
+            day_buffer_end_s=dur_s + 5,
+            lunch_fold_s=0,
+            morning_wall_offset_s=m0 * 60,
+            afternoon_wall_offset_s=m0 * 60,
+            has_price_limits=False,
+            qty_scale=1,
+            qty_unit="手",
+            tick_size_cents=ts,
+        )
+        CALENDARS[cid] = cal
+        return cal
     m = _CRYPTO_CAL_RE.match(cid)
     if m:
         h0 = int(m.group(1))

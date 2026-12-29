@@ -400,6 +400,28 @@ canvas:focus-visible {
   background: #b45309;
   color: #fffbeb;
 }
+.ticker-seg button.cme-btn {
+  color: #6ee7b7;
+  font-weight: 600;
+}
+.ticker-seg button.cme-btn:first-of-type,
+.ticker-seg button[data-cme="ES"] {
+  border-left: 1px solid var(--line-strong);
+}
+.ticker-seg button.cme-btn.active {
+  background: #047857;
+  color: #ecfdf5;
+}
+.pill.cme-slice-pill {
+  font-family: var(--mono);
+  border-color: rgba(16, 185, 129, 0.38);
+  color: #a7f3d0;
+}
+.pill.cme-slice-pill.active {
+  background: #047857;
+  border-color: #10b981;
+  color: #ecfdf5;
+}
 .seg.small button {
   padding: 3px 7px;
   font-size: 10px;

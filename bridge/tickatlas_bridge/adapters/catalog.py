@@ -37,20 +37,28 @@ def scan_local_catalog(directory: str, max_files: int = 80) -> dict[str, Any]:
                     rel = con.read_csv(str(p), header=True, all_varchar=True, sample_size=200)
                 cols = list(rel.columns)
                 lower = {c.lower() for c in cols}
+                fname = p.name.lower()
                 kind = "mbo"
-                if "_message_" in p.name.lower() and len(cols) == 6:
+                if {"ts_recv", "action", "order_id", "price", "size"} <= lower or (
+                    {"ts_event", "action", "order_id", "price", "size"} <= lower
+                ):
+                    kind = "databento_mbo"
+                elif "_message_" in fname and len(cols) == 6:
                     kind = "lobster_l3"
-                elif "_orderbook_" in p.name.lower():
+                elif "_orderbook_" in fname:
                     kind = "lobster_orderbook"
-                elif any(k in lower for k in ("bid_px1", "bidprice1", "bp1", "bid1")):
+                elif any(k in lower for k in ("bid_px1", "bidprice1", "bp1", "bid1", "买一价", "申买价1")) or "行情" in p.name:
                     kind = "mbp_snapshot"
-                elif any(k in lower for k in ("bidapplseqnum", "offerapplseqnum", "exectype")):
+                elif (
+                    any(k in lower for k in ("bidapplseqnum", "offerapplseqnum", "exectype", "bid_order_id", "ask_order_id", "nbidorder", "bidorder", "叫买序号"))
+                    or "逐笔成交" in p.name
+                ):
                     kind = "szse_trade"
-                elif "applseqnum" in lower:
+                elif "applseqnum" in lower or "ex_order_id" in lower or "逐笔委托" in p.name:
                     kind = "szse_order"
-                elif any(k in lower for k in ("tradebsflag", "buyorderno", "tradebuyno")):
+                elif any(k in lower for k in ("tradebsflag", "buyorderno", "tradebuyno", "买方委托号")):
                     kind = "sse_trade"
-                elif "bizindex" in lower or "ordertype" in lower:
+                elif "bizindex" in lower or "ordertype" in lower or "orderkind" in lower:
                     kind = "sse_order"
 
                 sym_col = resolve_columns(cols, {"symbol": ORDER_ALIASES["symbol"]})["symbol"]
@@ -84,23 +92,39 @@ def scan_local_catalog(directory: str, max_files: int = 80) -> dict[str, Any]:
     order_files = [e for e in entries if e["kind"] in ("szse_order", "sse_order")]
     trade_files = [e for e in entries if e["kind"] in ("szse_trade", "sse_trade")]
     for o in order_files:
-        o_key = o["name"].lower().replace("orders", "").replace("order", "").replace("entrust", "")
+        o_key = (
+            o["name"]
+            .lower()
+            .replace("逐笔委托", "")
+            .replace("委托", "")
+            .replace("orders", "")
+            .replace("order", "")
+            .replace("entrust", "")
+        )
         match = next(
             (
                 t
                 for t in trade_files
                 if Path(t["path"]).parent == Path(o["path"]).parent
-                and t["name"].lower().replace("trades", "").replace("trade", "").replace("exec", "") == o_key
+                and t["name"]
+                .lower()
+                .replace("逐笔成交", "")
+                .replace("成交", "")
+                .replace("trades", "")
+                .replace("trade", "")
+                .replace("exec", "")
+                == o_key
             ),
             None,
         )
         if match:
+            ex_pair = "auto" if ("逐笔委托" in o["name"] or "逐笔成交" in match["name"]) else ("SZSE" if o["kind"] == "szse_order" else "SSE")
             pairs.append({
-                "exchange": "SZSE" if o["kind"] == "szse_order" else "SSE",
+                "exchange": ex_pair,
                 "orderCsv": o["path"],
                 "tradeCsv": match["path"],
                 "symbols": o["symbols"] or match["symbols"],
-                "label": f"{Path(o['path']).stem} + {Path(match['path']).stem}",
+                "label": f"{Path(o['path']).parent.name}/{Path(o['path']).stem} + {Path(match['path']).stem}",
             })
 
     # Also auto-pair LOBSTER message + orderbook files in same directory

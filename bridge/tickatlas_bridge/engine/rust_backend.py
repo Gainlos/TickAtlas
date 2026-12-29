@@ -27,6 +27,7 @@ class BatchInputs(ctypes.Structure):
         ("big_qty", ctypes.c_int64),
         ("limit_up_tick", ctypes.c_int32),
         ("limit_down_tick", ctypes.c_int32),
+        ("price_cage_bps", ctypes.c_int32),
         ("day_buffer_end_s", ctypes.c_size_t),
         ("continuous_start_us", ctypes.c_int64),
         ("close_auction_start_us", ctypes.c_int64),
@@ -402,6 +403,7 @@ def _bind_rust_lib(path: Path) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_int32),
         ctypes.c_uint8,
         ctypes.c_double,
+        ctypes.c_int32,
         ctypes.POINTER(ctypes.c_int64),
         ctypes.POINTER(ctypes.c_int64),
         ctypes.POINTER(ctypes.c_int64),
@@ -475,6 +477,23 @@ def _bind_rust_lib(path: Path) -> ctypes.CDLL:
         ctypes.c_size_t,
     ]
     lib.ta_normalize_binance_l2.restype = ctypes.c_void_p
+
+    lib.ta_normalize_cme_mbo.argtypes = [
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_int8),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_uint8,
+    ]
+    lib.ta_normalize_cme_mbo.restype = ctypes.c_void_p
     return lib
 
 
@@ -663,6 +682,89 @@ def normalize_binance_l2_rust(
         lib.ta_lobster_norm_free(handle)
 
 
+def normalize_cme_mbo_rust(
+    ev_ts_ns: np.ndarray,
+    ev_action: np.ndarray,
+    ev_side: np.ndarray,
+    ev_tick: np.ndarray,
+    ev_qty: np.ndarray,
+    ev_oid: np.ndarray,
+    slice_start_ns: int,
+    slice_end_ns: int,
+    max_rel_us: int,
+    band_lo_tick: int = 0,
+    band_hi_tick: int = 0,
+    emit_t_as_fill: bool = False,
+) -> dict[str, Any]:
+    """Replay CME Globex / Databento MBO (A/M/C/F/T/R) into exact canonical L3 slice with FIFO seed."""
+    lib = get_rust_lib()
+    if lib is None:
+        raise RuntimeError("Rust core library not compiled")
+
+    c_ts = np.ascontiguousarray(ev_ts_ns, dtype=np.int64)
+    c_act = np.ascontiguousarray(ev_action, dtype=np.uint8)
+    c_sd = np.ascontiguousarray(ev_side, dtype=np.int8)
+    c_tk = np.ascontiguousarray(ev_tick, dtype=np.int32)
+    c_qy = np.ascontiguousarray(ev_qty, dtype=np.int64)
+    c_oid = np.ascontiguousarray(ev_oid, dtype=np.int64)
+
+    handle = lib.ta_normalize_cme_mbo(
+        len(c_ts),
+        _ptr(c_ts, ctypes.c_int64),
+        _ptr(c_act, ctypes.c_uint8),
+        _ptr(c_sd, ctypes.c_int8),
+        _ptr(c_tk, ctypes.c_int32),
+        _ptr(c_qy, ctypes.c_int64),
+        _ptr(c_oid, ctypes.c_int64),
+        int(slice_start_ns),
+        int(slice_end_ns),
+        int(max_rel_us),
+        int(band_lo_tick),
+        int(band_hi_tick),
+        1 if emit_t_as_fill else 0,
+    )
+    try:
+        out_len = ctypes.c_size_t(0)
+        out_seed = ctypes.c_size_t(0)
+        out_pruned = ctypes.c_size_t(0)
+        lib.ta_lobster_norm_meta(handle, ctypes.byref(out_len), ctypes.byref(out_seed), ctypes.byref(out_pruned))
+        n = int(out_len.value)
+        ts_us = np.empty(n, dtype=np.int64)
+        raw_kind = np.empty(n, dtype=np.uint8)
+        primary_id = np.empty(n, dtype=np.int64)
+        secondary_id = np.empty(n, dtype=np.int64)
+        side = np.empty(n, dtype=np.int8)
+        tick = np.empty(n, dtype=np.int32)
+        qty = np.empty(n, dtype=np.int64)
+        ord_type = np.empty(n, dtype=np.uint8)
+        if n > 0:
+            lib.ta_lobster_norm_copy(
+                handle,
+                _ptr(ts_us, ctypes.c_int64),
+                _ptr(raw_kind, ctypes.c_uint8),
+                _ptr(primary_id, ctypes.c_int64),
+                _ptr(secondary_id, ctypes.c_int64),
+                _ptr(side, ctypes.c_int8),
+                _ptr(tick, ctypes.c_int32),
+                _ptr(qty, ctypes.c_int64),
+                _ptr(ord_type, ctypes.c_uint8),
+            )
+        return {
+            "ts_us": ts_us,
+            "raw_kind": raw_kind,
+            "primary_id": primary_id,
+            "secondary_id": secondary_id,
+            "side": side,
+            "tick": tick,
+            "qty": qty,
+            "ord_type": ord_type,
+            "n_seed": int(out_seed.value),
+            "n_pruned": int(out_pruned.value),
+        }
+    finally:
+        lib.ta_lobster_norm_free(handle)
+
+
 def replay_batch_rust(
     ts_us: np.ndarray,
     seq: np.ndarray,
@@ -676,6 +778,7 @@ def replay_batch_rust(
     big_qty: int,
     limit_up_tick: int = 0,
     limit_down_tick: int = 0,
+    price_cage_bps: int = 0,
     calendar: str = "CN_ASHARE",
 ) -> dict[str, Any]:
     """Run native Rust single-pass L2/L3 replay directly into contiguous NumPy arrays."""
@@ -704,6 +807,7 @@ def replay_batch_rust(
         big_qty=big_qty,
         limit_up_tick=limit_up_tick if cal.has_price_limits else -1,
         limit_down_tick=limit_down_tick if cal.has_price_limits else -1,
+        price_cage_bps=int(price_cage_bps) if cal.has_price_limits else 0,
         day_buffer_end_s=ns,
         continuous_start_us=cal.continuous_start_s * SECOND,
         close_auction_start_us=cal.close_auction_start_s * SECOND,
@@ -1085,6 +1189,7 @@ def pyramid_frame_rg8_rust(
     col_a1_tick: np.ndarray,
     agg: str,
     log_cap: float,
+    min_bin_ticks: int = 1,
 ) -> tuple[str, int, int, int, int, int, np.ndarray, np.ndarray, np.ndarray]:
     """Native Rust 1s pyramid merger + tight bounds + WebGL2 RG8 texture encoder."""
     lib = get_rust_lib()
@@ -1134,6 +1239,7 @@ def pyramid_frame_rg8_rust(
         _ptr(a1, ctypes.c_int32),
         agg_code,
         float(log_cap),
+        max(1, int(min_bin_ticks)),
         _ptr(out_add, ctypes.c_int64),
         _ptr(out_fill, ctypes.c_int64),
         _ptr(out_can, ctypes.c_int64),

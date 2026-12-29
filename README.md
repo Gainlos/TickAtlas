@@ -3,7 +3,7 @@
   <h1>TickAtlas</h1>
   <p>
     <strong>End-to-End Multi-Market Level-2 / L3 Order Book Microstructure &amp; QR Alpha Research System</strong><br />
-    默认直连真实 <strong>NASDAQ TotalView-ITCH (LOBSTER)</strong> 逐笔 L3 数据，全面支持 A 股深/沪双表 CSV 与 Parquet，集 Rust L3 撮合引擎、多网格因果 Alpha 沙盒、真实 FIFO Maker 模拟与盘中同源实时监控于一体的量化研究工作台
+    开箱直连真实 <strong>NASDAQ TotalView-ITCH (LOBSTER)</strong> 与 <strong>CME Globex 期货 (ES / GC MBO)</strong> 逐笔 L3 数据，深度适配 <strong>中国 A 股深/沪双表 CSV &amp; Parquet</strong>（含创业板/科创板 ±2% 价格笼子暂存队列），集 Rust L3 撮合引擎、多网格因果 Alpha 沙盒、真实 FIFO Maker 模拟与盘中同源实时监控于一体的量化研究工作台
   </p>
 
   <p>
@@ -18,6 +18,7 @@
 
   <p>
     <a href="#-quick-start">Quick Start</a> ·
+    <a href="docs/DATA_SOURCES.md">Free Data Sources</a> ·
     <a href="#-architecture">Architecture</a> ·
     <a href="#-benchmarks">Benchmarks</a> ·
     <a href="#-qr-alpha-lab--jupyter-sdk">QR Alpha Lab &amp; SDK</a> ·
@@ -161,18 +162,19 @@ npm run dev
 
 Open **`http://127.0.0.1:5186`** in your browser:
 - Boots directly into genuine **NASDAQ TotalView-ITCH L3 (`AAPL` 2012-06-21 · 404,821 real events)**, downloaded automatically on first launch and cached locally with `mmap_npy_v1` for instant reload.
-- Click **`AMZN` / `MSFT` / `INTC` / `GOOG`** in the header for one-click real L3 switching, click **「导入 CSV / 目录」** to load your own A-share SZSE/SSE dual CSV, LOBSTER, MBP snapshot, or Parquet datasets, or toggle **「盘中监控」** to stream all 4 real NASDAQ L3 feeds through the same Rust engine.
+- Click **`AMZN` / `MSFT` / `INTC` / `GOOG`** (NASDAQ L3) or **`ES期货` / `GC黄金`** (CME Globex L3 MBO) in the header for one-click real L3 switching, click **「导入 CSV / 目录」** to load local **China A-share SZSE/SSE dual CSV/Parquet** (see [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md) for the free 1,000-day A-share Hugging Face replication guide!), LOBSTER, Databento MBO, or MBP snapshot datasets, or toggle **「盘中监控」** to stream 4 real NASDAQ L3 feeds through the same Rust engine.
 
 ---
 
 ## Multi-Market Data Adapters
 
-TickAtlas supports genuine US NASDAQ L3 out-of-the-box and automatically detects China A-share vendor column aliases (Wind / JoinQuant / RiceQuant / TongLian / Tushare / Exchange raw dumps) and price scaling (`1` yuan vs. `10000` fixed-point integers):
+TickAtlas supports genuine US NASDAQ L3 & CME Globex Futures MBO out-of-the-box and automatically detects China A-share vendor column aliases (Wind / JoinQuant / RiceQuant / TongLian / Tushare / Exchange raw dumps) and price scaling (`1` yuan vs. `10000` fixed-point integers). For step-by-step free dataset replication instructions (including 1,000 trading days of free China A-share SZSE L3 Parquet data), see **[docs/DATA_SOURCES.md](docs/DATA_SOURCES.md)**.
 
 | Format | Protocol / Mode | Order Book Fidelity | Highlights |
 | :--- | :--- | :--- | :--- |
 | **NASDAQ TotalView-ITCH (LOBSTER)** | `LOBSTER` (Default) | Full L3 FIFO + Hidden Icebergs | Built-in `AAPL`/`AMZN`/`MSFT`/`INTC`/`GOOG` fetcher, Rust `ta_normalize_lobster` no-cross boundary cleaner, Type 5 hidden fills, `09:30–16:00 EST` |
-| **SZSE Dual-Table CSV / Parquet** | `SZSE` | Full L3 FIFO + True Aggressor | Unified `ApplSeqNum` merge, `ExecType='4'` cancel-in-trade, market & best-own orders, `09:15–15:00 CST` |
+| **CME Globex / Databento MBO** | `CME_MBO` | Full L3 FIFO MBO (`A/M/C/F/T/R`) | Built-in `ES` (`$0.25` tick) & `GC` (`$0.10` tick) fetcher + universal Databento Parquet support, pre-slice FIFO book replay, NY RTH slices, `0.05bp/side` fee preset |
+| **SZSE Dual-Table CSV / Parquet** | `SZSE` | Full L3 FIFO + True Aggressor | Unified `ApplSeqNum` / Wind `ex_order_id` merge, `ExecType='4'/'C'` cancel-in-trade, `'U'` best-own price snap, **ChiNext/STAR ±2% price-cage holding buffer**, `09:30–14:57` continuous default |
 | **SSE Dual-Table CSV / Parquet** | `SSE` | Full L3 FIFO + True Aggressor | `BizIndex` & legacy schemas, `OrderType='D'`, immediate fill without resting order tolerance |
 | **Single-Table MBO CSV** | `MBO` | Full L3 FIFO | Direct `(ts, order_id, kind, side, price, qty)` stream |
 | **L2 MBP 10-Level Snapshot** | `MBP` | L2 10-Level Snapshots | `bid_px1..10`, `bid_vol1..10`, `ask_px1..10`, `ask_vol1..10`, total vol/turnover |

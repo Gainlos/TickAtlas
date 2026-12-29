@@ -261,7 +261,16 @@ def _compute_regime_breakdown(
 
     # 4 canonical intraday time sessions adapted to market calendar
     cal = get_calendar(tape.calendar)
-    if cal.is_crypto:
+    if cal.is_cme:
+        q_s = max(60, cal.trading_end_s // 4)
+        time_regimes = []
+        for qi in range(4):
+            a_u = qi * q_s * SECOND
+            b_u = (cal.trading_end_s if qi == 3 else (qi + 1) * q_s) * SECOND
+            t0_s = format_session_us(a_u, 0, calendar=cal.id)[:5]
+            t1_s = format_session_us(b_u, 0, calendar=cal.id)[:5]
+            time_regimes.append((f"cme_q{qi + 1}", f"期货第{qi + 1}段 ({t0_s}–{t1_s} NY)", a_u, b_u))
+    elif cal.is_crypto:
         q_s = max(60, cal.trading_end_s // 4)
         time_regimes = []
         for qi in range(4):

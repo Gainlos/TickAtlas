@@ -29,7 +29,15 @@ PHYSICAL_STEPS_US = [
 ]
 
 
-def _choose_price_bin_ticks(raw_span: int) -> int:
+def _choose_price_bin_ticks(raw_span: int, min_bin_ticks: int = 1) -> int:
+    base = max(1, int(min_bin_ticks))
+    if base > 1:
+        for mult in (1, 2, 4, 5, 10, 20, 40, 50, 100, 200):
+            st = base * mult
+            if (raw_span + st - 1) // st <= 800:
+                return st
+        need = max(base, (raw_span + 799) // 800)
+        return ((need + base - 1) // base) * base
     if raw_span <= 800:
         return 1
     for st in (1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000, 2000, 5000):
@@ -43,6 +51,7 @@ def _encode_heatmap_rg8(
     low_tick: int,
     high_tick: int,
     log_cap: float,
+    min_bin_ticks: int = 1,
 ) -> tuple[str, int, int, int, int, int]:
     """Pack [n_cols x n_bins] into tightly packed RG8 (2 bytes/texel) base64 with dynamic price binning.
 
@@ -51,7 +60,7 @@ def _encode_heatmap_rg8(
     """
     n_cols = len(cols_levels)
     raw_span = max(1, high_tick - low_tick + 1)
-    bin_ticks = _choose_price_bin_ticks(raw_span)
+    bin_ticks = _choose_price_bin_ticks(raw_span, min_bin_ticks=min_bin_ticks)
     if bin_ticks > 1:
         low_tick = (low_tick // bin_ticks) * bin_ticks
         high_tick = ((high_tick + bin_ticks - 1) // bin_ticks) * bin_ticks
@@ -472,7 +481,7 @@ def compute_frame(
                         else tape.stats["maxLogQty"]
                     )
                     tex_b64_r, tex_w_r, tex_h_r, lt_r, ht_r, pbin_r, add_a, fill_a, can_a = pyramid_frame_rg8_rust(
-                        pyr, s0_arr, s1_arr, b1_tk, a1_tk, agg, log_cap_fast
+                        pyr, s0_arr, s1_arr, b1_tk, a1_tk, agg, log_cap_fast, min_bin_ticks=cal.tick_size_cents
                     )
                     rust_rg8_result = (tex_b64_r, tex_w_r, tex_h_r, lt_r, ht_r, pbin_r)
                     low_tick, high_tick = lt_r, ht_r
@@ -641,20 +650,31 @@ def compute_frame(
         for j in range(first_idx, stop_idx):
             _push_marker(j, "raw")
     else:
-        # Threshold pass-through: big adds, big cancels, big fills, far cancels (bounded cleanly)
+        # Threshold pass-through: keep largest institutional blocks per time bucket (bounded cleanly)
         for arr, tag, limit in (
-            (tape.big_cancels, "big_cancel", 320),
-            (tape.big_adds, "big_add", 320),
-            (tape.big_fills, "big_fill", 480),
+            (tape.big_cancels, "big_cancel", 80),
+            (tape.big_adds, "big_add", 80),
+            (tape.big_fills, "big_fill", 160),
         ):
             lo = int(np.searchsorted(arr, first_idx, side="left"))
             hi = int(np.searchsorted(arr, stop_idx, side="left"))
             cnt = hi - lo
             if cnt <= 0:
                 continue
-            stride = max(1, cnt // limit)
-            for k in range(lo, hi, stride):
-                _push_marker(int(arr[k]), tag)
+            if cnt <= limit:
+                for k in range(lo, hi):
+                    _push_marker(int(arr[k]), tag)
+            else:
+                # Bucketed argmax by qty so true whale orders/cancels always surface without clutter
+                step_f = cnt / float(limit)
+                for b in range(limit):
+                    a = lo + int(b * step_f)
+                    z = lo + int((b + 1) * step_f)
+                    if z <= a:
+                        continue
+                    sub = arr[a:z]
+                    best_k = int(sub[int(np.argmax(tape.qty[sub]))])
+                    _push_marker(best_k, tag)
 
     # Always preserve all visible events of focused order
     if focus_order_id is not None and focus_order_id > 0:
@@ -671,12 +691,13 @@ def compute_frame(
     else:
         if low_tick > high_tick:
             ref_t = int(round(tape.stats["close"] * 100)) or 2500
-            low_tick, high_tick = ref_t - 10, ref_t + 10
-        margin = max(2, int(np.ceil((high_tick - low_tick) * 0.08)))
+            pad_t = max(10, cal.tick_size_cents * 10)
+            low_tick, high_tick = ref_t - pad_t, ref_t + pad_t
+        margin = max(2 * cal.tick_size_cents, int(np.ceil((high_tick - low_tick) * 0.08)))
         low_tick = max(1, low_tick - margin)
         high_tick = high_tick + margin
         tex_b64, tex_w, tex_h, low_tick, high_tick, price_bin_ticks = _encode_heatmap_rg8(
-            cols_levels, low_tick, high_tick, log_cap
+            cols_levels, low_tick, high_tick, log_cap, min_bin_ticks=cal.tick_size_cents
         )
 
     # Align active Alpha factor series (supports ANY grid: 1s, 100ms, 500ms, event_bar, volume_bar!)

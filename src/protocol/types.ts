@@ -18,6 +18,7 @@ export interface MarketCalendarInfo {
   hasPriceLimits: boolean
   qtyScale?: number
   qtyUnit?: string
+  tickSizeCents?: number
 }
 
 export interface DataCapabilities {
@@ -63,6 +64,28 @@ export interface BinanceDatasetEntry {
   trades_size_mb: number
   qty_scale: number
   slices: BinanceSliceEntry[]
+  desc: string
+  cached: boolean
+}
+
+export interface CmeSliceEntry {
+  label: string
+  desc: string
+  startMin: number
+  endMin: number
+}
+
+export interface CmeDatasetEntry {
+  symbol: string
+  front_symbol: string
+  name: string
+  exchange: string
+  date: string
+  tick_size_cents: number
+  size_mb: number
+  default_start_min: number
+  default_end_min: number
+  slices: CmeSliceEntry[]
   desc: string
   cached: boolean
 }

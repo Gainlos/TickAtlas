@@ -26,13 +26,14 @@
         </div>
       </div>
       <div class="top-actions">
-        <div class="seg ticker-seg" role="group" aria-label="真实 NASDAQ L3 与 Binance L2 标的数据">
+        <div class="seg ticker-seg" role="group" aria-label="真实 NASDAQ L3 与 CME 期货 L3 MBO 标的数据">
           <button type="button" data-lobster="AAPL" class="active" title="Apple Inc. 2012-06-21 真实 NASDAQ TotalView-ITCH L3 (~40万笔)">AAPL</button>
           <button type="button" data-lobster="AMZN" title="Amazon.com 2012-06-21 真实 NASDAQ TotalView-ITCH L3 (~27万笔)">AMZN</button>
           <button type="button" data-lobster="MSFT" title="Microsoft 2012-06-21 真实 NASDAQ TotalView-ITCH L3 (~67万笔)">MSFT</button>
           <button type="button" data-lobster="INTC" title="Intel Corp. 2012-06-21 真实 NASDAQ TotalView-ITCH L3 (~62万笔)">INTC</button>
           <button type="button" data-lobster="GOOG" title="Google Inc. 2012-06-21 真实 NASDAQ TotalView-ITCH L3 (~15万笔)">GOOG</button>
-          <button type="button" data-binance="BTCUSDT" class="crypto-btn" title="Binance 真实 BTCUSDT 2025-01-01 原始微秒逐笔切片 (6×4h UTC · Tardis L2 + Trades)">BTC</button>
+          <button type="button" data-cme="ES" class="cme-btn" title="CME 标普500迷你期货 ESZ6 (真实 L3 MBO · $0.25厚盘口大单墙)">ES期货</button>
+          <button type="button" data-cme="GC" class="cme-btn" title="CME COMEX 黄金期货 GCZ6 (真实 L3 MBO · $0.10机构盘口)">GC黄金</button>
         </div>
         <button type="button" id="btnImportDual" class="primary-btn">导入 CSV / 目录</button>
         <button type="button" id="btnSdkGuide" class="outline-btn">Python SDK</button>
@@ -402,7 +403,7 @@
               <div class="lab-exec-bar" aria-label="实盘执行与费率模型参数">
                 <select id="execFeePreset" aria-label="费率模型">
                   <option value="us_nasdaq" selected>美股 NASDAQ (佣0.3bp)</option>
-                  <option value="binance_spot">Binance 现货 (费2.5bp/边)</option>
+                  <option value="cme_futures">CME 期货 (费0.05bp/边)</option>
                   <option value="ashare">A股实盘 (印5+佣1.5bp)</option>
                   <option value="etf">ETF/免印花 (佣1bp)</option>
                   <option value="zero">理论零费率 (0bp)</option>
@@ -476,7 +477,7 @@
     <!-- Data Import & Local Directory / Parquet Catalog Modal -->
     <dialog id="importDialog" closedby="any" aria-labelledby="importTitle">
       <div class="dlg-bar">
-        <h2 id="importTitle">导入真实 L2/L3 行情（A 股深/沪双表 · NASDAQ LOBSTER · Binance L2 · MBP · Parquet）</h2>
+        <h2 id="importTitle">导入真实 L2/L3 行情（A 股深/沪双表 · CME/Databento MBO · NASDAQ LOBSTER · MBP · Parquet）</h2>
         <button type="button" data-close aria-label="关闭">✕</button>
       </div>
       <div class="dlg-body">
@@ -494,15 +495,15 @@
             <label>协议 / 格式
               <select id="importExchange">
                 <option value="auto" selected>自动探测</option>
+                <option value="CME_MBO">CME / Databento MBO (L3 Parquet)</option>
                 <option value="LOBSTER">美股 NASDAQ LOBSTER L3</option>
-                <option value="BINANCE">Binance Tardis L2 + Trades</option>
                 <option value="SZSE">深交所双表 (SZSE)</option>
                 <option value="SSE">上交所双表 (SSE)</option>
                 <option value="MBP">L2 十档快照 (MBP)</option>
               </select>
             </label>
             <label>股票代码过滤（可选）
-              <input id="importSymbol" type="text" placeholder="如 000001.SZ" />
+              <input id="importSymbol" type="text" placeholder="如 000725.SZ / 300059.SZ" />
             </label>
             <label>价格缩放
               <select id="importPriceScale">
@@ -522,9 +523,9 @@
         <hr class="dlg-sep" />
 
         <div class="dlg-section">
-          <h3>方式二：本地目录 / 多股 Parquet 仓库扫描（自动配对委托+成交）</h3>
+          <h3>方式二：本地目录 / 多股 Parquet 仓库扫描（自动配对委托+成交，自动应用上方股票代码过滤）</h3>
           <div class="catalog-bar">
-            <input id="catalogDir" type="text" value="cache" placeholder="输入本地行情数据文件夹路径（如 cache 或绝对路径）" />
+            <input id="catalogDir" type="text" value="data/ashare" placeholder="输入本地行情数据文件夹路径（如 data/ashare、cache 或绝对路径）" />
             <button type="button" id="btnScanCatalog" class="outline-btn">扫描目录</button>
           </div>
           <div id="catalogResults" class="catalog-results"></div>

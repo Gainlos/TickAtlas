@@ -853,6 +853,8 @@ def build_market_tape(
         eff_big_qty = big_qty
     elif cal.is_crypto:
         eff_big_qty = cal.qty_scale  # >= 1.0 base asset (e.g. 1.0 BTC ~ $93k)
+    elif cal.is_cme:
+        eff_big_qty = 40  # >= 40 contracts (~$12M ES / ~$11M GC institutional block)
     elif cal.id == "US_NASDAQ":
         eff_big_qty = 1_000
     else:
@@ -871,6 +873,8 @@ def build_market_tape(
         lu_tk = -1
         ld_tk = -1
 
+    price_cage_bps = 200 if (cal.has_price_limits and limit_pct >= 0.19) else 0
+
     out = replay_batch_rust(
         stream.ts_us,
         stream.seq,
@@ -884,6 +888,7 @@ def build_market_tape(
         big_qty=eff_big_qty,
         limit_up_tick=lu_tk,
         limit_down_tick=ld_tk,
+        price_cage_bps=price_cage_bps,
         calendar=cal.id,
     )
 

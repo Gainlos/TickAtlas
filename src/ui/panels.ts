@@ -23,6 +23,10 @@ export function isCryptoCal(calendar?: MarketCalendarInfo | null): boolean {
   return Boolean(calendar?.id?.startsWith('CRYPTO_'))
 }
 
+export function isCmeCal(calendar?: MarketCalendarInfo | null): boolean {
+  return Boolean(calendar?.id?.startsWith('CME_'))
+}
+
 export function calUnit(calendar?: MarketCalendarInfo | null): string {
   if (calendar?.qtyUnit) return calendar.qtyUnit
   return calendar?.id === 'US_NASDAQ' ? '股' : '手'
@@ -72,6 +76,7 @@ export function renderDomPanel(
   const unit = calUnit(calendar)
   const scale = calendar?.qtyScale ?? 1
   const isCrypto = isCryptoCal(calendar)
+  const isCme = isCmeCal(calendar)
   els.timestamp.textContent = book.timeStr.slice(0, 12)
   els.lastPx.textContent = book.mid ? `${cur}${book.mid.toFixed(2)}` : '—'
   els.spread.textContent = book.spread !== null ? `${cur}${book.spread.toFixed(2)}` : '—'
@@ -87,9 +92,9 @@ export function renderDomPanel(
   const fAsk = Math.round(book.farCancelAsk)
   const fBid = Math.round(book.farCancelBid)
   const sealTot = Math.round((book.sealCancelBid ?? 0) + (book.sealCancelAsk ?? 0))
-  const farHigh = isCrypto ? 20 * scale : calendar?.id === 'US_NASDAQ' ? 1000 : 4000
-  const farLow = isCrypto ? 2 * scale : calendar?.id === 'US_NASDAQ' ? 200 : 500
-  if (!isCrypto && sealTot >= 2000) {
+  const farHigh = isCrypto ? 20 * scale : isCme ? 150 : calendar?.id === 'US_NASDAQ' ? 1000 : 4000
+  const farLow = isCrypto ? 2 * scale : isCme ? 25 : calendar?.id === 'US_NASDAQ' ? 200 : 500
+  if (!isCrypto && !isCme && sealTot >= 2000) {
     els.deepAlert.className = 'deep-alert danger'
     els.deepTitle.textContent = '⚠ 涨跌停封单撤单加速'
     els.deepVal.textContent = `涨停封买撤:${fmtQty(book.sealCancelBid ?? 0, calendar)} | 跌停封卖撤:${fmtQty(book.sealCancelAsk ?? 0, calendar)}`
@@ -140,7 +145,7 @@ export function renderDomPanel(
         }
         // Real L3 FIFO Queue Bricks + Dashed Previous-Frame Ghost Shadow + Exact Delta
         const prevPct = Math.min(100, (row.prevQty / maxQty) * 100)
-        const ghostDrop = row.delta < -(scale > 1 ? Math.round(scale * 0.05) : 50) ? 'drop' : ''
+        const ghostDrop = row.delta < -(scale > 1 ? Math.round(scale * 0.05) : isCme ? 10 : 50) ? 'drop' : ''
         const bricksHtml = row.bricks
           .map((bk) => {
             const wPct = Math.max(2.2, Math.min(98, (bk.qty / maxQty) * 100))
@@ -200,7 +205,8 @@ export function renderAlphaLab(
   // v0.7 Native Rust L3 FIFO Maker v2 + Real Fees + Cancel-Race + Timeout Chase
   const isUs = calendar?.id === 'US_NASDAQ'
   const isCrypto = isCryptoCal(calendar)
-  const mktLabel = isCrypto ? 'Binance 实盘' : isUs ? 'NASDAQ 实盘' : 'A股实盘'
+  const isCme = isCmeCal(calendar)
+  const mktLabel = isCme ? 'CME 期货实盘' : isCrypto ? 'Binance 实盘' : isUs ? 'NASDAQ 实盘' : 'A股实盘'
   const unit = calUnit(calendar)
   const mk = diag.maker
   let makerHtml = ''
@@ -296,7 +302,7 @@ export function renderAlphaLab(
   const regimes = diag.regimes ?? []
   const regimeHtml = regimes.length
     ? `<div class="lab-block">
-        <h4>${isCrypto ? 'Crypto 切片时段' : isUs ? '美股日内时段' : 'A股日内时段'} &amp; 波动率归因 (${diag.focusHorizonSec}s)</h4>
+        <h4>${isCme ? 'CME 期货时段' : isCrypto ? 'Crypto 切片时段' : isUs ? '美股日内时段' : 'A股日内时段'} &amp; 波动率归因 (${diag.focusHorizonSec}s)</h4>
         <table class="mini-table">
           <thead><tr><th>时段 / 波动环境</th><th>IC</th><th>Mid</th><th>Exec</th><th>次/胜率</th></tr></thead>
           <tbody>

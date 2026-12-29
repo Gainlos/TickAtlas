@@ -32,6 +32,7 @@ import {
   escapeHtml,
   fmtNum,
   fmtQty,
+  isCmeCal,
   isCryptoCal,
   renderAlphaLab,
   renderAuditPanel,
@@ -361,6 +362,17 @@ async function refreshSessionDropdown() {
     .join('')
 }
 
+function parseCmeSliceMins(cal: MarketCalendarInfo): [number, number] | null {
+  const m = /^CME_EST_(\d{2})(\d{2})_(\d{2})(\d{2})/.exec(cal.id)
+  if (!m) return null
+  return [Number(m[1]) * 60 + Number(m[2]), Number(m[3]) * 60 + Number(m[4])]
+}
+
+function cmeRootOf(symbol: string): string {
+  const m = /^([A-Z]{1,4})[FGHJKMNQUVXZ]\d{1,2}$/.exec(symbol.toUpperCase())
+  return m ? m[1] : symbol.toUpperCase()
+}
+
 function parseCryptoSliceHours(cal: MarketCalendarInfo): [number, number] | null {
   const m = /^CRYPTO_UTC_(\d{2})_(\d{2})/.exec(cal.id)
   if (!m) return null
@@ -369,6 +381,43 @@ function parseCryptoSliceHours(cal: MarketCalendarInfo): [number, number] | null
 
 function renderRegimeBar(cal: MarketCalendarInfo, activeKey: string) {
   const bar = $('regimeBar')
+  if (isCmeCal(cal)) {
+    const cur = parseCmeSliceMins(cal) ?? [570, 630]
+    const root = cmeRootOf(state.summary?.symbol || 'ES')
+    const slices: [number, number, string][] =
+      root === 'GC' || root === 'MGC'
+        ? [
+            [8 * 60 + 20, 10 * 60 + 30, 'COMEX开盘'],
+            [10 * 60 + 30, 13 * 60 + 30, '美盘中段'],
+            [13 * 60 + 30, 16 * 60, 'COMEX尾盘'],
+          ]
+        : [
+            [8 * 60 + 30, 9 * 60 + 30, '盘前宏观'],
+            [9 * 60 + 30, 10 * 60 + 30, '美股开盘'],
+            [10 * 60 + 30, 12 * 60, '上午主力'],
+            [12 * 60, 14 * 60 + 30, '午盘博弈'],
+            [14 * 60 + 30, 16 * 60, '尾盘冲刺'],
+          ]
+    const fmtM = (m: number) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
+    const sliceHtml = slices
+      .map(([m0, m1, desc]) => {
+        const isCur = m0 === cur[0] && m1 === cur[1]
+        const lbl = `${fmtM(m0)}–${fmtM(m1)}`
+        return `<button type="button" data-cme-slice="${m0}:${m1}" class="pill cme-slice-pill${isCur ? ' active' : ''}" title="切换至真实 CME ${root} L3 MBO 切片 ${lbl} NY (${desc})">${lbl} NY</button>`
+      })
+      .join('')
+    const zooms: [string, string][] = [
+      ['continuous', '全段'],
+      ['crypto_q1', '前1/4'],
+      ['crypto_mid', '中段'],
+      ['crypto_q4', '尾1/4'],
+    ]
+    const zoomHtml = zooms
+      .map(([k, lbl]) => `<button type="button" data-regime="${k}" class="pill${k === activeKey ? ' active' : ''}">${lbl}</button>`)
+      .join('')
+    bar.innerHTML = `${sliceHtml}<span class="regime-sep" aria-hidden="true"></span>${zoomHtml}`
+    return
+  }
   if (isCryptoCal(cal)) {
     const cur = parseCryptoSliceHours(cal) ?? [0, 4]
     const durH = Math.max(1, cur[1] - cur[0])
@@ -460,6 +509,9 @@ function renderSummaryHeader(s: SessionSummary) {
 
   document.querySelectorAll<HTMLButtonElement>('[data-lobster]').forEach((b) => {
     b.classList.toggle('active', s.exchange === 'NASDAQ' && b.dataset.lobster === s.symbol)
+  })
+  document.querySelectorAll<HTMLButtonElement>('[data-cme]').forEach((b) => {
+    b.classList.toggle('active', s.exchange === 'CME' && b.dataset.cme === cmeRootOf(s.symbol))
   })
   document.querySelectorAll<HTMLButtonElement>('[data-binance]').forEach((b) => {
     b.classList.toggle('active', s.exchange.startsWith('BINANCE'))
@@ -661,7 +713,13 @@ function updateTrustAndRangeUI(f: FramePayload) {
   const badge = $('badgeFidelity')
   const cal = f.calendar ?? activeCal()
   const binTicks = f.heatmap.priceBinTicks ?? 1
-  const binTag = binTicks > 1 ? ` · ${cal.currency}${(binTicks / 100).toFixed(2)}/格` : ''
+  const nativeTick = cal.tickSizeCents ?? 1
+  const binTag =
+    binTicks > 1
+      ? isCmeCal(cal) && binTicks === nativeTick
+        ? ` · ${cal.currency}${(binTicks / 100).toFixed(2)}原生跳`
+        : ` · ${cal.currency}${(binTicks / 100).toFixed(2)}/格`
+      : ''
   if (f.trust.isLossless) {
     badge.textContent = `1:1 无损逐笔 · ${f.trust.timeStandard}${binTag}`
     badge.className = 'badge emerald'
@@ -774,17 +832,21 @@ async function activateSession(summary: SessionSummary, keepRange = false) {
   $('orderTrackPanel').hidden = true
   $('priceStripPanel').hidden = true
   // Sync market-appropriate fee preset & DOM mode automatically
-  $<HTMLSelectElement>('execFeePreset').value = isCryptoCal(cal)
-    ? 'binance_spot'
-    : cal.id === 'US_NASDAQ'
-      ? 'us_nasdaq'
-      : 'ashare'
+  const feeSel = $<HTMLSelectElement>('execFeePreset')
+  const desiredFee = isCmeCal(cal)
+    ? 'cme_futures'
+    : isCryptoCal(cal)
+      ? 'binance_spot'
+      : cal.id === 'US_NASDAQ'
+        ? 'us_nasdaq'
+        : 'ashare'
+  feeSel.value = Array.from(feeSel.options).some((o) => o.value === desiredFee) ? desiredFee : 'us_nasdaq'
   state.domMode = summary.capabilities.hasOrderLifecycle ? 'l3' : 'l2'
   readExecConfigFromUI()
   if (!keepRange) {
     state.clock = 'physical'
     state.viewStart = cal.continuousStartUs
-    state.viewEnd = cal.tradingEndUs
+    state.viewEnd = cal.closeAuctionStartUs > cal.continuousStartUs ? cal.closeAuctionStartUs : cal.tradingEndUs
     state.pinnedEventIdx = null
     state.pinnedCoord = null
     stage.setPinned(null)
@@ -885,6 +947,29 @@ document.querySelectorAll<HTMLButtonElement>('[data-lobster]').forEach((btn) => 
   })
 })
 
+async function loadCmeSlice(symbol: string, startMin?: number, endMin?: number) {
+  const fmtM = (m: number) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
+  const sTag = startMin !== undefined && endMin !== undefined ? ` ${fmtM(startMin)}–${fmtM(endMin)} NY` : ''
+  setLoading(true, `加载真实 CME ${symbol} L3 MBO 期货切片${sTag}（首次下载 Parquet 需数秒，随后自动 mmap 缓存）…`)
+  try {
+    const sum = await client.loadCme({ symbol, startMin, endMin })
+    await activateSession(sum)
+    toast(
+      `已加载真实 CME L3: ${sum.symbol}${sTag} (${sum.loadMs}ms${sum.fromCache ? ' · mmap 缓存命中' : ''} · ${fmtNum(sum.stats.events)}笔)`,
+    )
+  } catch (err) {
+    toast(`加载 CME ${symbol} 失败: ${(err as Error).message}`)
+  } finally {
+    setLoading(false)
+  }
+}
+
+document.querySelectorAll<HTMLButtonElement>('[data-cme]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    void loadCmeSlice(btn.dataset.cme || 'ES')
+  })
+})
+
 async function loadBinanceSlice(symbol: string, date: string, startHour: number, endHour: number, market = 'spot') {
   const sLbl = `${String(startHour).padStart(2, '0')}–${String(endHour).padStart(2, '0')} UTC`
   setLoading(true, `加载真实 Binance ${symbol} (${date} ${sLbl}) 原始微秒逐笔切片（首次下载/Parquet 建索引需数秒）…`)
@@ -927,7 +1012,7 @@ $('btnInspectPath').addEventListener('click', async () => {
       info.guessedExchange === 'szse' ||
       info.guessedExchange === 'sse' ||
       info.guessedExchange === 'lobster' ||
-      info.guessedExchange === 'binance'
+      info.guessedExchange === 'cme_mbo'
     ) {
       $<HTMLSelectElement>('importExchange').value = info.guessedExchange.toUpperCase()
     }
@@ -948,7 +1033,16 @@ $('btnLoadPath').addEventListener('click', async () => {
       orderCsv,
       tradeCsv: tradeCsv || undefined,
       exchange: ex === 'MBP' ? 'auto' : ex,
-      mode: ex === 'MBP' ? 'mbp' : ex === 'LOBSTER' ? 'lobster' : ex === 'BINANCE' ? 'binance' : 'auto',
+      mode:
+        ex === 'MBP'
+          ? 'mbp'
+          : ex === 'LOBSTER'
+            ? 'lobster'
+            : ex === 'CME_MBO'
+              ? 'cme_mbo'
+              : ex === 'BINANCE'
+                ? 'binance'
+                : 'auto',
       symbol: $<HTMLInputElement>('importSymbol').value.trim() || undefined,
       priceScale: $<HTMLSelectElement>('importPriceScale').value,
     })
@@ -976,8 +1070,10 @@ $('btnScanCatalog').addEventListener('click', async () => {
 $('catalogResults').addEventListener('click', async (e) => {
   const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-cat-pair],[data-cat-file]')
   if (!btn || !state.lastCatalog) return
+  const symFilter = $<HTMLInputElement>('importSymbol').value.trim() || undefined
+  const scaleOpt = $<HTMLSelectElement>('importPriceScale').value
   $<HTMLDialogElement>('importDialog').close()
-  setLoading(true, 'DuckDB + Rust 加载本地目录数据…')
+  setLoading(true, `DuckDB + Rust 加载本地目录数据${symFilter ? ` (${symFilter})` : ''}…`)
   try {
     if (btn.dataset.catPair !== undefined) {
       const p = state.lastCatalog.pairs[Number(btn.dataset.catPair)]
@@ -986,10 +1082,12 @@ $('catalogResults').addEventListener('click', async (e) => {
         tradeCsv: p.tradeCsv,
         exchange: p.exchange,
         mode: p.exchange === 'LOBSTER' ? 'lobster' : 'auto',
-        label: p.label,
+        symbol: symFilter,
+        priceScale: scaleOpt,
+        label: symFilter ? `${symFilter} (${p.label})` : p.label,
       })
       await activateSession(sum)
-      toast(`已加载配对数据集 ${p.label} (${sum.loadMs}ms)`)
+      toast(`已加载配对数据集 ${sum.label} (${sum.loadMs}ms${sum.fromCache ? ' · mmap 缓存命中' : ''} · ${fmtNum(sum.stats.events)}笔)`)
     } else if (btn.dataset.catFile) {
       const kind = btn.dataset.catKind || 'auto'
       if (kind === 'lobster_orderbook') {
@@ -998,8 +1096,17 @@ $('catalogResults').addEventListener('click', async (e) => {
       }
       const sum = await client.loadPaths({
         orderCsv: btn.dataset.catFile,
-        exchange: kind === 'lobster_l3' ? 'LOBSTER' : 'auto',
-        mode: kind === 'mbp_snapshot' ? 'mbp' : kind === 'lobster_l3' ? 'lobster' : 'auto',
+        exchange: kind === 'lobster_l3' ? 'LOBSTER' : kind === 'databento_mbo' ? 'CME_MBO' : 'auto',
+        mode:
+          kind === 'mbp_snapshot'
+            ? 'mbp'
+            : kind === 'lobster_l3'
+              ? 'lobster'
+              : kind === 'databento_mbo'
+                ? 'cme_mbo'
+                : 'auto',
+        symbol: symFilter,
+        priceScale: scaleOpt,
       })
       await activateSession(sum)
       toast(`已加载 ${sum.label} (${sum.loadMs}ms)`)
@@ -1035,7 +1142,7 @@ $('btnUploadLoad').addEventListener('click', async () => {
 
 // Calendar-aware Session Window Quick-Jump & Binance UTC Slice Switcher Delegation
 function regimeSpanFor(key: string, cal: MarketCalendarInfo): [number, number] | null {
-  if (isCryptoCal(cal)) {
+  if (isCryptoCal(cal) || isCmeCal(cal)) {
     const dur = cal.tradingEndUs
     const map: Record<string, [number, number]> = {
       continuous: [0, dur],
@@ -1058,7 +1165,7 @@ function regimeSpanFor(key: string, cal: MarketCalendarInfo): [number, number] |
     return map[key] ?? null
   }
   const map: Record<string, [number, number]> = {
-    continuous: [cal.continuousStartUs, cal.tradingEndUs],
+    continuous: [cal.continuousStartUs, cal.closeAuctionStartUs > cal.continuousStartUs ? cal.closeAuctionStartUs : cal.tradingEndUs],
     all_day: [0, cal.tradingEndUs],
     cn_open: [900 * SECOND, 2700 * SECOND],
     cn_am: [2700 * SECOND, 8100 * SECOND],
@@ -1068,6 +1175,13 @@ function regimeSpanFor(key: string, cal: MarketCalendarInfo): [number, number] |
   return map[key] ?? null
 }
 $('regimeBar').addEventListener('click', (e) => {
+  const cmeBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-cme-slice]')
+  if (cmeBtn) {
+    const [m0, m1] = cmeBtn.dataset.cmeSlice!.split(':').map(Number)
+    const root = cmeRootOf(state.summary?.symbol || 'ES')
+    void loadCmeSlice(root, m0, m1)
+    return
+  }
   const sliceBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-btc-slice]')
   if (sliceBtn) {
     const [h0, h1] = sliceBtn.dataset.btcSlice!.split(':').map(Number)
@@ -1661,21 +1775,30 @@ async function refreshDiagnostics() {
 
 function readExecConfigFromUI(): void {
   const preset = $<HTMLSelectElement>('execFeePreset').value
-  if (preset === 'us_nasdaq') {
+  if (preset === 'cme_futures') {
+    state.execConfig.feeBps = 0.05
+    state.execConfig.stampDutyBps = 0.0
+    state.execConfig.simQty = 5
+  } else if (preset === 'us_nasdaq') {
     state.execConfig.feeBps = 0.3
     state.execConfig.stampDutyBps = 0.0
+    state.execConfig.simQty = 100
   } else if (preset === 'binance_spot') {
     state.execConfig.feeBps = 2.5
     state.execConfig.stampDutyBps = 0.0
+    state.execConfig.simQty = 100
   } else if (preset === 'ashare') {
     state.execConfig.feeBps = 1.5
     state.execConfig.stampDutyBps = 5.0
+    state.execConfig.simQty = 100
   } else if (preset === 'etf') {
     state.execConfig.feeBps = 1.0
     state.execConfig.stampDutyBps = 0.0
+    state.execConfig.simQty = 100
   } else {
     state.execConfig.feeBps = 0.0
     state.execConfig.stampDutyBps = 0.0
+    state.execConfig.simQty = isCmeCal(activeCal()) ? 5 : 100
   }
   state.execConfig.chaseOnTimeout = $<HTMLSelectElement>('execChase').value === '1'
   state.execConfig.maxWaitMs = parseInt($<HTMLSelectElement>('execWaitMs').value, 10) || 10_000
@@ -1915,6 +2038,11 @@ $('tapeSearchForm').addEventListener('submit', (e) => {
           : wall - cal.afternoonWallOffsetS * SECOND
         : wall - cal.morningWallOffsetS * SECOND
     if (us < 0 || us > cal.tradingEndUs) {
+      if (isCmeCal(cal)) {
+        return toast(
+          `时间超出当前 CME 切片 ${formatSessionUs(0, 0, false, cal)}–${formatSessionUs(cal.tradingEndUs, 0, true, cal)} NY（可在顶部切换其它时段）`,
+        )
+      }
       if (isCryptoCal(cal)) {
         return toast(
           `时间超出当前切片 ${formatSessionUs(0, 0, false, cal)}–${formatSessionUs(cal.tradingEndUs, 0, true, cal)} UTC（可在顶部切换其它 4h 切片）`,

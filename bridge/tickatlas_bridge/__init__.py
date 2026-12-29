@@ -45,9 +45,11 @@ class SessionHandle:
         chase_on_timeout: bool = False,
         sim_qty: int = 100,
     ) -> dict[str, Any]:
-        is_us = self.summary.get("calendar", {}).get("id") == "US_NASDAQ"
-        eff_fee = (0.3 if is_us else 1.5) if fee_bps is None else fee_bps
-        eff_stamp = (0.0 if is_us else 5.0) if stamp_duty_bps is None else stamp_duty_bps
+        cal_id = str(self.summary.get("calendar", {}).get("id", ""))
+        is_cme = cal_id.startswith("CME_")
+        is_us = cal_id == "US_NASDAQ"
+        eff_fee = (0.05 if is_cme else (0.3 if is_us else 1.5)) if fee_bps is None else fee_bps
+        eff_stamp = (0.0 if (is_us or is_cme) else 5.0) if stamp_duty_bps is None else stamp_duty_bps
         return _http_json(
             f"{self.base_url}/api/sessions/{self.session_id}/alpha/eval",
             {
@@ -161,6 +163,13 @@ class TickAtlasClient:
 
     def load_lobster(self, symbol: str = "AAPL") -> SessionHandle:
         s = _http_json(f"{self.base_url}/api/sessions/lobster", {"symbol": symbol})
+        return SessionHandle(self.base_url, s["sessionId"], s)
+
+    def load_cme(self, symbol: str = "ES", start_min: int | None = None, end_min: int | None = None) -> SessionHandle:
+        s = _http_json(
+            f"{self.base_url}/api/sessions/cme",
+            {"symbol": symbol, "startMin": start_min, "endMin": end_min},
+        )
         return SessionHandle(self.base_url, s["sessionId"], s)
 
     def load_binance(

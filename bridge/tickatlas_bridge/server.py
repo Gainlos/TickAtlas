@@ -19,7 +19,7 @@ from .alpha.diagnostics import diagnose_factor
 from .alpha.grids import VALID_GRIDS
 from .alpha.runtime import ALPHA_TEMPLATES
 from .alpha.store import SessionStore
-from .engine.clock import format_session_us
+from .engine.clock import format_session_us, get_calendar
 from .engine.frame import compute_frame
 from .engine.rust_backend import is_rust_available
 from .live.stream import LiveMonitorHub
@@ -36,6 +36,32 @@ app.add_middleware(
 store = SessionStore()
 ws_clients: dict[str, set[WebSocket]] = {}
 live_ws_clients: set[WebSocket] = set()
+
+
+def _seed_default_alpha(sess: Any) -> None:
+    if sess.factors or sess.tape.n < 200:
+        return
+    tpl = ALPHA_TEMPLATES["ofi_slope"]
+    cal = get_calendar(sess.tape.calendar)
+    fee_bps = 0.05 if cal.is_cme else (2.5 if cal.is_crypto else (0.3 if cal.id == "US_NASDAQ" else 1.5))
+    stamp_bps = 5.0 if cal.has_price_limits else 0.0
+    try:
+        store.eval_formula(
+            sess.session_id,
+            factor_id=tpl["id"],
+            name=tpl["name"],
+            code=tpl["code"],
+            grid=tpl["grid"],
+            render=tpl["render"],
+            threshold=tpl["threshold"],
+            signal_mode=tpl["signalMode"],
+            direction=tpl["direction"],
+            fee_bps=fee_bps,
+            stamp_duty_bps=stamp_bps,
+            sim_qty=5 if cal.is_cme else 100,
+        )
+    except Exception:
+        pass
 
 
 async def _broadcast(session_id: str, payload: dict[str, Any]) -> None:
@@ -72,6 +98,12 @@ class BinanceReq(BaseModel):
     market: str = "spot"
 
 
+class CmeReq(BaseModel):
+    symbol: str = "ES"
+    startMin: int | None = None
+    endMin: int | None = None
+
+
 class DemoReq(BaseModel):
     exchange: str = "SZSE"
     density: str = "standard"
@@ -98,6 +130,9 @@ class LoadPathsReq(BaseModel):
     startHour: int = 0
     endHour: int = 4
     market: str = "spot"
+    startMin: int | None = None
+    endMin: int | None = None
+    tickSizeCents: int | None = None
 
 
 class AlphaEvalReq(BaseModel):
@@ -225,6 +260,19 @@ def load_lobster(req: LobsterReq) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.get("/api/datasets/cme")
+def list_cme_datasets() -> dict[str, Any]:
+    return {"datasets": store.list_cme_catalog()}
+
+
+@app.post("/api/sessions/cme")
+def load_cme(req: CmeReq) -> dict[str, Any]:
+    try:
+        return store.load_cme(symbol=req.symbol, start_min=req.startMin, end_min=req.endMin).summary()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/datasets/binance")
 def list_binance_datasets() -> dict[str, Any]:
     return {"datasets": store.list_binance_catalog()}
@@ -277,7 +325,16 @@ def inspect_csv(req: InspectCsvReq) -> dict[str, Any]:
 def load_paths(req: LoadPathsReq) -> dict[str, Any]:
     try:
         ex_u = req.exchange.upper()
-        if req.mode == "binance" or ex_u in ("BINANCE", "BINANCE_FUTURES", "TARDIS"):
+        if req.mode in ("cme", "cme_mbo", "databento", "databento_mbo") or ex_u in ("CME", "CME_MBO", "DATABENTO", "DATABENTO_MBO"):
+            sess = store.load_cme_paths(
+                req.orderCsv,
+                symbol=req.symbol,
+                start_min=req.startMin,
+                end_min=req.endMin,
+                tick_size_cents=req.tickSizeCents,
+                label=req.label,
+            )
+        elif req.mode == "binance" or ex_u in ("BINANCE", "BINANCE_FUTURES", "TARDIS"):
             sess = store.load_binance_paths(
                 req.orderCsv,
                 trades_path=req.tradeCsv or None,
@@ -309,7 +366,16 @@ def load_paths(req: LoadPathsReq) -> dict[str, Any]:
             sess = store.load_mbp_snapshot(req.orderCsv, symbol=req.symbol, price_scale=req.priceScale, label=req.label)
         else:
             info = inspect_csv_headers(req.orderCsv)
-            if info["guessedExchange"] == "binance":
+            if info["guessedExchange"] == "cme_mbo":
+                sess = store.load_cme_paths(
+                    req.orderCsv,
+                    symbol=req.symbol,
+                    start_min=req.startMin,
+                    end_min=req.endMin,
+                    tick_size_cents=req.tickSizeCents,
+                    label=req.label,
+                )
+            elif info["guessedExchange"] == "binance":
                 sess = store.load_binance_paths(
                     req.orderCsv,
                     trades_path=req.tradeCsv or None,
@@ -325,6 +391,7 @@ def load_paths(req: LoadPathsReq) -> dict[str, Any]:
                 sess = store.load_mbp_snapshot(req.orderCsv, symbol=req.symbol, price_scale=req.priceScale, label=req.label)
             else:
                 sess = store.load_single_mbo(req.orderCsv, symbol=req.symbol, label=req.label)
+        _seed_default_alpha(sess)
         return sess.summary()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -362,6 +429,7 @@ async def load_upload(
                 sess = store.load_mbp_snapshot(str(order_path), symbol=symbol or None)
             else:
                 sess = store.load_single_mbo(str(order_path), symbol=symbol or None)
+        _seed_default_alpha(sess)
         return sess.summary()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -821,6 +889,7 @@ def live_open_session(symbol: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=f"标的 {symbol} 不存在")
     if feed.message_csv:
         sess = store.load_lobster(feed.symbol)
+        _seed_default_alpha(sess)
         return sess.summary()
     if feed.order_csv and feed.trade_csv:
         sess = store.load_dual_csv(
@@ -830,6 +899,7 @@ def live_open_session(symbol: str) -> dict[str, Any]:
             symbol=feed.symbol,
             label=f"{feed.name} {feed.symbol} ({feed.exchange} 实盘回溯)",
         )
+        _seed_default_alpha(sess)
         return sess.summary()
     raise HTTPException(status_code=404, detail=f"标的 {symbol} 无可切换的历史文件")
 

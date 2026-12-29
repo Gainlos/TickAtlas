@@ -14,6 +14,7 @@ import duckdb
 import numpy as np
 
 from ..adapters.binance import BINANCE_CATALOG, ensure_binance_files, load_binance_tardis_slice
+from ..adapters.cme_mbo import CME_CATALOG, ensure_cme_file, load_cme_mbo_slice
 from ..adapters.dual_csv import load_dual_table_csv, load_single_mbo_csv
 from ..adapters.lobster import LOBSTER_CATALOG, ensure_lobster_files, load_lobster_csv
 from ..adapters.mbp_snapshot import load_mbp_snapshot_csv
@@ -228,6 +229,111 @@ class SessionStore:
             })
         return out
 
+    def list_cme_catalog(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for sym, info in CME_CATALOG.items():
+            pq_p = self.cache_dir / "cme" / sym / info["filename"]
+            out.append({
+                **info,
+                "cached": pq_p.exists() and pq_p.stat().st_size >= 100_000,
+            })
+        return out
+
+    def load_cme(
+        self,
+        symbol: str = "ES",
+        start_min: int | None = None,
+        end_min: int | None = None,
+        use_cache: bool = True,
+    ) -> ResearchSession:
+        """Load a genuine CME Globex L3 MBO futures slice (ES / GC / NQ) with full order-level FIFO."""
+        pq_p, info = ensure_cme_file(self.cache_dir, symbol=symbol)
+        s_min = info["default_start_min"] if start_min is None else int(start_min)
+        e_min = info["default_end_min"] if end_min is None else int(end_min)
+        s_lbl = f"{s_min // 60:02d}:{s_min % 60:02d}–{e_min // 60:02d}:{e_min % 60:02d} NY"
+        label = f"{info['front_symbol']} · {info['name']} ({info['date']} {s_lbl} L3)"
+        sess = self.load_cme_paths(
+            str(pq_p),
+            symbol=info["front_symbol"],
+            start_min=s_min,
+            end_min=e_min,
+            dataset_date=info["date"],
+            tick_size_cents=info["tick_size_cents"],
+            label=label,
+            use_cache=use_cache,
+        )
+        # Pre-evaluate absorption & OFI momentum with CME futures fee model (keep scale-invariant ofi_slope active)
+        for k_tpl in ("absorb", "ofi_slope"):
+            tpl = ALPHA_TEMPLATES[k_tpl]
+            self.eval_formula(
+                sess.session_id,
+                factor_id=tpl["id"],
+                name=tpl["name"],
+                code=tpl["code"],
+                grid=tpl["grid"],
+                render=tpl["render"],
+                threshold=tpl["threshold"],
+                signal_mode=tpl["signalMode"],
+                direction=tpl["direction"],
+                fee_bps=0.05,
+                stamp_duty_bps=0.0,
+                sim_qty=5,
+            )
+        return sess
+
+    def load_cme_paths(
+        self,
+        mbo_path: str,
+        symbol: str | None = None,
+        start_min: int | None = None,
+        end_min: int | None = None,
+        dataset_date: str | None = None,
+        tick_size_cents: int | None = None,
+        label: str | None = None,
+        use_cache: bool = True,
+    ) -> ResearchSession:
+        t0 = time.perf_counter()
+        fp = compute_fingerprint(
+            [mbo_path],
+            {
+                "adapter": "cme_mbo_l3_v2",
+                "symbol": symbol,
+                "s_min": start_min,
+                "e_min": end_min,
+                "date": dataset_date,
+                "tick": tick_size_cents,
+            },
+        )
+        tape: MarketTape | None = load_tape_cache(self.cache_dir, fp) if use_cache else None
+        from_cache = tape is not None
+        if tape is None:
+            stream = load_cme_mbo_slice(
+                mbo_path,
+                symbol=symbol,
+                start_min=start_min,
+                end_min=end_min,
+                dataset_date=dataset_date,
+                tick_size_cents=tick_size_cents,
+            )
+            tape = build_market_tape(stream)
+            if use_cache:
+                try:
+                    save_tape_cache(tape, self.cache_dir, fp)
+                except Exception:
+                    pass
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        sid = uuid.uuid4().hex[:10]
+        sess = ResearchSession(
+            session_id=sid,
+            label=label or f"{tape.symbol} (CME/Databento MBO L3)",
+            tape=tape,
+            load_ms=elapsed_ms,
+            from_cache=from_cache,
+            regimes={},
+        )
+        self.sessions[sid] = sess
+        return sess
+
     def list_binance_catalog(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for sym, info in BINANCE_CATALOG.items():
@@ -409,7 +515,7 @@ class SessionStore:
         t0 = time.perf_counter()
         fp = compute_fingerprint(
             [order_csv, trade_csv],
-            {"exchange": exchange, "symbol": symbol, "omap": order_col_map, "tmap": trade_col_map, "scale": price_scale},
+            {"adapter": "dual_csv_v2", "exchange": exchange, "symbol": symbol, "omap": order_col_map, "tmap": trade_col_map, "scale": price_scale},
         )
         tape: MarketTape | None = load_tape_cache(self.cache_dir, fp) if use_cache else None
         from_cache = tape is not None

@@ -465,6 +465,7 @@ pub struct BatchInputs {
     pub big_qty: i64,
     pub limit_up_tick: i32,
     pub limit_down_tick: i32,
+    pub price_cage_bps: i32,
     pub day_buffer_end_s: usize,
     pub continuous_start_us: i64,
     pub close_auction_start_us: i64,
@@ -750,6 +751,10 @@ pub unsafe extern "C" fn ta_replay_batch(
     let mut cur_sec: usize = 0;
     let mut cur_100: usize = 0;
     let mut sec_cells: HashMap<(i8, i32), SecCell> = HashMap::with_capacity(64);
+    let mut cage_buf: HashMap<i64, (i8, i32, i64, i32)> = HashMap::new();
+    let cage_bps = inp.price_cage_bps.max(0) as i64;
+    let mut prev_cage_b1: i32 = 0;
+    let mut prev_cage_a1: i32 = 0;
     let mut last_close_px: f64 = 0.0;
 
     let mut prev_b1_p_s: i32 = 0;
@@ -1106,10 +1111,39 @@ pub unsafe extern "C" fn ta_replay_batch(
         let mut far_flag = 0u8;
 
         if kd == KIND_ADD {
-            if ot == ORD_BEST_OWN && tk <= 0 {
+            if ot == ORD_BEST_OWN {
                 tk = if sd == BID { book.best_bid().0 } else { book.best_ask().0 };
             }
-            if ot == ORD_MARKET || tk <= 0 || sd == UNKNOWN_SIDE {
+            let mut parked_in_cage = false;
+            if cage_bps > 0 && ph == PHASE_CONTINUOUS && ot == ORD_LIMIT && tk > 0 && sd != UNKNOWN_SIDE {
+                let b1_now = book.best_bid().0;
+                let a1_now = book.best_ask().0;
+                if sd == BID {
+                    let bench = if a1_now > 0 { a1_now } else if b1_now > 0 { b1_now } else if book.close_tick > 0 { book.close_tick } else { book.open_tick };
+                    if bench > 0 {
+                        let ceil_tk = (((bench as i64) * (10_000 + cage_bps) + 5_000) / 10_000).max((bench as i64) + 10) as i32;
+                        if tk > ceil_tk {
+                            parked_in_cage = true;
+                        }
+                    }
+                } else if sd == ASK {
+                    let bench = if b1_now > 0 { b1_now } else if a1_now > 0 { a1_now } else if book.close_tick > 0 { book.close_tick } else { book.open_tick };
+                    if bench > 0 {
+                        let floor_tk = (((bench as i64) * (10_000 - cage_bps) + 5_000) / 10_000).min((bench as i64) - 10) as i32;
+                        if tk < floor_tk {
+                            parked_in_cage = true;
+                        }
+                    }
+                }
+            }
+            if parked_in_cage {
+                cage_buf.insert(pid, (sd, tk, q, i as i32));
+                ev_oid = 0; // Keep invisible to checkpoint L3 DOM replay while parked in exchange price-cage buffer
+                ev_bid_id = if sd == BID { pid } else { 0 };
+                ev_ask_id = if sd == ASK { pid } else { 0 };
+                ev_left = q;
+            } else if ot == ORD_MARKET || tk <= 0 || sd == UNKNOWN_SIDE {
+                ev_oid = 0;
                 ev_bid_id = if sd == BID { pid } else { 0 };
                 ev_ask_id = if sd == ASK { pid } else { 0 };
             } else {
@@ -1137,6 +1171,21 @@ pub unsafe extern "C" fn ta_replay_batch(
             }
         } else if kd == KIND_CANCEL {
             let is_synth = ot == ORD_SYNTH_PRUNE;
+            if let Some(&(c_sd, c_tk, c_q, _)) = cage_buf.get(&pid) {
+                let actual_q = q.min(c_q);
+                let rem = c_q - actual_q;
+                if rem <= 0 {
+                    cage_buf.remove(&pid);
+                } else if let Some(ent) = cage_buf.get_mut(&pid) {
+                    ent.2 = rem;
+                }
+                ev_side = c_sd;
+                tk = c_tk;
+                ev_oid = 0;
+                ev_bid_id = if c_sd == BID { pid } else { 0 };
+                ev_ask_id = if c_sd == ASK { pid } else { 0 };
+                ev_left = rem;
+            } else {
             let pre_info = book.oid_map.get(&pid).map(|&sl| {
                 let nd = &book.arena[sl as usize];
                 (nd.side, nd.tick, book.rank_0based(nd.side, nd.tick))
@@ -1195,6 +1244,7 @@ pub unsafe extern "C" fn ta_replay_batch(
             } else if !is_synth {
                 res.unmatched_cancels += 1;
             }
+            }
         } else {
             // KIND_FILL
             ev_bid_id = pid;
@@ -1247,6 +1297,19 @@ pub unsafe extern "C" fn ta_replay_batch(
                     } else {
                         ev_opp_tk = e_tk;
                         ev_opp_q = new_q;
+                    }
+                } else if let Some(&(c_sd, _c_tk, c_q, _)) = cage_buf.get(&oid_k) {
+                    let rem = c_q - q.min(c_q);
+                    if rem <= 0 {
+                        cage_buf.remove(&oid_k);
+                    } else if let Some(ent) = cage_buf.get_mut(&oid_k) {
+                        ent.2 = rem;
+                    }
+                    if oid_k == passive_oid || !passive_reduced {
+                        ev_oid = oid_k;
+                        ev_side = c_sd;
+                        ev_left = rem;
+                        passive_reduced = true;
                     }
                 } else if oid_k == agg_oid && ev_agg != UNKNOWN_SIDE {
                     res.missing_aggressor_orders += 1;
@@ -1312,7 +1375,7 @@ pub unsafe extern "C" fn ta_replay_batch(
                     p_av[cur_sec] += q as f64;
                 }
 
-                if q >= (inp.big_qty / 5).max(1000) {
+                if q >= (inp.big_qty / 5).max(1) {
                     res.big_fills.push(i as i32);
                 }
             }
@@ -1337,8 +1400,39 @@ pub unsafe extern "C" fn ta_replay_batch(
         o_cvd[i + 1] = book.cvd;
         o_pv[i + 1] = book.pv_sum;
 
-        let b1 = book.best_bid().0;
-        let a1 = book.best_ask().0;
+        let mut b1 = book.best_bid().0;
+        let mut a1 = book.best_ask().0;
+        // Release parked ChiNext/STAR ±2% price-cage orders when BBO shifts into range or close auction starts
+        if cage_bps > 0 && !cage_buf.is_empty() && (ph == PHASE_CLOSE_AUCTION || b1 != prev_cage_b1 || a1 != prev_cage_a1) {
+            prev_cage_b1 = b1;
+            prev_cage_a1 = a1;
+            let release_all = ph == PHASE_CLOSE_AUCTION;
+            let bench_b = if a1 > 0 { a1 } else if b1 > 0 { b1 } else if book.close_tick > 0 { book.close_tick } else { book.open_tick };
+            let bench_s = if b1 > 0 { b1 } else if a1 > 0 { a1 } else if book.close_tick > 0 { book.close_tick } else { book.open_tick };
+            let ceil_b = if bench_b > 0 { (((bench_b as i64) * (10_000 + cage_bps) + 5_000) / 10_000).max((bench_b as i64) + 10) as i32 } else { i32::MAX };
+            let floor_s = if bench_s > 0 { (((bench_s as i64) * (10_000 - cage_bps) + 5_000) / 10_000).min((bench_s as i64) - 10) as i32 } else { 0 };
+            let mut promoted: Vec<(i64, i8, i32, i64, i32)> = Vec::new();
+            for (&c_oid, &(c_sd, c_tk, c_q, c_seq)) in cage_buf.iter() {
+                let ok = release_all
+                    || (c_sd == BID && c_tk <= ceil_b && (a1 <= 0 || c_tk < a1))
+                    || (c_sd == ASK && c_tk >= floor_s && (b1 <= 0 || c_tk > b1));
+                if ok {
+                    promoted.push((c_oid, c_sd, c_tk, c_q, c_seq));
+                }
+            }
+            if !promoted.is_empty() {
+                promoted.sort_unstable_by_key(|x| x.4);
+                for (c_oid, c_sd, c_tk, c_q, c_seq) in promoted {
+                    cage_buf.remove(&c_oid);
+                    let (old_q, new_q) = book.insert_order(c_oid, c_sd, c_tk, c_q, c_seq);
+                    touch_cell(&mut sec_cells, cur_sec, c_sd, c_tk, t, old_q, new_q, KIND_ADD, c_q);
+                }
+                b1 = book.best_bid().0;
+                a1 = book.best_ask().0;
+                prev_cage_b1 = b1;
+                prev_cage_a1 = a1;
+            }
+        }
         o_b1[i] = b1;
         o_a1[i] = a1;
         o_mid[i] = if b1 > 0 && a1 > 0 && a1 > b1 {
@@ -1548,7 +1642,7 @@ pub unsafe extern "C" fn ta_live_apply(
     book.last_ts_us = ts_us;
 
     if raw_kind == KIND_ADD {
-        if ord_type == ORD_BEST_OWN && tick <= 0 {
+        if ord_type == ORD_BEST_OWN {
             tick = if side == BID { book.best_bid().0 } else { book.best_ask().0 };
         }
         if ord_type != ORD_MARKET && tick > 0 && side != UNKNOWN_SIDE {
@@ -1985,7 +2079,7 @@ pub unsafe extern "C" fn ta_reconstruct_book_l3(
         orders.sort_unstable_by_key(|x| x.0);
         let prev_q = if has_prev { *prev_map.get(&tk).unwrap_or(&0) } else { tot };
         let b_start = brk_w;
-        let big_th = (tot as f64 * 0.28).max(500.0);
+        let big_th = (tot as f64 * 0.25).max(15.0);
         if orders.len() <= mb {
             for (pos, &(eseq, oid, q)) in orders.iter().enumerate() {
                 brks[brk_w] = BookBrickOut {
@@ -2089,7 +2183,19 @@ pub struct Rg8MetaOut {
 }
 
 #[inline]
-fn choose_price_bin_ticks(raw_span: i32) -> i32 {
+fn choose_price_bin_ticks(raw_span: i32, min_bin_ticks: i32) -> i32 {
+    let base = min_bin_ticks.max(1);
+    if base > 1 {
+        const MULTS: [i32; 10] = [1, 2, 4, 5, 10, 20, 40, 50, 100, 200];
+        for &m in &MULTS {
+            let st = base.saturating_mul(m);
+            if (raw_span + st - 1) / st <= 800 {
+                return st;
+            }
+        }
+        let need = ((raw_span + 799) / 800).max(base);
+        return ((need + base - 1) / base) * base;
+    }
     if raw_span <= 800 {
         return 1;
     }
@@ -2113,6 +2219,7 @@ pub unsafe extern "C" fn ta_pyramid_frame_rg8(
     col_a1_tick: *const i32,
     agg_mode: u8, // 0=tw_avg, 1=max, 2=last
     log_cap: f64,
+    min_bin_ticks: i32,
     out_add: *mut i64,
     out_fill: *mut i64,
     out_cancel: *mut i64,
@@ -2221,13 +2328,14 @@ pub unsafe extern "C" fn ta_pyramid_frame_rg8(
         low_tick = 100;
         high_tick = 120;
     } else {
-        let margin = (((high_tick - low_tick) as f64) * 0.08).ceil().max(2.0) as i32;
+        let min_margin = (min_bin_ticks.max(1) * 2) as f64;
+        let margin = (((high_tick - low_tick) as f64) * 0.08).ceil().max(min_margin) as i32;
         low_tick = (low_tick - margin).max(1);
         high_tick += margin;
     }
 
     let raw_span = (high_tick - low_tick + 1).max(1);
-    let bin_ticks = choose_price_bin_ticks(raw_span);
+    let bin_ticks = choose_price_bin_ticks(raw_span, min_bin_ticks);
     if bin_ticks > 1 {
         low_tick = (low_tick / bin_ticks) * bin_ticks;
         high_tick = ((high_tick + bin_ticks - 1) / bin_ticks) * bin_ticks;
@@ -3339,5 +3447,302 @@ pub unsafe extern "C" fn ta_normalize_binance_l2(
         }
     }
 
+    Box::into_raw(res)
+}
+
+// =========================================================================
+// Universal CME Globex MDP 3.0 / Databento MBO (True L3) Native Normalizer
+//
+// Replays full order-by-order state (A=0, M=1, C=2, F=3, T=4, R=5) from file
+// start to `slice_end_ns`:
+//   - Warmup (`ts_ns < slice_start_ns`): builds exact resting order map with
+//     original `enter_seq` so opening FIFO queue priority at `slice_start_ns`
+//     is 100% preserved.
+//   - Slice `[slice_start_ns, slice_end_ns)`: emits exact canonical L3 events
+//     with real exchange `order_id`, in-place Modify size-reduction priority
+//     preservation, price/size-up Modify cancel+add, and real passive `F` fills.
+// =========================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn ta_normalize_cme_mbo(
+    n_ev: usize,
+    ev_ts_ns: *const i64,
+    ev_action: *const u8, // 0=A, 1=M, 2=C, 3=F, 4=T, 5=R
+    ev_side: *const i8,   // +1=B, -1=A, 0=N
+    ev_tick: *const i32,  // cents (price / 1e7)
+    ev_qty: *const i64,
+    ev_oid: *const i64,
+    slice_start_ns: i64,
+    slice_end_ns: i64,
+    max_rel_us: i64,
+    band_lo_tick: i32,
+    band_hi_tick: i32,
+    emit_t_as_fill: u8, // 0=use 'F' rows (CME standard, zero double-count); 1=use 'T' rows
+) -> *mut LobsterNormResult {
+    let ts_ns = if n_ev > 0 { slice::from_raw_parts(ev_ts_ns, n_ev) } else { &[] };
+    let act = if n_ev > 0 { slice::from_raw_parts(ev_action, n_ev) } else { &[] };
+    let sd = if n_ev > 0 { slice::from_raw_parts(ev_side, n_ev) } else { &[] };
+    let tk = if n_ev > 0 { slice::from_raw_parts(ev_tick, n_ev) } else { &[] };
+    let qy = if n_ev > 0 { slice::from_raw_parts(ev_qty, n_ev) } else { &[] };
+    let oid = if n_ev > 0 { slice::from_raw_parts(ev_oid, n_ev) } else { &[] };
+
+    let cap_est = n_ev.min(4_000_000) + 4096;
+    let mut res = Box::new(LobsterNormResult {
+        ts_us: Vec::with_capacity(cap_est),
+        raw_kind: Vec::with_capacity(cap_est),
+        primary_id: Vec::with_capacity(cap_est),
+        secondary_id: Vec::with_capacity(cap_est),
+        side: Vec::with_capacity(cap_est),
+        tick: Vec::with_capacity(cap_est),
+        qty: Vec::with_capacity(cap_est),
+        ord_type: Vec::with_capacity(cap_est),
+        n_seed: 0,
+        n_pruned: 0,
+    });
+
+    macro_rules! push_ev {
+        ($t:expr, $k:expr, $pid:expr, $sid:expr, $s:expr, $p:expr, $q:expr, $ot:expr) => {
+            res.ts_us.push($t);
+            res.raw_kind.push($k);
+            res.primary_id.push($pid);
+            res.secondary_id.push($sid);
+            res.side.push($s);
+            res.tick.push($p);
+            res.qty.push($q);
+            res.ord_type.push($ot);
+        };
+    }
+
+    let in_band = |p: i32| -> bool {
+        if p <= 0 {
+            return false;
+        }
+        if band_lo_tick > 0 && band_hi_tick >= band_lo_tick {
+            p >= band_lo_tick && p <= band_hi_tick
+        } else {
+            true
+        }
+    };
+
+    // order_id -> (side, tick, qty, enter_seq, in_stream)
+    let mut orders: HashMap<i64, (i8, i32, i64, u64, bool)> = HashMap::with_capacity(65_536);
+    let mut seq_gen: u64 = 1;
+    let mut seeded = false;
+
+    macro_rules! emit_opening_seed {
+        () => {
+            if !seeded {
+                seeded = true;
+                let mut best_b: i32 = 0;
+                let mut best_a: i32 = i32::MAX;
+                for (&_, &(s_o, p_o, q_o, _, _)) in orders.iter() {
+                    if q_o > 0 && in_band(p_o) {
+                        if s_o == BID && p_o > best_b {
+                            best_b = p_o;
+                        } else if s_o == ASK && p_o < best_a {
+                            best_a = p_o;
+                        }
+                    }
+                }
+                let mut seed_list: Vec<(u64, i64, i8, i32, i64)> = Vec::with_capacity(orders.len().min(32_768));
+                for (&o_id, ent) in orders.iter_mut() {
+                    let (s_o, p_o, q_o, e_seq, ref mut flag_in) = *ent;
+                    if q_o <= 0 || !in_band(p_o) || (s_o != BID && s_o != ASK) {
+                        *flag_in = false;
+                        continue;
+                    }
+                    if best_b > 0 && best_a < i32::MAX && best_b >= best_a {
+                        let mid = (best_b + best_a) / 2;
+                        if (s_o == BID && p_o > mid) || (s_o == ASK && p_o <= mid) {
+                            *flag_in = false;
+                            continue;
+                        }
+                    }
+                    *flag_in = true;
+                    seed_list.push((e_seq, o_id, s_o, p_o, q_o));
+                }
+                seed_list.sort_unstable_by_key(|x| x.0);
+                for &(_, o_id, s_o, p_o, q_o) in &seed_list {
+                    push_ev!(0, KIND_ADD, o_id, 0, s_o, p_o, q_o, ORD_SYNTH_PRUNE);
+                    res.n_seed += 1;
+                }
+            }
+        };
+    }
+
+    for i in 0..n_ev {
+        let t_ns = ts_ns[i];
+        if t_ns >= slice_end_ns {
+            break;
+        }
+        let a = act[i];
+        let s = sd[i];
+        let p = tk[i];
+        let z = qy[i];
+        let o = oid[i];
+
+        if t_ns < slice_start_ns {
+            match a {
+                5 => orders.clear(),
+                0 => {
+                    if o > 0 && z > 0 && p > 0 && (s == BID || s == ASK) {
+                        orders.insert(o, (s, p, z, seq_gen, false));
+                        seq_gen += 1;
+                    }
+                }
+                1 => {
+                    if o > 0 {
+                        if z <= 0 || p <= 0 || (s != BID && s != ASK) {
+                            orders.remove(&o);
+                        } else if let Some(ent) = orders.get_mut(&o) {
+                            if ent.0 == s && ent.1 == p && z <= ent.2 {
+                                ent.2 = z;
+                            } else {
+                                *ent = (s, p, z, seq_gen, false);
+                                seq_gen += 1;
+                            }
+                        } else {
+                            orders.insert(o, (s, p, z, seq_gen, false));
+                            seq_gen += 1;
+                        }
+                    }
+                }
+                2 | 3 => {
+                    if o > 0 && z > 0 {
+                        let mut remove_it = false;
+                        if let Some(ent) = orders.get_mut(&o) {
+                            ent.2 -= z.min(ent.2);
+                            if ent.2 <= 0 {
+                                remove_it = true;
+                            }
+                        }
+                        if remove_it {
+                            orders.remove(&o);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        emit_opening_seed!();
+        let t_rel = ((t_ns - slice_start_ns) / 1_000).clamp(0, max_rel_us);
+
+        match a {
+            5 => {
+                for (&o_id, &(s_o, p_o, q_o, _, is_in)) in orders.iter() {
+                    if is_in && q_o > 0 {
+                        push_ev!(t_rel, KIND_CANCEL, o_id, 0, s_o, p_o, q_o, ORD_SYNTH_PRUNE);
+                        res.n_pruned += 1;
+                    }
+                }
+                orders.clear();
+            }
+            0 => {
+                if o <= 0 || z <= 0 || (s != BID && s != ASK) {
+                    continue;
+                }
+                if let Some((os, op, oq, _, was_in)) = orders.remove(&o) {
+                    if was_in && oq > 0 {
+                        push_ev!(t_rel, KIND_CANCEL, o, 0, os, op, oq, ORD_SYNTH_PRUNE);
+                        res.n_pruned += 1;
+                    }
+                }
+                let ok_band = in_band(p);
+                if ok_band {
+                    push_ev!(t_rel, KIND_ADD, o, 0, s, p, z, ORD_LIMIT);
+                }
+                orders.insert(o, (s, p, z, seq_gen, ok_band));
+                seq_gen += 1;
+            }
+            1 => {
+                if o <= 0 {
+                    continue;
+                }
+                let ok_new = z > 0 && (s == BID || s == ASK) && in_band(p);
+                if let Some((os, op, oq, oseq, was_in)) = orders.remove(&o) {
+                    if was_in && ok_new && os == s && op == p && z < oq {
+                        push_ev!(t_rel, KIND_CANCEL, o, 0, os, op, oq - z, ORD_LIMIT);
+                        orders.insert(o, (os, op, z, oseq, true));
+                    } else if was_in && ok_new && os == s && op == p && z == oq {
+                        orders.insert(o, (os, op, z, oseq, true));
+                    } else {
+                        if was_in && oq > 0 {
+                            push_ev!(t_rel, KIND_CANCEL, o, 0, os, op, oq, ORD_LIMIT);
+                        }
+                        if ok_new {
+                            push_ev!(t_rel, KIND_ADD, o, 0, s, p, z, ORD_LIMIT);
+                            orders.insert(o, (s, p, z, seq_gen, true));
+                            seq_gen += 1;
+                        } else if z > 0 && p > 0 && (s == BID || s == ASK) {
+                            orders.insert(o, (s, p, z, seq_gen, false));
+                            seq_gen += 1;
+                        }
+                    }
+                } else if ok_new {
+                    push_ev!(t_rel, KIND_ADD, o, 0, s, p, z, ORD_LIMIT);
+                    orders.insert(o, (s, p, z, seq_gen, true));
+                    seq_gen += 1;
+                } else if z > 0 && p > 0 && (s == BID || s == ASK) {
+                    orders.insert(o, (s, p, z, seq_gen, false));
+                    seq_gen += 1;
+                }
+            }
+            2 => {
+                if o <= 0 || z <= 0 {
+                    continue;
+                }
+                let mut remove_it = false;
+                if let Some(ent) = orders.get_mut(&o) {
+                    let take = z.min(ent.2);
+                    ent.2 -= take;
+                    if ent.4 && take > 0 {
+                        push_ev!(t_rel, KIND_CANCEL, o, 0, ent.0, ent.1, take, ORD_LIMIT);
+                    }
+                    if ent.2 <= 0 {
+                        remove_it = true;
+                    }
+                }
+                if remove_it {
+                    orders.remove(&o);
+                }
+            }
+            3 => {
+                if o <= 0 || z <= 0 {
+                    continue;
+                }
+                let mut remove_it = false;
+                if let Some(ent) = orders.get_mut(&o) {
+                    let take = z.min(ent.2);
+                    ent.2 -= take;
+                    if ent.4 && take > 0 {
+                        let resting_sd = ent.0;
+                        let agg = -resting_sd;
+                        let bid_id = if resting_sd == BID { o } else { 0 };
+                        let ask_id = if resting_sd == ASK { o } else { 0 };
+                        push_ev!(t_rel, KIND_FILL, bid_id, ask_id, agg, ent.1, take, ORD_LIMIT);
+                    }
+                    if ent.2 <= 0 {
+                        remove_it = true;
+                    }
+                }
+                if remove_it {
+                    orders.remove(&o);
+                }
+            }
+            4 => {
+                if emit_t_as_fill != 0 && z > 0 && in_band(p) {
+                    push_ev!(t_rel, KIND_FILL, 0, 0, s, p, z, ORD_LIMIT);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !seeded {
+        emit_opening_seed!();
+    }
+    let _ = seeded;
     Box::into_raw(res)
 }

@@ -7,6 +7,7 @@ import type {
   BookL3Payload,
   CatalogScanPayload,
   ClockMode,
+  CmeDatasetEntry,
   DiagnosticsPayload,
   EventsPagePayload,
   ExecConfig,
@@ -66,6 +67,22 @@ export class BridgeClient {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ symbol }),
+    })
+  }
+
+  async listCmeDatasets(): Promise<{ datasets: CmeDatasetEntry[] }> {
+    return reqJson('/api/datasets/cme')
+  }
+
+  async loadCme(opts: { symbol?: string; startMin?: number; endMin?: number } = {}): Promise<SessionSummary> {
+    return reqJson('/api/sessions/cme', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        symbol: opts.symbol ?? 'ES',
+        startMin: opts.startMin,
+        endMin: opts.endMin,
+      }),
     })
   }
 
@@ -133,6 +150,9 @@ export class BridgeClient {
     startHour?: number
     endHour?: number
     market?: string
+    startMin?: number
+    endMin?: number
+    tickSizeCents?: number
   }): Promise<SessionSummary> {
     return reqJson('/api/sessions/load-paths', {
       method: 'POST',
