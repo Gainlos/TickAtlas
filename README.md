@@ -140,7 +140,7 @@ Measured with [bridge/scripts/benchmark_rust.py](bridge/scripts/benchmark_rust.p
 ### Prerequisites
 - **Node.js** `>= 22.18`
 - **Python** `>= 3.11` with **[uv](https://docs.astral.sh/uv/)**
-- **Rust toolchain** (`cargo` / `rustc`, optional—bridge gracefully falls back to Python if omitted, though Rust is strongly recommended for 1M+ event performance)
+- **Rust toolchain** (`cargo` / `rustc`, **required** — run `npm run build:rust` to compile native `libtickatlas_core` for full L3 replay, event bars, and Maker v2 simulation)
 
 ### Install & Run
 
@@ -184,7 +184,7 @@ TickAtlas supports genuine US NASDAQ L3 & CME Globex Futures MBO out-of-the-box 
 ## QR Alpha Lab & Jupyter SDK
 
 ### Formula Sandbox Primitives
-- **Read-only columns (`cols.*`)**: `mid`, `micro_price`, `spread`, `vwap`, `twap`, `bid1_px`, `ask1_px`, `bid1_qty`, `ask1_qty`, `bid5_qty`, `ask5_qty`, `buy_vol`, `sell_vol`, `total_vol`, `cvd`, `ofi_1`, `ofi_5`, `cancel_bid_vol`, `cancel_ask_vol`, `cancel_vol`, `depth_imb_1`, `depth_imb_5`, `depth_imb_10`, `absorb_ratio`, `far_cancel_ask`, `far_cancel_bid`, `seal_cancel_bid`, `seal_cancel_ask`.
+- **Read-only columns (`cols.*`)**: `mid`, `micro_price`, `weighted_mid`, `spread`, `rel_spread_bps`, `vwap`, `bar_vwap`, `twap`, `bid1_px`, `ask1_px`, `bid1_qty`, `ask1_qty`, `bid5_qty`, `ask5_qty`, `bid10_qty`, `ask10_qty`, `buy_vol`, `sell_vol`, `total_vol`, `big_buy_vol`, `big_sell_vol`, `cvd`, `add_bid_vol`, `add_ask_vol`, `cancel_bid_vol`, `cancel_ask_vol`, `cancel_vol`, `cancel_to_add_ratio`, `ofi_1`, `ofi_5`, `depth_imb_1`, `depth_imb_5`, `depth_imb_10`, `book_slope`, `absorb_ratio`, `realized_vol`, `trade_count`, `buy_trade_count`, `sell_trade_count`, `add_count`, `cancel_count`, `far_cancel_ask`, `far_cancel_bid`, `seal_cancel_bid`, `seal_cancel_ask`.
 - **Strictly causal operators (`ops.*`)**: `rolling_sum`, `rolling_mean`, `rolling_max`, `rolling_min`, `rolling_std`, `diff`, `shift(x, k >= 0)`, `ema`, `zscore`, `clip`, `where`, `log1p`, `abs`, `sign`.
 
 ### Python / Jupyter Research Bridge

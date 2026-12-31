@@ -1,12 +1,13 @@
-"""TickAtlas Bridge: Rust + DuckDB A-share Level-2/L3 engine & QR Alpha SDK."""
+"""TickAtlas Bridge: Rust + DuckDB Multi-Market Level-2/L3 engine & QR Alpha SDK."""
 
 from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 
 def _http_json(url: str, payload: dict[str, Any] | None = None, method: str | None = None) -> Any:
@@ -45,31 +46,43 @@ class SessionHandle:
         max_wait_ms: int = 10_000,
         cancel_latency_ms: int = 20,
         chase_on_timeout: bool = False,
+        exit_mode: str = "taker_sweep",
+        exit_max_wait_ms: int = 5_000,
+        warmup_exclude_s: int = 0,
+        benchmark_session_id: str | None = None,
         sim_qty: int | None = None,
     ) -> dict[str, Any]:
-        cal = self.summary.get("calendar", {})
-        cal_id = str(cal.get("id", ""))
-        is_cme = cal_id.startswith("CME_")
-        is_crypto = cal_id.startswith("CRYPTO_")
-        is_us = cal_id == "US_NASDAQ"
-        def_taker = 0.05 if is_cme else (2.5 if is_crypto else (0.3 if is_us else 1.5))
-        def_maker = 0.05 if is_cme else (1.0 if is_crypto else (-0.20 if is_us else 1.5))
-        eff_taker = (def_taker if fee_bps is None else fee_bps) if taker_fee_bps is None else taker_fee_bps
-        eff_maker = (def_maker if fee_bps is None else fee_bps) if maker_fee_bps is None else maker_fee_bps
-        eff_stamp = (0.0 if (is_us or is_cme or is_crypto) else 5.0) if stamp_duty_bps is None else stamp_duty_bps
-        eff_qty = (5 if is_cme else (10_000 if is_crypto else 100)) if sim_qty is None else sim_qty
-        return _http_json(
-            f"{self.base_url}/api/sessions/{self.session_id}/alpha/eval",
-            {
-                "code": code, "name": name, "grid": grid, "render": render,
-                "threshold": threshold, "signalMode": signal_mode, "direction": direction,
-                "focusHorizon": focus_horizon, "latencyMs": latency_ms,
-                "feeBps": eff_taker, "makerFeeBps": eff_maker, "takerFeeBps": eff_taker,
-                "stampDutyBps": eff_stamp,
-                "maxWaitMs": max_wait_ms, "cancelLatencyMs": cancel_latency_ms,
-                "chaseOnTimeout": chase_on_timeout, "simQty": eff_qty,
-            },
-        )
+        # Leave fee/stamp fields as None when unspecified so server auto-resolves exact MarketCalendar defaults!
+        payload: dict[str, Any] = {
+            "code": code,
+            "name": name,
+            "grid": grid,
+            "render": render,
+            "threshold": threshold,
+            "signalMode": signal_mode,
+            "direction": direction,
+            "focusHorizon": focus_horizon,
+            "latencyMs": latency_ms,
+            "maxWaitMs": max_wait_ms,
+            "cancelLatencyMs": cancel_latency_ms,
+            "chaseOnTimeout": chase_on_timeout,
+            "exitMode": exit_mode,
+            "exitMaxWaitMs": exit_max_wait_ms,
+            "warmupExcludeS": warmup_exclude_s,
+        }
+        if fee_bps is not None:
+            payload["feeBps"] = fee_bps
+        if maker_fee_bps is not None:
+            payload["makerFeeBps"] = maker_fee_bps
+        if taker_fee_bps is not None:
+            payload["takerFeeBps"] = taker_fee_bps
+        if stamp_duty_bps is not None:
+            payload["stampDutyBps"] = stamp_duty_bps
+        if benchmark_session_id is not None:
+            payload["benchmarkSessionId"] = benchmark_session_id
+        if sim_qty is not None:
+            payload["simQty"] = sim_qty
+        return _http_json(f"{self.base_url}/api/sessions/{self.session_id}/alpha/eval", payload)
 
     def push_factor(
         self,
@@ -77,24 +90,43 @@ class SessionHandle:
         timestamps: Any,
         values: Any,
         signals: Any = None,
+        grid: str = "1s",
         render: str = "subchart",
         threshold: float = 2.0,
         signal_mode: str = "symmetric",
+        signal_mode_ext: str = "impulse",
+        max_staleness_ms: int | None = None,
         direction: int = 1,
         focus_horizon: int = 30,
         latency_ms: int = 0,
+        exit_mode: str = "taker_sweep",
+        warmup_exclude_s: int = 0,
+        benchmark_session_id: str | None = None,
     ) -> dict[str, Any]:
         ts_list = timestamps.tolist() if hasattr(timestamps, "tolist") else list(timestamps)
         val_list = [float(x) for x in (values.tolist() if hasattr(values, "tolist") else values)]
         sig_list = [int(x) for x in (signals.tolist() if hasattr(signals, "tolist") else signals)] if signals is not None else None
-        return _http_json(
-            f"{self.base_url}/api/sessions/{self.session_id}/alpha/push",
-            {
-                "name": name, "timestamps": ts_list, "values": val_list, "signals": sig_list,
-                "render": render, "threshold": threshold, "signalMode": signal_mode,
-                "direction": direction, "focusHorizon": focus_horizon, "latencyMs": latency_ms,
-            },
-        )
+        payload: dict[str, Any] = {
+            "name": name,
+            "timestamps": ts_list,
+            "values": val_list,
+            "signals": sig_list,
+            "grid": grid,
+            "render": render,
+            "threshold": threshold,
+            "signalMode": signal_mode,
+            "signalModeExt": signal_mode_ext,
+            "direction": direction,
+            "focusHorizon": focus_horizon,
+            "latencyMs": latency_ms,
+            "exitMode": exit_mode,
+            "warmupExcludeS": warmup_exclude_s,
+        }
+        if max_staleness_ms is not None:
+            payload["maxStalenessMs"] = int(max_staleness_ms)
+        if benchmark_session_id is not None:
+            payload["benchmarkSessionId"] = benchmark_session_id
+        return _http_json(f"{self.base_url}/api/sessions/{self.session_id}/alpha/push", payload)
 
     def compare_factors(self, factor_a: str, factor_b: str, focus_horizon: int = 30, latency_ms: int = 0) -> dict[str, Any]:
         return _http_json(
@@ -117,44 +149,72 @@ class SessionHandle:
         direction: int = 1,
         focus_horizon: int = 30,
         latency_ms: int = 0,
-        fee_bps: float = 1.5,
-        stamp_duty_bps: float = 5.0,
+        fee_bps: float | None = None,
+        maker_fee_bps: float | None = None,
+        taker_fee_bps: float | None = None,
+        stamp_duty_bps: float | None = None,
         chase_on_timeout: bool = False,
+        exit_mode: str = "taker_sweep",
+        warmup_exclude_s: int = 0,
     ) -> dict[str, Any]:
-        return _http_json(
-            f"{self.base_url}/api/sessions/{self.session_id}/alpha/sensitivity",
-            {
-                "code": code,
-                "grid": grid,
-                "threshold": threshold,
-                "signalMode": signal_mode,
-                "direction": direction,
-                "focusHorizon": focus_horizon,
-                "latencyMs": latency_ms,
-                "feeBps": fee_bps,
-                "stampDutyBps": stamp_duty_bps,
-                "chaseOnTimeout": chase_on_timeout,
-            },
-        )
+        payload: dict[str, Any] = {
+            "code": code,
+            "grid": grid,
+            "threshold": threshold,
+            "signalMode": signal_mode,
+            "direction": direction,
+            "focusHorizon": focus_horizon,
+            "latencyMs": latency_ms,
+            "chaseOnTimeout": chase_on_timeout,
+            "exitMode": exit_mode,
+            "warmupExcludeS": warmup_exclude_s,
+        }
+        if fee_bps is not None:
+            payload["feeBps"] = fee_bps
+        if maker_fee_bps is not None:
+            payload["makerFeeBps"] = maker_fee_bps
+        if taker_fee_bps is not None:
+            payload["takerFeeBps"] = taker_fee_bps
+        if stamp_duty_bps is not None:
+            payload["stampDutyBps"] = stamp_duty_bps
+        return _http_json(f"{self.base_url}/api/sessions/{self.session_id}/alpha/sensitivity", payload)
 
     def diagnose(
         self,
         factor_id: str,
         focus_horizon: int = 30,
         latency_ms: int = 0,
-        fee_bps: float = 1.5,
-        stamp_duty_bps: float = 5.0,
+        fee_bps: float | None = None,
+        maker_fee_bps: float | None = None,
+        taker_fee_bps: float | None = None,
+        stamp_duty_bps: float | None = None,
         max_wait_ms: int = 10_000,
         cancel_latency_ms: int = 20,
         chase_on_timeout: bool = False,
+        exit_mode: str = "taker_sweep",
+        warmup_exclude_s: int = 0,
+        benchmark_session_id: str | None = None,
     ) -> dict[str, Any]:
-        return _http_json(
-            f"{self.base_url}/api/sessions/{self.session_id}/alpha/{factor_id}/diagnose"
-            f"?focus_horizon={focus_horizon}&latency_ms={latency_ms}"
-            f"&fee_bps={fee_bps}&stamp_duty_bps={stamp_duty_bps}"
-            f"&max_wait_ms={max_wait_ms}&cancel_latency_ms={cancel_latency_ms}"
-            f"&chase_on_timeout={'true' if chase_on_timeout else 'false'}"
-        )
+        q: dict[str, Any] = {
+            "focus_horizon": focus_horizon,
+            "latency_ms": latency_ms,
+            "max_wait_ms": max_wait_ms,
+            "cancel_latency_ms": cancel_latency_ms,
+            "chase_on_timeout": "true" if chase_on_timeout else "false",
+            "exit_mode": exit_mode,
+            "warmup_exclude_s": warmup_exclude_s,
+        }
+        if fee_bps is not None:
+            q["fee_bps"] = fee_bps
+        if maker_fee_bps is not None:
+            q["maker_fee_bps"] = maker_fee_bps
+        if taker_fee_bps is not None:
+            q["taker_fee_bps"] = taker_fee_bps
+        if stamp_duty_bps is not None:
+            q["stamp_duty_bps"] = stamp_duty_bps
+        if benchmark_session_id is not None:
+            q["benchmark_session_id"] = benchmark_session_id
+        return _http_json(f"{self.base_url}/api/sessions/{self.session_id}/alpha/{factor_id}/diagnose?{urlencode(q)}")
 
 
 class TickAtlasClient:
@@ -166,6 +226,9 @@ class TickAtlasClient:
 
     def list_sessions(self) -> list[dict[str, Any]]:
         return _http_json(f"{self.base_url}/api/sessions")["sessions"]
+
+    def list_cached_sessions(self) -> list[dict[str, Any]]:
+        return _http_json(f"{self.base_url}/api/cache/sessions")["sessions"]
 
     def attach(self, session_id: str) -> SessionHandle:
         return SessionHandle(self.base_url, session_id, _http_json(f"{self.base_url}/api/sessions/{session_id}/summary"))
@@ -199,11 +262,28 @@ class TickAtlasClient:
         s = _http_json(f"{self.base_url}/api/sessions/demo", {"exchange": exchange})
         return SessionHandle(self.base_url, s["sessionId"], s)
 
-    def load_dual_csv(self, order_csv: str, trade_csv: str, exchange: str = "auto", symbol: str | None = None) -> SessionHandle:
-        s = _http_json(
-            f"{self.base_url}/api/sessions/load-paths",
-            {"orderCsv": order_csv, "tradeCsv": trade_csv, "exchange": exchange, "symbol": symbol},
-        )
+    def load_dual_csv(
+        self,
+        order_csv: str,
+        trade_csv: str,
+        exchange: str = "auto",
+        symbol: str | None = None,
+        prev_close: float | None = None,
+        target_price_scale: int | None = None,
+        is_st: bool = False,
+    ) -> SessionHandle:
+        payload: dict[str, Any] = {
+            "orderCsv": order_csv,
+            "tradeCsv": trade_csv,
+            "exchange": exchange,
+            "symbol": symbol,
+            "isSt": is_st,
+        }
+        if prev_close is not None:
+            payload["prevClose"] = prev_close
+        if target_price_scale is not None:
+            payload["targetPriceScale"] = target_price_scale
+        s = _http_json(f"{self.base_url}/api/sessions/load-paths", payload)
         return SessionHandle(self.base_url, s["sessionId"], s)
 
     def batch_eval(self, code: str, session_ids: list[str] | None = None, grid: str = "1s", **kw: Any) -> dict[str, Any]:
@@ -211,8 +291,34 @@ class TickAtlasClient:
 
     batch_alpha = batch_eval
 
-    def push_live_ticks(self, symbol: str, events: list[dict[str, Any]], exchange: str = "SZSE") -> dict[str, Any]:
-        return _http_json(f"{self.base_url}/api/live/ingest", {"symbol": symbol, "exchange": exchange, "events": events})
+    def offline_panel(self, code: str, grid: str = "1s", **kw: Any) -> dict[str, Any]:
+        return _http_json(f"{self.base_url}/api/alpha/panel", {"code": code, "grid": grid, **kw})
+
+    def push_live_ticks(
+        self,
+        symbol: str,
+        events: list[dict[str, Any]],
+        exchange: str = "SZSE",
+        prev_close: float | None = None,
+        is_st: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"symbol": symbol, "exchange": exchange, "events": events, "isSt": is_st}
+        if prev_close is not None:
+            payload["prevClose"] = prev_close
+        return _http_json(f"{self.base_url}/api/live/ingest", payload)
+
+    def attach_live_alpha(
+        self,
+        code: str,
+        name: str = "Live Alpha",
+        threshold: float = 2.0,
+        signal_mode: str = "symmetric",
+        direction: int = 1,
+    ) -> dict[str, Any]:
+        return _http_json(
+            f"{self.base_url}/api/live/attach-alpha",
+            {"name": name, "code": code, "threshold": threshold, "signalMode": signal_mode, "direction": direction},
+        )
 
 
 def connect(base_url: str = "http://127.0.0.1:8765") -> TickAtlasClient:

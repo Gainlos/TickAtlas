@@ -193,14 +193,54 @@ def parse_side(val: object) -> int:
 
 
 def detect_price_scale(sample_prices: list[float], requested: str | float = "auto") -> float:
-    """Detect divisor to convert raw CSV price into Yuan (e.g. 10000 for 1e-4 Yuan ints)."""
+    """Detect divisor to convert raw CSV price into Yuan (e.g. 10000 for 1e-4 Yuan ints).
+
+    Handles both normal stocks (>10,000 raw int) AND low-priced stocks/ETFs in 1e-4 fixed-point
+    (e.g. ¥0.85 encoded as 8500: all samples are exact integers >= 1000 divisible by 10/100).
+    """
     if requested != "auto":
         return float(requested)
     positives = sorted(p for p in sample_prices if p and p > 0)
     if not positives:
         return 1.0
     med = positives[len(positives) // 2]
-    # A-share stock prices in Yuan are typically 1..3000; 10000x fixed-point is > 10000
     if med > 10_000:
         return 10_000.0
+    # Detect low-price 1e-4 fixed-point ints (e.g. ¥0.40..¥1.00 -> 4000..10000, multiples of 10)
+    all_int = all(abs(p - round(p)) < 1e-9 for p in positives)
+    if all_int and med >= 2_500:
+        uniq = sorted({int(round(p)) for p in positives})
+        diffs = [uniq[i + 1] - uniq[i] for i in range(len(uniq) - 1) if uniq[i + 1] > uniq[i]]
+        # In 1e-4 fixed point, 0.001 ETF step = 10, 0.01 stock step = 100 (never 1 yuan steps like Moutai)
+        if diffs and min(diffs) >= 10 and all(u % 10 == 0 for u in uniq):
+            return 10_000.0
     return 1.0
+
+
+def infer_target_price_scale(
+    sample_prices_unit: list[float],
+    symbol: str = "",
+    is_etf: bool = False,
+    requested: int | None = None,
+) -> int:
+    """Infer integer fixed-point tick multiplier (`price_scale`: 100, 1000, or 10000).
+
+    - Standard stocks / BTC / ES / GC -> 100 ($0.01 / ¥0.01 precision)
+    - China A-share ETFs (51/56/58/15/16/50xxxx) or 3-decimal quotes -> 1000 (¥0.001 precision)
+    - Sub-cent altcoins / Treasuries (4-decimal quotes like $0.1534 or 109.0156) -> 10000
+    """
+    if requested is not None and int(requested) >= 100:
+        return int(requested)
+    if is_etf:
+        return 1_000
+    positives = [p for p in sample_prices_unit if p and p > 0]
+    if not positives:
+        return 100
+    # Check fractional precision beyond 2 decimals
+    has_4dec = any(abs(p * 1000.0 - round(p * 1000.0)) > 1e-4 for p in positives[:300])
+    if has_4dec:
+        return 10_000
+    has_3dec = any(abs(p * 100.0 - round(p * 100.0)) > 1e-4 for p in positives[:300])
+    if has_3dec:
+        return 1_000
+    return 100

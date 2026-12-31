@@ -985,3 +985,418 @@ def test_v08_quant_rigor_ofi5_lunch_isolation_cage_checkpoint_and_sandbox(tmp_pa
         sids.append(s.session_id)
     assert len(lru_store.sessions) == 4
     assert sids[0] not in lru_store.sessions and sids[-1] in lru_store.sessions
+
+
+def test_v09_full_quant_review_upgrades(tmp_path: Path) -> None:
+    """Comprehensive quantitative verification of all v0.9 P0/P1/P2 upgrades:
+    1. 0.001 A-share ETF precision, prev_close exact limits, ST ±5%, post-2023-04-10 mainboard cage & lifecycle sync
+    2. CME MBO strict causality (zero future MIN/MAX price band lookahead)
+    3. Exact Rust event_bar/volume_bar (zero 100ms depth lag), 12 new primitives, BTC physical units & loop guard
+    4. Maker v2: >400 signals (no prefix truncation), Type 5 hidden fill isolation, mutually exclusive counts,
+       Maker-to-Maker passive exit (Rust == Python), and partial-fill weighted Batch PnL
+    5. Execution Alpha (Arrival/TWAP), Portfolio/Inventory Sim, Benchmark Neutralization & Multiple-Testing Guard
+    6. External factor multi-grid (100ms/500ms) + max_staleness_ms + impulse mode + lunch isolation
+    7. Offline Disk-Cache Panel Runner + True Cross-Sectional RankIC + IS/OOS chronological split
+    8. Same-engine Live parity (ChiNext price cage park/release + attached Live Alpha Alert Bus)
+    """
+    import duckdb
+    import tickatlas_bridge
+    from tickatlas_bridge.adapters.binance import load_binance_tardis_slice
+    from tickatlas_bridge.adapters.cme_mbo import load_cme_mbo_slice
+    from tickatlas_bridge.adapters.dual_csv import RawMergedStream
+    from tickatlas_bridge.adapters.schema import ASK, ORD_LIMIT, DataAuditReport, DataCapabilities
+    from tickatlas_bridge.alpha.batch import run_batch_alpha
+    from tickatlas_bridge.alpha.diagnostics import compute_sensitivity_2d
+    from tickatlas_bridge.alpha.grids import build_feature_grid
+    from tickatlas_bridge.alpha.maker_sim import simulate_maker_fills
+    from tickatlas_bridge.alpha.panel import list_cached_sessions, run_offline_panel
+    from tickatlas_bridge.alpha.portfolio_sim import simulate_execution_alpha, simulate_portfolio
+    from tickatlas_bridge.alpha.store import SessionStore
+    from tickatlas_bridge.engine.clock import get_calendar
+    from tickatlas_bridge.engine.orderbook import infer_a_share_cage_mode, infer_a_share_limit_pct
+    from tickatlas_bridge.live.stream import LiveMonitorHub
+
+    assert tickatlas_bridge.__version__ == "0.9.0"
+
+    # --- 1. A-share ETF 0.001 precision, prev_close exact limits, ST ±5%, post-2023-04-10 cage & lifecycle sync ---
+    assert infer_a_share_limit_pct("000001.SZ", is_st=True) == pytest.approx(0.05)
+    assert infer_a_share_limit_pct("600519.SH", is_st=False) == pytest.approx(0.10)
+    assert infer_a_share_limit_pct("300750.SZ") == pytest.approx(0.20)
+    assert infer_a_share_limit_pct("830799.BJ") == pytest.approx(0.30)
+    # Post-2023-04-10 mainboard gets ±2% + 10-tick floor; pre-2023-04-10 mainboard has no cage; ETFs exempt
+    assert infer_a_share_cage_mode("000001.SZ", "SZSE", dataset_date="2024-05-10") == (200, 1, 10)
+    assert infer_a_share_cage_mode("600519.SH", "SSE", dataset_date="2024-05-10") == (200, 2, 10)
+    assert infer_a_share_cage_mode("000001.SZ", "SZSE", dataset_date="2022-05-10") == (0, 0, 0)
+    assert infer_a_share_cage_mode("510300.SH", "SSE", dataset_date="2024-05-10") == (0, 0, 0)
+
+    etf_ord = tmp_path / "510300_20250115_orders.csv"
+    etf_trd = tmp_path / "510300_20250115_trades.csv"
+    etf_ord.write_text(
+        "SecurityID,ApplSeqNum,TransactTime,Price,OrderQty,Side,OrdType\n"
+        "510300.SH,1,09:30:00.100,3.851,1000,B,2\n"
+        "510300.SH,2,09:30:00.200,3.852,1000,S,2\n"
+        "510300.SH,3,09:30:01.000,4.235,5000,B,2\n",
+        encoding="utf-8",
+    )
+    etf_trd.write_text(
+        "SecurityID,ApplSeqNum,TransactTime,LastPx,LastQty,BidApplSeqNum,OfferApplSeqNum,ExecType\n"
+        "510300.SH,4,09:30:01.500,3.852,200,1,2,F\n"
+        "510300.SH,5,09:30:02.000,0,5000,3,0,4\n",
+        encoding="utf-8",
+    )
+    etf_stream = load_dual_table_csv(str(etf_ord), str(etf_trd), exchange="szse", symbol="510300.SH")
+    etf_cal = get_calendar(etf_stream.calendar)
+    assert etf_cal.price_scale == 1000 and etf_cal.price_decimals == 3 and etf_cal.default_stamp_duty_bps == 0.0
+    assert etf_stream.capabilities.dataset_date == "2025-01-15"
+    # With prev_close=3.850, limitUp = 3.850 * 1.10 = 4.235 -> tick 4235 -> cancel of oid=3 is seal_cancel_bid!
+    etf_tape = build_market_tape(etf_stream, prev_close_yuan=3.850)
+    assert etf_tape.limit_up_tick == 4235
+    bk_etf = etf_tape.book_l3_at(2)
+    assert bk_etf["bids"][0]["price"] == pytest.approx(4.235)
+    assert bk_etf["asks"][0]["price"] == pytest.approx(3.852)
+    assert etf_tape.primitives.seal_cancel_bid[902] == pytest.approx(5000.0)
+
+    # Order lifecycle cage-release sync (ChiNext oid=3 parked at idx=2, released at idx=4, canceled at idx=5)
+    cage_evs = [
+        (900 * SECOND + 100_000, KIND_ADD, 1, 0, BID, 1000, 100, ORD_LIMIT),
+        (900 * SECOND + 100_000, KIND_ADD, 2, 0, ASK, 1001, 100, ORD_LIMIT),
+        (900 * SECOND + 200_000, KIND_ADD, 3, 0, BID, 1050, 300, ORD_LIMIT),
+        (900 * SECOND + 300_000, KIND_CANCEL, 2, 0, ASK, 1001, 100, ORD_LIMIT),
+        (900 * SECOND + 300_000, KIND_ADD, 4, 0, ASK, 1060, 100, ORD_LIMIT),
+        (900 * SECOND + 500_000, KIND_CANCEL, 3, 0, BID, 1050, 300, ORD_LIMIT),
+    ]
+    st_cage = RawMergedStream(
+        exchange="SZSE", symbol="300059.SZ", n=len(cage_evs),
+        ts_us=np.array([e[0] for e in cage_evs], dtype=np.int64),
+        seq=np.arange(1, len(cage_evs) + 1, dtype=np.int64),
+        raw_kind=np.array([e[1] for e in cage_evs], dtype=np.uint8),
+        primary_id=np.array([e[2] for e in cage_evs], dtype=np.int64),
+        secondary_id=np.array([e[3] for e in cage_evs], dtype=np.int64),
+        side=np.array([e[4] for e in cage_evs], dtype=np.int8),
+        tick=np.array([e[5] for e in cage_evs], dtype=np.int32),
+        qty=np.array([e[6] for e in cage_evs], dtype=np.int64),
+        ord_type=np.array([e[7] for e in cage_evs], dtype=np.uint8),
+        capabilities=DataCapabilities(exchange="SZSE", symbol="300059.SZ", dataset_date="2024-05-10"),
+        audit=DataAuditReport(),
+        calendar="CN_ASHARE",
+    )
+    tp_cage = build_market_tape(st_cage)
+    lc3 = tp_cage.order_lifecycle(3)
+    assert lc3 is not None and lc3["canceledQty"] == 300
+    assert any(p["rank"] == 1 for p in lc3["trajectory"])
+
+    # --- 2. CME MBO strict causality: adding a huge late-slice price spike MUST NOT alter early events! ---
+    # 2026-11-09 09:30:00 NY (EST = UTC-5) = 14:30:00 UTC = 1794234600_000_000_000 ns
+    base_ns = 1_794_234_600_000_000_000
+    early_rows = [
+        (base_ns - 5_000_000_000, "A", "B", 600000 * 10_000_000, 10, 1001, "ESZ6"),
+        (base_ns - 5_000_000_000, "A", "A", 600025 * 10_000_000, 10, 1002, "ESZ6"),
+        # Far order 200 ticks above (outside ±120*25=3000 ticks band around 6000.00 -> filtered causally)
+        (base_ns + 1_000_000_000, "A", "A", 606000 * 10_000_000, 5, 1003, "ESZ6"),
+        (base_ns + 2_000_000_000, "A", "B", 599975 * 10_000_000, 15, 1004, "ESZ6"),
+        (base_ns + 3_000_000_000, "F", "B", 600000 * 10_000_000, 2, 1001, "ESZ6"),
+    ]
+    late_spike = [
+        (base_ns + 600_000_000_000, "F", "A", 608000 * 10_000_000, 5, 1002, "ESZ6"),
+    ]
+    pq_early = tmp_path / "cme_early.parquet"
+    pq_full = tmp_path / "cme_full.parquet"
+    con = duckdb.connect(":memory:")
+    for path_out, rows in ((pq_early, early_rows), (pq_full, early_rows + late_spike)):
+        vals_sql = ", ".join(
+            f"({r[0]}::BIGINT, '{r[1]}', '{r[2]}', {r[3]}::BIGINT, {r[4]}::BIGINT, {r[5]}::BIGINT, '{r[6]}')"
+            for r in rows
+        )
+        con.execute(
+            f"COPY (SELECT * FROM (VALUES {vals_sql}) AS t(ts_recv, action, side, price, size, order_id, symbol)) "
+            f"TO '{path_out.as_posix()}' (FORMAT PARQUET)"
+        )
+    con.close()
+    s_early = load_cme_mbo_slice(str(pq_early), symbol="ESZ6", start_min=9 * 60 + 30, end_min=10 * 60 + 30)
+    s_full = load_cme_mbo_slice(str(pq_full), symbol="ESZ6", start_min=9 * 60 + 30, end_min=10 * 60 + 30)
+    assert np.array_equal(s_full.ts_us[: s_early.n], s_early.ts_us)
+    assert np.array_equal(s_full.tick[: s_early.n], s_early.tick)
+    assert np.array_equal(s_full.primary_id[: s_early.n], s_early.primary_id)
+
+    # --- 3. Exact Rust event_bar (0 lag) + 12 new primitives + BTC physical units + AST loop guard ---
+    o_p, t_p, _ = generate_a_share_dual_csv(tmp_path / "v09", exchange="SZSE", density="compact")
+    tape = build_market_tape(load_dual_table_csv(str(o_p), str(t_p), exchange="SZSE"))
+    new_cols = {
+        "weighted_mid", "bar_vwap", "big_buy_vol", "big_sell_vol", "cancel_to_add_ratio",
+        "book_slope", "realized_vol", "trade_count", "buy_trade_count", "sell_trade_count",
+        "add_count", "cancel_count", "rel_spread_bps",
+    }
+    for g in ("1s", "100ms", "500ms", "event_bar", "volume_bar"):
+        fg = build_feature_grid(tape, grid=g)
+        assert new_cols.issubset(fg.cols.keys()), f"Missing new primitives on {g}: {new_cols - set(fg.cols.keys())}"
+    fg_eb = build_feature_grid(tape, grid="event_bar", bar_size=100)
+    # Verify bar-end bid1_qty on event_bar matches exact tape.best_bid_qty at end_ev (ZERO 100ms lag!)
+    end_evs = fg_eb.end_event_idxs - 1
+    c_eb = fg_eb.is_continuous
+    assert np.allclose(fg_eb.cols["bid1_qty"][c_eb], tape.best_bid_qty[end_evs[c_eb]])
+
+    # Physical BTC units in Alpha grid (qty_scale=100_000 -> 0.50000 BTC exposed as 0.5, NOT 50,000!)
+    l2_btc = tmp_path / "BTCUSDT_2025-01-01_incremental_book_L2.csv"
+    tr_btc = tmp_path / "BTCUSDT_2025-01-01_trades.csv"
+    day0_us = 1_735_689_600 * SECOND  # 2025-01-01 00:00:00 UTC
+    l2_btc.write_text(
+        "exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount\n"
+        f"binance,BTCUSDT,{day0_us},{day0_us},true,bid,93500.00,1.25\n"
+        f"binance,BTCUSDT,{day0_us},{day0_us},true,ask,93500.50,0.75\n"
+        f"binance,BTCUSDT,{day0_us + 2_000_000},{day0_us + 2_000_000},false,bid,93500.00,1.50\n",
+        encoding="utf-8",
+    )
+    tr_btc.write_text(
+        "exchange,symbol,timestamp,local_timestamp,id,side,price,amount\n"
+        f"binance,BTCUSDT,{day0_us + 1_500_000},{day0_us + 1_500_000},1,buy,93500.50,0.50\n",
+        encoding="utf-8",
+    )
+    btc_tape = build_market_tape(load_binance_tardis_slice(str(l2_btc), str(tr_btc), symbol="BTCUSDT", start_hour=0, end_hour=1))
+    btc_fg = build_feature_grid(btc_tape, grid="1s")
+    assert btc_fg.cols["buy_vol"][1] == pytest.approx(0.5)
+    assert btc_fg.cols["bid1_qty"][2] == pytest.approx(1.5)
+
+    # AST sandbox blocks while loops AND aborts huge CPU loops via step budget
+    with pytest.raises(ValueError, match="安全沙盒禁止"):
+        evaluate_alpha_formula(tape, code="while True:\n    pass\nalpha = cols.mid", grid="1s")
+    with pytest.raises(ValueError, match="超出安全步数|超时"):
+        evaluate_alpha_formula(
+            tape,
+            code="x = 0\nfor i in range(1000000):\n    x += 1\nalpha = cols.mid + x",
+            grid="1s",
+            check_causality=False,
+        )
+
+    # --- 4. Maker v2: >400 signals, Type 5 isolation, mutually exclusive buckets, Maker-to-Maker exit (Rust == Python) ---
+    # 4a. >400 signals across full day simulated without early-morning prefix truncation!
+    dense_sigs = np.zeros(tape.primitives.n_bars, dtype=np.int8)
+    dense_sigs[950:15000:10] = 1  # > 1,000 non-overlapping 5s-horizon signals across full day
+    mk_full = simulate_maker_fills(
+        tape, tape.primitives.ts_us, tape.primitives.is_continuous, dense_sigs,
+        horizon_s=5, max_wait_ms=1000, cancel_latency_ms=20, chase_on_timeout=True,
+    )
+    assert mk_full["simulatedSignals"] > 400
+    bucket_sum = (
+        mk_full["filledPassive"]
+        + mk_full["filledCancelRace"]
+        + mk_full["filledPartialOnly"]
+        + mk_full["filledPartialChase"]
+        + mk_full["filledChaseOnly"]
+        + mk_full["unfilledCount"]
+    )
+    assert bucket_sum == mk_full["simulatedSignals"]
+    assert mk_full["executedSignals"] == mk_full["simulatedSignals"] - mk_full["unfilledCount"]
+
+    # 4b. NASDAQ Type 5 (p_oid == 0) hidden fill MUST NOT drain visible q_ahead by default + Maker-to-Maker exit parity!
+    t5_evs = [
+        (100_000, KIND_ADD, 1, 0, BID, 10000, 100, ORD_LIMIT),   # 100 sh visible ahead at 100.00
+        (100_000, KIND_ADD, 2, 0, ASK, 10002, 100, ORD_LIMIT),
+        # Type 5 hidden fill (buy_id=0, sell_id=0) at 100.00 for 500 sh -> must NOT fill us!
+        (2 * SECOND, KIND_FILL, 0, 0, ASK, 10000, 500, ORD_LIMIT),
+        (40 * SECOND, KIND_ADD, 3, 0, ASK, 10002, 10, ORD_LIMIT),
+    ]
+    st_t5 = RawMergedStream(
+        exchange="NASDAQ", symbol="AAPL", n=len(t5_evs),
+        ts_us=np.array([e[0] for e in t5_evs], dtype=np.int64),
+        seq=np.arange(1, len(t5_evs) + 1, dtype=np.int64),
+        raw_kind=np.array([e[1] for e in t5_evs], dtype=np.uint8),
+        primary_id=np.array([e[2] for e in t5_evs], dtype=np.int64),
+        secondary_id=np.array([e[3] for e in t5_evs], dtype=np.int64),
+        side=np.array([e[4] for e in t5_evs], dtype=np.int8),
+        tick=np.array([e[5] for e in t5_evs], dtype=np.int32),
+        qty=np.array([e[6] for e in t5_evs], dtype=np.int64),
+        ord_type=np.array([e[7] for e in t5_evs], dtype=np.uint8),
+        capabilities=DataCapabilities(exchange="NASDAQ", symbol="AAPL", calendar="US_NASDAQ", currency="$"),
+        audit=DataAuditReport(),
+        calendar="US_NASDAQ",
+    )
+    tp_t5 = build_market_tape(st_t5)
+    t5_sig = np.zeros(tp_t5.primitives.n_bars, dtype=np.int8)
+    t5_sig[0] = 1
+    mk_t5_iso = simulate_maker_fills(
+        tp_t5, tp_t5.primitives.ts_us, tp_t5.primitives.is_continuous, t5_sig,
+        horizon_s=30, sim_qty=10, max_wait_ms=5000, allow_anon_queue_decay=False,
+    )
+    mk_t5_iso_py = simulate_maker_fills(
+        tp_t5, tp_t5.primitives.ts_us, tp_t5.primitives.is_continuous, t5_sig,
+        horizon_s=30, sim_qty=10, max_wait_ms=5000, allow_anon_queue_decay=False, force_python=True,
+    )
+    assert mk_t5_iso["filledCount"] == 0 and mk_t5_iso["unfilledCount"] == 1
+    assert mk_t5_iso_py["filledCount"] == 0 and mk_t5_iso_py["unfilledCount"] == 1
+
+    # 4c. Maker-to-Maker passive exit parity (entry passive buy @ 100.00, exit passive sell @ 100.10)
+    m2m_evs = [
+        (100_000, KIND_ADD, 1, 0, BID, 10000, 10, ORD_LIMIT),
+        (100_000, KIND_ADD, 2, 0, ASK, 10002, 10, ORD_LIMIT),
+        # Entry fills passively at t=2s (clear oid=1, then fill us)
+        (2 * SECOND, KIND_FILL, 1, 900, ASK, 10000, 10, ORD_LIMIT),
+        (2 * SECOND + 1000, KIND_ADD, 9, 0, BID, 10000, 20, ORD_LIMIT),
+        (2 * SECOND + 2000, KIND_FILL, 9, 901, ASK, 10000, 10, ORD_LIMIT),
+        # Book rises to 100.08 / 100.10 before exit at t=32s
+        (10 * SECOND, KIND_CANCEL, 2, 0, ASK, 10002, 10, ORD_LIMIT),
+        (10 * SECOND, KIND_ADD, 10, 0, BID, 10008, 100, ORD_LIMIT),
+        (10 * SECOND, KIND_ADD, 11, 0, ASK, 10010, 10, ORD_LIMIT),
+        # At t=33s (inside passive exit window [32s, 37s]), Ask1 @ 100.10 trades through -> passive exit fills!
+        (33 * SECOND, KIND_FILL, 902, 11, BID, 10010, 10, ORD_LIMIT),
+        (33 * SECOND + 1000, KIND_ADD, 12, 0, ASK, 10012, 10, ORD_LIMIT),
+        (33 * SECOND + 2000, KIND_FILL, 903, 12, BID, 10012, 10, ORD_LIMIT),
+        (50 * SECOND, KIND_ADD, 13, 0, ASK, 10012, 10, ORD_LIMIT),
+    ]
+    st_m2m = RawMergedStream(
+        exchange="NASDAQ", symbol="AAPL", n=len(m2m_evs),
+        ts_us=np.array([e[0] for e in m2m_evs], dtype=np.int64),
+        seq=np.arange(1, len(m2m_evs) + 1, dtype=np.int64),
+        raw_kind=np.array([e[1] for e in m2m_evs], dtype=np.uint8),
+        primary_id=np.array([e[2] for e in m2m_evs], dtype=np.int64),
+        secondary_id=np.array([e[3] for e in m2m_evs], dtype=np.int64),
+        side=np.array([e[4] for e in m2m_evs], dtype=np.int8),
+        tick=np.array([e[5] for e in m2m_evs], dtype=np.int32),
+        qty=np.array([e[6] for e in m2m_evs], dtype=np.int64),
+        ord_type=np.array([e[7] for e in m2m_evs], dtype=np.uint8),
+        capabilities=DataCapabilities(exchange="NASDAQ", symbol="AAPL", calendar="US_NASDAQ", currency="$"),
+        audit=DataAuditReport(),
+        calendar="US_NASDAQ",
+    )
+    tp_m2m = build_market_tape(st_m2m)
+    m2m_sig = np.zeros(tp_m2m.primitives.n_bars, dtype=np.int8)
+    m2m_sig[0] = 1
+    r_m2m = simulate_maker_fills(
+        tp_m2m, tp_m2m.primitives.ts_us, tp_m2m.primitives.is_continuous, m2m_sig,
+        horizon_s=30, sim_qty=10, max_wait_ms=5000, exit_mode="maker_passive", exit_max_wait_ms=5000,
+        maker_fee_bps=-0.20, taker_fee_bps=0.30, stamp_duty_bps=0.0, force_python=False,
+    )
+    p_m2m = simulate_maker_fills(
+        tp_m2m, tp_m2m.primitives.ts_us, tp_m2m.primitives.is_continuous, m2m_sig,
+        horizon_s=30, sim_qty=10, max_wait_ms=5000, exit_mode="maker_passive", exit_max_wait_ms=5000,
+        maker_fee_bps=-0.20, taker_fee_bps=0.30, stamp_duty_bps=0.0, force_python=True,
+    )
+    assert r_m2m["exitModel"] == "maker_passive_exit"
+    assert r_m2m["makerExitPassiveCount"] == 1
+    assert r_m2m["roundTripCostBps"] == pytest.approx(-0.40)  # 2 * -0.20bp rebate!
+    assert r_m2m["makerNetBps"] == p_m2m["makerNetBps"]
+    assert r_m2m["makerAfterFeeBps"] == p_m2m["makerAfterFeeBps"]
+    assert r_m2m["expectedMakerAfterFeeBps"] == p_m2m["expectedMakerAfterFeeBps"]
+
+    # --- 5. Execution Alpha, Portfolio Sim, Benchmark Neutralization & Multiple-Testing Sensitivity ---
+    ev_ofi = evaluate_alpha_formula(tape, code=ALPHA_TEMPLATES["ofi_slope"]["code"], grid="1s", threshold=1.6, signal_mode="symmetric", direction=1)
+    ea = simulate_execution_alpha(tape, ev_ofi["ts_us"], ev_ofi["is_continuous"], ev_ofi["values"], ev_ofi["signals"])
+    assert ea["available"] is True and ea["stampDutyExcluded"] is True and ea["slices"] > 0
+
+    pf_t0 = simulate_portfolio(tape, ev_ofi["ts_us"], ev_ofi["is_continuous"], ev_ofi["signals"], horizon_s=30)
+    assert pf_t0["available"] is True and pf_t0["mode"] == "cn_t0_inventory" and len(pf_t0["equityCurve"]) >= 5
+    pf_long = simulate_portfolio(tape, ev_ofi["ts_us"], ev_ofi["is_continuous"], ev_ofi["signals"], horizon_s=30, allow_short=False, base_inventory_lots=0)
+    assert pf_long["mode"] == "cn_long_only" and pf_long["allowShort"] is False
+
+    # Benchmark neutralization + nonOverlapExecTStat + regime inSampleWarning
+    diag_bm = diagnose_factor(tape, ev_ofi["values"], ev_ofi["signals"], focus_horizon=30, benchmark_tape=tape)
+    assert diag_bm["benchmark"] is not None and diag_bm["benchmark"]["symbol"] == tape.symbol
+    assert "nonOverlapExecTStat" in diag_bm["focusSummary"]
+    assert diag_bm["executionAlpha"]["available"] is True
+    assert diag_bm["portfolio"]["available"] is True
+    vol_rows = [r for r in diag_bm["regimes"] if r["kind"] == "vol"]
+    assert vol_rows and all("inSampleWarning" in r for r in vol_rows)
+
+    sens = compute_sensitivity_2d(tape, code=ALPHA_TEMPLATES["ofi_slope"]["code"], grid="1s", base_threshold=1.6, signal_mode="symmetric", direction=1)
+    mt = sens["multipleTesting"]
+    assert mt["trials"] == 25 and mt["bonferroniThresholdT"] >= 3.0 and "bhPassedCount" in mt
+    assert all("expectedAfterFeeBps" in c for row in sens["cells"] for c in row)
+
+    # --- 6. External factor multi-grid (500ms) + max_staleness_ms + impulse mode + lunch isolation ---
+    ext_store = SessionStore(cache_dir=tmp_path / "ext_cache")
+    s_ext = ext_store.load_dual_csv(str(o_p), str(t_p), exchange="SZSE", dataset_date="2025-01-10")
+    # Single sparse signal at 11:29:50 (8090s) -> impulse fires on ONLY 1 bar and never leaks past 13:00 lunch!
+    rec_imp = ext_store.register_external_factor(
+        s_ext.session_id,
+        name="SparseImpulse500ms",
+        timestamps=[8090 * SECOND],
+        values=[4.5],
+        signals=[1],
+        grid="500ms",
+        max_staleness_ms=2000,
+        signal_mode_ext="impulse",
+    )
+    assert rec_imp.grid == "500ms"
+    assert int(np.count_nonzero(rec_imp.signals)) == 1
+    # Afternoon bars (> 8100s) MUST be NaN (zero lunch bleed AND zero infinite forward-fill!)
+    pm_mask = rec_imp.ts_us > 8100 * SECOND
+    assert np.all(np.isnan(rec_imp.values[pm_mask]))
+    assert int(np.count_nonzero(rec_imp.signals[pm_mask])) == 0
+
+    # --- 7. Offline Disk-Cache Panel Runner + True Cross-Sectional RankIC + IS/OOS Split ---
+    o_p2, t_p2, _ = generate_a_share_dual_csv(tmp_path / "v09_s2", exchange="SSE", density="compact")
+    # Load 2 different symbols on the SAME date (for Cross-Sectional IC) + 2 later dates (for IS/OOS)
+    s1 = ext_store.load_dual_csv(str(o_p), str(t_p), exchange="SZSE", symbol="000001.SZ", dataset_date="2025-01-10")
+    s2 = ext_store.load_dual_csv(str(o_p2), str(t_p2), exchange="SSE", symbol="688981.SH", dataset_date="2025-01-10")
+    s3 = ext_store.load_dual_csv(str(o_p), str(t_p), exchange="SZSE", symbol="000001.SZ", dataset_date="2025-01-13")
+    s4 = ext_store.load_dual_csv(str(o_p2), str(t_p2), exchange="SSE", symbol="688981.SH", dataset_date="2025-01-14")
+
+    b_res = run_batch_alpha(
+        ext_store,
+        [s1.session_id, s2.session_id, s3.session_id, s4.session_id],
+        code=ALPHA_TEMPLATES["ofi_slope"]["code"],
+        grid="1s",
+        threshold=1.6,
+        signal_mode="symmetric",
+        direction=1,
+        oos_split_date="2025-01-13",
+    )
+    assert b_res["crossSectional"]["available"] is True and b_res["crossSectional"]["symbolCount"] >= 2
+    assert b_res["isOosSplit"]["available"] is True
+    assert b_res["isOosSplit"]["is"]["sessionCount"] == 2 and b_res["isOosSplit"]["oos"]["sessionCount"] == 2
+    assert "sessionSharpeMaker" in b_res["aggregate"] and "maxDrawdownMakerBps" in b_res["aggregate"]
+
+    cached_list = list_cached_sessions(tmp_path / "ext_cache")
+    assert len(cached_list) >= 4
+    panel_res = run_offline_panel(
+        tmp_path / "ext_cache",
+        code=ALPHA_TEMPLATES["ofi_slope"]["code"],
+        grid="1s",
+        threshold=1.6,
+        signal_mode="symmetric",
+        direction=1,
+        oos_split_ratio=0.5,
+    )
+    assert panel_res["source"] == "offline_disk_cache"
+    assert panel_res["sessionCount"] >= 4
+    assert panel_res["crossSectional"]["available"] is True
+    assert panel_res["isOosSplit"]["available"] is True
+
+    # --- 8. Same-Engine Live Parity: ChiNext ±2% price cage park/release + Live Attached Alpha Alert Bus ---
+    async def _noop_bc(_: dict) -> None:
+        return None
+
+    hub = LiveMonitorHub(tmp_path / "live_v09", _noop_bc)
+    hub._initialized = True  # skip LOBSTER download in unit test
+    hub.attach_alpha(name="LiveOFI", code="alpha = cols.ofi_1", threshold=10.0, signal_mode="symmetric", direction=1)
+    live_res = hub.ingest_external(
+        "300059.SZ",
+        exchange="SZSE",
+        dataset_date="2024-05-10",
+        events=[
+            {"tsUs": 900 * SECOND + 100_000, "kind": KIND_ADD, "orderId": 1, "side": BID, "price": 10.00, "qty": 100},
+            {"tsUs": 900 * SECOND + 100_000, "kind": KIND_ADD, "orderId": 2, "side": ASK, "price": 10.01, "qty": 100},
+            # Out-of-cage buy @ 10.50 -> parked!
+            {"tsUs": 901 * SECOND + 100_000, "kind": KIND_ADD, "orderId": 3, "side": BID, "price": 10.50, "qty": 300},
+            # Advance across 4 seconds to populate bar_ring & release parked order when Ask1 moves to 10.60!
+            {"tsUs": 902 * SECOND + 100_000, "kind": KIND_CANCEL, "orderId": 2, "side": ASK, "price": 10.01, "qty": 100},
+            {"tsUs": 903 * SECOND + 100_000, "kind": KIND_ADD, "orderId": 4, "side": ASK, "price": 10.60, "qty": 100},
+            {"tsUs": 904 * SECOND + 100_000, "kind": KIND_ADD, "orderId": 5, "side": BID, "price": 10.55, "qty": 200},
+            {"tsUs": 905 * SECOND + 100_000, "kind": KIND_ADD, "orderId": 6, "side": BID, "price": 10.55, "qty": 200},
+        ],
+    )
+    # Parked order #3 @ 10.50 MUST have been released into the live book (same Rust engine as offline!)
+    bid_prices = [b["price"] for b in live_res["snapshot"]["bids"]]
+    assert 10.50 in bid_prices
+    # Attached Live Alpha MUST have emitted a LIVE_ALPHA_SIGNAL alert!
+    assert any(al["code"] == "LIVE_ALPHA_SIGNAL" for al in live_res["alerts"])
+
+    # FastAPI health reports v0.9.0 & new offline panel / live attach endpoints respond cleanly
+    client = TestClient(app)
+    assert client.get("/api/health").json()["version"] == "0.9.0"
+    assert client.get("/api/cache/sessions").status_code == 200
+    att_r = client.post(
+        "/api/live/attach-alpha",
+        json={"name": "TestLive", "code": "alpha = cols.ofi_1", "threshold": 5.0, "signalMode": "symmetric", "direction": 1},
+    )
+    assert att_r.status_code == 200 and att_r.json()["attached"] is True
+    assert client.delete("/api/live/attach-alpha").json()["attached"] is False

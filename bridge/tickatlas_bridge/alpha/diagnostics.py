@@ -19,6 +19,7 @@ from ..engine.clock import SECOND, format_session_us, get_calendar
 from ..engine.orderbook import MarketTape
 from .grids import build_feature_grid
 from .maker_sim import simulate_maker_fills
+from .portfolio_sim import simulate_execution_alpha, simulate_portfolio
 from .runtime import evaluate_alpha_formula
 
 DEFAULT_HORIZONS = (1, 5, 10, 30, 60, 300)
@@ -89,14 +90,32 @@ def _newey_west_tstat(series: np.ndarray, max_lag: int) -> tuple[float, float]:
 
 
 def _lookup_quotes_at(tape: MarketTape, target_us: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    px_scale = float(max(1, get_calendar(tape.calendar).price_scale))
     idxs = np.searchsorted(tape.ts_us, target_us, side="right") - 1
     valid = (idxs >= 0) & (idxs < tape.n)
     safe_idx = np.clip(idxs, 0, max(0, tape.n - 1))
-    b1 = np.where(valid, tape.best_bid_tick[safe_idx] / 100.0, np.nan)
-    a1 = np.where(valid, tape.best_ask_tick[safe_idx] / 100.0, np.nan)
+    b1 = np.where(valid, tape.best_bid_tick[safe_idx] / px_scale, np.nan)
+    a1 = np.where(valid, tape.best_ask_tick[safe_idx] / px_scale, np.nan)
     valid_book = valid & (b1 > 0) & (a1 > 0) & (a1 > b1)
     mid = np.where(valid_book, (b1 + a1) * 0.5, np.nan)
     return b1, a1, mid
+
+
+def _normal_two_sided_p(t_val: float) -> float:
+    return float(math.erfc(abs(float(t_val)) / math.sqrt(2.0)))
+
+
+def _bonferroni_z_threshold(trials: int, alpha: float = 0.05) -> float:
+    """Two-sided normal quantile z_{1 - alpha/(2*M)} via bisection on erfc."""
+    target_p = max(1e-12, min(0.5, float(alpha) / max(1, int(trials))))
+    lo, hi = 0.0, 8.0
+    for _ in range(48):
+        mid = 0.5 * (lo + hi)
+        if _normal_two_sided_p(mid) > target_p:
+            lo = mid
+        else:
+            hi = mid
+    return round(0.5 * (lo + hi), 2)
 
 
 def _compute_horizon_metrics(
@@ -109,9 +128,15 @@ def _compute_horizon_metrics(
     latency_ms: int,
     direction: int,
     bar_sec_approx: float = 1.0,
+    warmup_exclude_s: int = 0,
+    benchmark_tape: MarketTape | None = None,
 ) -> dict[str, Any]:
     cal = get_calendar(tape.calendar)
     lunch_u = cal.lunch_fold_s * SECOND
+
+    eff_cont = cont_mask
+    if warmup_exclude_s > 0:
+        eff_cont = cont_mask & (bar_ts >= (cal.continuous_start_s + int(warmup_exclude_s)) * SECOND)
 
     entry_us = bar_ts + int(latency_ms) * 1000
     exit_us = entry_us + int(horizon_s) * SECOND
@@ -123,7 +148,7 @@ def _compute_horizon_metrics(
     else:
         crosses_lunch = np.zeros(len(bar_ts), dtype=bool)
 
-    valid_window = cont_mask & (exit_us <= last_cont_ts) & (~crosses_lunch)
+    valid_window = eff_cont & (exit_us <= last_cont_ts) & (~crosses_lunch)
     b1_in, a1_in, mid_in = _lookup_quotes_at(tape, entry_us)
     b1_out, a1_out, mid_out = _lookup_quotes_at(tape, exit_us)
 
@@ -146,6 +171,7 @@ def _compute_horizon_metrics(
             "effectiveSamples": 0,
             "ic": 0.0,
             "rankIc": 0.0,
+            "excessRankIc": None,
             "icTStat": 0.0,
             "signalCount": 0,
             "nonOverlapSignals": 0,
@@ -153,6 +179,7 @@ def _compute_horizon_metrics(
             "meanExecBps": 0.0,
             "nonOverlapMidBps": 0.0,
             "nonOverlapExecBps": 0.0,
+            "nonOverlapExecTStat": 0.0,
             "execTStat": 0.0,
             "hitRate": 0.0,
             "execHitRate": 0.0,
@@ -173,8 +200,49 @@ def _compute_horizon_metrics(
     ic = _pearson(v_ok, r_ok)
     rank_ic = _spearman(v_ok, r_ok)
 
-    # Newey-West HAC t-stat on rank-product IC contributions (accounts for overlapping horizon autocorrelation)
-    overlap_lags = max(1, int(math.ceil(horizon_s / max(0.05, bar_sec_approx))))
+    # Optional Benchmark Neutralization (excess return & causal beta-adjusted residual)
+    excess_rank_ic: float | None = None
+    bench_info: dict[str, Any] | None = None
+    if benchmark_tape is not None and benchmark_tape.n > 0:
+        _, _, bm_in = _lookup_quotes_at(benchmark_tape, entry_us[ok_idx])
+        _, _, bm_out = _lookup_quotes_at(benchmark_tape, exit_us[ok_idx])
+        bm_ok = np.isfinite(bm_in) & np.isfinite(bm_out) & (bm_in > 0)
+        if int(np.count_nonzero(bm_ok)) >= 25:
+            bm_ret = ((bm_out[bm_ok] - bm_in[bm_ok]) / bm_in[bm_ok]) * 10_000.0
+            st_ret = r_ok[bm_ok]
+            fv_bm = v_ok[bm_ok]
+            ex_ret = st_ret - bm_ret
+            excess_rank_ic = round(_spearman(fv_bm, ex_ret), 4)
+            # Causal expanding-window beta neutralization
+            idx_e = np.arange(1, len(bm_ret) + 1, dtype=np.float64)
+            mb = np.cumsum(bm_ret) / idx_e
+            ms = np.cumsum(st_ret) / idx_e
+            vb = np.maximum(0.0, np.cumsum(bm_ret * bm_ret) / idx_e - mb * mb)
+            cbs = np.cumsum(bm_ret * st_ret) / idx_e - mb * ms
+            beta_exp = np.where(vb > 1e-8, cbs / np.maximum(vb, 1e-8), 1.0)
+            beta_lag = np.roll(beta_exp, 1)
+            beta_lag[0] = 1.0
+            beta_adj_ret = st_ret - np.clip(beta_lag, -3.0, 3.0) * bm_ret
+            warm_n = min(30, max(5, len(bm_ret) // 10))
+            beta_adj_ric = _spearman(fv_bm[warm_n:], beta_adj_ret[warm_n:]) if len(bm_ret) > warm_n + 10 else excess_rank_ic
+            bench_info = {
+                "symbol": benchmark_tape.symbol,
+                "samples": int(np.count_nonzero(bm_ok)),
+                "rawRankIc": round(_spearman(fv_bm, st_ret), 4),
+                "excessRankIc": excess_rank_ic,
+                "betaAdjRankIc": round(float(beta_adj_ric), 4),
+                "beta": round(float(beta_exp[-1]), 3),
+            }
+
+    # Exact timestamp-based overlap lag (accurate even on variable-density event_bar / volume_bar!)
+    ok_ts = bar_ts[ok_idx]
+    horizon_us = int(horizon_s) * SECOND
+    if len(ok_ts) >= 2:
+        ov_counts = np.searchsorted(ok_ts, ok_ts + horizon_us, side="right") - np.arange(len(ok_ts)) - 1
+        overlap_lags = max(1, int(np.quantile(ov_counts, 0.75)))
+    else:
+        overlap_lags = max(1, int(math.ceil(horizon_s / max(0.05, bar_sec_approx))))
+
     rv = _rankdata(v_ok)
     rr = _rankdata(r_ok)
     rv_z = (rv - np.mean(rv)) / (float(np.std(rv)) + 1e-12)
@@ -195,7 +263,7 @@ def _compute_horizon_metrics(
         avg_sp = float(np.mean(spread_bps[sig_idxs]))
         exec_tstat, _ = _newey_west_tstat(s_exec, max_lag=min(overlap_lags, max(1, sig_cnt // 4)))
 
-        # Non-overlapping event-triggered signals (cooldown = horizon_s)
+        # Non-overlapping independent event-triggered signals (cooldown = horizon_s)
         cooldown_us = int(horizon_s) * SECOND
         no_idxs: list[int] = []
         last_t = -10**18
@@ -207,10 +275,15 @@ def _compute_horizon_metrics(
         no_cnt = len(no_idxs)
         no_mid = float(np.mean(s_mid[no_idxs])) if no_cnt > 0 else 0.0
         no_exec = float(np.mean(s_exec[no_idxs])) if no_cnt > 0 else 0.0
+        if no_cnt >= 3:
+            sd_no = float(np.std(s_exec[no_idxs], ddof=1))
+            no_exec_tstat = (no_exec / (sd_no / math.sqrt(no_cnt))) if sd_no > 1e-9 else 0.0
+        else:
+            no_exec_tstat = 0.0
     else:
         mean_mid = mean_exec = hit_rate = exec_hit_rate = 0.0
         no_cnt = 0
-        no_mid = no_exec = exec_tstat = 0.0
+        no_mid = no_exec = exec_tstat = no_exec_tstat = 0.0
         avg_sp = float(np.mean(spread_bps[ok]))
 
     return {
@@ -220,6 +293,7 @@ def _compute_horizon_metrics(
         "effectiveSamples": int(round(eff_n)),
         "ic": round(ic, 4),
         "rankIc": round(rank_ic, 4),
+        "excessRankIc": excess_rank_ic,
         "icTStat": round(ic_tstat, 2),
         "signalCount": sig_cnt,
         "nonOverlapSignals": no_cnt,
@@ -227,6 +301,7 @@ def _compute_horizon_metrics(
         "meanExecBps": round(mean_exec, 2),
         "nonOverlapMidBps": round(no_mid, 2),
         "nonOverlapExecBps": round(no_exec, 2),
+        "nonOverlapExecTStat": round(no_exec_tstat, 2),
         "execTStat": round(exec_tstat, 2),
         "hitRate": round(hit_rate * 100.0, 1),
         "execHitRate": round(exec_hit_rate * 100.0, 1),
@@ -240,6 +315,7 @@ def _compute_horizon_metrics(
             "spread_bps": spread_bps,
             "mid_in": mid_in,
             "mid_out": mid_out,
+            "bench_info": bench_info,
         },
     }
 
@@ -393,8 +469,12 @@ def _compute_regime_breakdown(
     bar_vol = vol_30s[sec_of_bar]
     if np.count_nonzero(ok) >= 30:
         q70 = float(np.quantile(bar_vol[ok], 0.70))
-        rows.append(_summarize("high_vol", "高波环境 (Top 30%)", "vol", bar_vol >= q70))
-        rows.append(_summarize("low_vol", "低波环境 (Bottom 70%)", "vol", bar_vol < q70))
+        hi_r = _summarize("high_vol", "高波环境 (Top 30% · 事后分位归因)", "vol", bar_vol >= q70)
+        lo_r = _summarize("low_vol", "低波环境 (Bottom 70% · 事后分位归因)", "vol", bar_vol < q70)
+        hi_r["inSampleWarning"] = "按当日事后 70% 波动率分位划分，仅用于归因分析，不可直接用作实盘因果过滤阈值"
+        lo_r["inSampleWarning"] = "按当日事后 70% 波动率分位划分，仅用于归因分析，不可直接用作实盘因果过滤阈值"
+        rows.append(hi_r)
+        rows.append(lo_r)
 
     return rows
 
@@ -412,28 +492,47 @@ def diagnose_factor(
     latency_ms: int = 0,
     direction: int = 1,
     run_maker_sim: bool = True,
-    fee_bps: float = 1.5,
-    stamp_duty_bps: float = 5.0,
+    run_execution_alpha: bool = True,
+    run_portfolio_sim: bool = True,
+    fee_bps: float | None = None,
+    stamp_duty_bps: float | None = None,
     maker_fee_bps: float | None = None,
     taker_fee_bps: float | None = None,
     max_wait_ms: int = 10_000,
     cancel_latency_ms: int = 20,
     chase_on_timeout: bool = False,
+    exit_mode: str = "taker_sweep",
+    exit_max_wait_ms: int = 5_000,
+    warmup_exclude_s: int = 0,
+    benchmark_tape: MarketTape | None = None,
     sim_qty: int | None = None,
 ) -> dict[str, Any]:
-    """Run complete QR diagnostics including HAC t-stat, Non-Overlap Exec, Rust L3 Maker v2 & Regimes."""
+    """Run complete QR diagnostics: HAC & Non-Overlap t-stat, Benchmark Neutralization, Maker v2, Execution Alpha & Portfolio Sim."""
+    cal = get_calendar(tape.calendar)
     bar_ts = tape.primitives.ts_us if ts_us is None else ts_us
     cont_mask = tape.primitives.is_continuous if is_continuous is None else is_continuous
-    eff_maker_fee = float(fee_bps if maker_fee_bps is None else maker_fee_bps)
-    eff_taker_fee = float(fee_bps if taker_fee_bps is None else taker_fee_bps)
-    taker_rt_cost = round(2.0 * max(0.0, eff_taker_fee) + max(0.0, stamp_duty_bps), 2)
+    eff_maker_fee = float(
+        maker_fee_bps
+        if maker_fee_bps is not None
+        else (fee_bps if fee_bps is not None else cal.default_maker_fee_bps)
+    )
+    eff_taker_fee = float(
+        taker_fee_bps
+        if taker_fee_bps is not None
+        else (fee_bps if fee_bps is not None else cal.default_taker_fee_bps)
+    )
+    eff_stamp = float(cal.default_stamp_duty_bps if stamp_duty_bps is None else stamp_duty_bps)
+    taker_rt_cost = round(2.0 * max(0.0, eff_taker_fee) + max(0.0, eff_stamp), 2)
 
     horizon_rows: list[dict[str, Any]] = []
     focus_raw: dict[str, Any] | None = None
     focus_summary: dict[str, Any] | None = None
     for h in horizons:
         res = _compute_horizon_metrics(
-            tape, bar_ts, cont_mask, values, signals, h, latency_ms, direction, bar_sec_approx=bar_sec_approx
+            tape, bar_ts, cont_mask, values, signals, h, latency_ms, direction,
+            bar_sec_approx=bar_sec_approx,
+            warmup_exclude_s=warmup_exclude_s,
+            benchmark_tape=benchmark_tape,
         )
         raw = res.pop("_raw")
         horizon_rows.append(res)
@@ -443,7 +542,10 @@ def diagnose_factor(
 
     if focus_raw is None:
         res = _compute_horizon_metrics(
-            tape, bar_ts, cont_mask, values, signals, focus_horizon, latency_ms, direction, bar_sec_approx=bar_sec_approx
+            tape, bar_ts, cont_mask, values, signals, focus_horizon, latency_ms, direction,
+            bar_sec_approx=bar_sec_approx,
+            warmup_exclude_s=warmup_exclude_s,
+            benchmark_tape=benchmark_tape,
         )
         focus_raw = res.pop("_raw")
         focus_summary = res
@@ -456,7 +558,9 @@ def diagnose_factor(
     latency_curve: list[dict[str, Any]] = []
     for l_ms in LATENCY_GRID_MS:
         lr = _compute_horizon_metrics(
-            tape, bar_ts, cont_mask, values, signals, focus_horizon, l_ms, direction, bar_sec_approx=bar_sec_approx
+            tape, bar_ts, cont_mask, values, signals, focus_horizon, l_ms, direction,
+            bar_sec_approx=bar_sec_approx,
+            warmup_exclude_s=warmup_exclude_s,
         )
         lr.pop("_raw", None)
         latency_curve.append({
@@ -479,8 +583,11 @@ def diagnose_factor(
             max_wait_ms=max_wait_ms,
             cancel_latency_ms=cancel_latency_ms,
             chase_on_timeout=chase_on_timeout,
+            exit_mode=exit_mode,
+            exit_max_wait_ms=exit_max_wait_ms,
+            warmup_exclude_s=warmup_exclude_s,
             fee_bps=eff_taker_fee,
-            stamp_duty_bps=stamp_duty_bps,
+            stamp_duty_bps=eff_stamp,
             maker_fee_bps=eff_maker_fee,
             taker_fee_bps=eff_taker_fee,
         )
@@ -493,7 +600,42 @@ def diagnose_factor(
         maker["makerAdvantageBps"] = round(maker["makerNetBps"] - focus_summary["meanExecBps"], 2)
         maker["makerAdvantageAfterFeeBps"] = round(maker["makerAfterFeeBps"] - focus_summary["takerAfterFeeBps"], 2)
 
+    execution_alpha = (
+        simulate_execution_alpha(
+            tape,
+            bar_ts,
+            cont_mask,
+            values,
+            signals,
+            direction=direction,
+            latency_ms=latency_ms,
+            maker_fee_bps=eff_maker_fee,
+            taker_fee_bps=eff_taker_fee,
+            warmup_exclude_s=warmup_exclude_s,
+        )
+        if run_execution_alpha
+        else {"available": False}
+    )
+
+    portfolio = (
+        simulate_portfolio(
+            tape,
+            bar_ts,
+            cont_mask,
+            signals,
+            horizon_s=focus_horizon,
+            latency_ms=latency_ms,
+            maker_fee_bps=eff_maker_fee,
+            taker_fee_bps=eff_taker_fee,
+            stamp_duty_bps=eff_stamp,
+            warmup_exclude_s=warmup_exclude_s,
+        )
+        if run_portfolio_sim
+        else {"available": False}
+    )
+
     regime_breakdown = _compute_regime_breakdown(tape, bar_ts, values, signals, focus_raw, direction)
+    benchmark_summary = focus_raw.get("bench_info") if focus_raw is not None else None
 
     quantiles: list[dict[str, Any]] = []
     best_hits: list[dict[str, Any]] = []
@@ -577,10 +719,14 @@ def diagnose_factor(
         "focusHorizonSec": focus_horizon,
         "latencyMs": latency_ms,
         "direction": direction,
+        "warmupExcludeS": warmup_exclude_s,
         "focusSummary": focus_summary,
+        "benchmark": benchmark_summary,
         "horizons": horizon_rows,
         "latencyCurve": latency_curve,
         "maker": maker,
+        "executionAlpha": execution_alpha,
+        "portfolio": portfolio,
         "regimes": regime_breakdown,
         "quantiles": quantiles,
         "distribution": dist,
@@ -751,20 +897,33 @@ def compute_sensitivity_2d(
     direction: int = 1,
     focus_horizon: int = 30,
     latency_ms: int = 0,
-    fee_bps: float = 1.5,
-    stamp_duty_bps: float = 5.0,
+    fee_bps: float | None = None,
+    stamp_duty_bps: float | None = None,
     maker_fee_bps: float | None = None,
     taker_fee_bps: float | None = None,
     max_wait_ms: int = 10_000,
     cancel_latency_ms: int = 20,
     chase_on_timeout: bool = False,
+    exit_mode: str = "taker_sweep",
+    exit_max_wait_ms: int = 5_000,
+    warmup_exclude_s: int = 0,
     sim_qty: int | None = None,
 ) -> dict[str, Any]:
-    """5×5 Window × Threshold anti-overfitting parameter sensitivity heatmap (after-fee plateau scoring)."""
+    """5×5 Window × Threshold anti-overfitting sensitivity heatmap with Bonferroni/BH multiple-testing guard."""
+    cal = get_calendar(tape.calendar)
     fg = build_feature_grid(tape, grid=grid)
-    eff_maker_fee = float(fee_bps if maker_fee_bps is None else maker_fee_bps)
-    eff_taker_fee = float(fee_bps if taker_fee_bps is None else taker_fee_bps)
-    taker_rt_cost = 2.0 * max(0.0, eff_taker_fee) + max(0.0, stamp_duty_bps)
+    eff_maker_fee = float(
+        maker_fee_bps
+        if maker_fee_bps is not None
+        else (fee_bps if fee_bps is not None else cal.default_maker_fee_bps)
+    )
+    eff_taker_fee = float(
+        taker_fee_bps
+        if taker_fee_bps is not None
+        else (fee_bps if fee_bps is not None else cal.default_taker_fee_bps)
+    )
+    eff_stamp = float(cal.default_stamp_duty_bps if stamp_duty_bps is None else stamp_duty_bps)
+    taker_rt_cost = 2.0 * max(0.0, eff_taker_fee) + max(0.0, eff_stamp)
 
     matches = list(_WIN_RE.finditer(code))
     scale_factors = (0.35, 0.65, 1.0, 1.5, 2.5)
@@ -795,6 +954,9 @@ def compute_sensitivity_2d(
     total_cells = 0
     cur_r = 2 if mode == "scale_windows" else 0
     cur_c = 2
+    min_trades = 5
+    trial_tstats: list[float] = []
+    trial_ic_tstats: list[float] = []
 
     for r_i, w in enumerate(windows):
         if mode == "scale_windows":
@@ -829,6 +991,7 @@ def compute_sensitivity_2d(
             hm = _compute_horizon_metrics(
                 tape, fg.ts_us, fg.is_continuous, vals, sigs, focus_horizon, latency_ms, direction,
                 bar_sec_approx=fg.bar_sec_approx,
+                warmup_exclude_s=warmup_exclude_s,
             )
             hm.pop("_raw", None)
             mk = simulate_maker_fills(
@@ -842,20 +1005,46 @@ def compute_sensitivity_2d(
                 max_wait_ms=max_wait_ms,
                 cancel_latency_ms=cancel_latency_ms,
                 chase_on_timeout=chase_on_timeout,
+                exit_mode=exit_mode,
+                exit_max_wait_ms=exit_max_wait_ms,
+                warmup_exclude_s=warmup_exclude_s,
                 fee_bps=eff_taker_fee,
-                stamp_duty_bps=stamp_duty_bps,
+                stamp_duty_bps=eff_stamp,
                 maker_fee_bps=eff_maker_fee,
                 taker_fee_bps=eff_taker_fee,
-                max_signals=120,
+                max_signals=None,  # Full-day coverage without early-morning prefix truncation!
             )
-            taker_after = round(hm["meanExecBps"] - taker_rt_cost, 2)
-            has_mk = bool(mk.get("available")) and int(mk.get("filledCount", 0)) > 0
-            maker_after = float(mk.get("makerAfterFeeBps", 0.0)) if has_mk else taker_after
-            maker_gross = float(mk.get("makerNetBps", 0.0)) if has_mk else hm["meanExecBps"]
+            taker_after = round(hm["nonOverlapExecBps"] - taker_rt_cost, 2)
+            mk_avail = bool(mk.get("available"))
+            mk_fills = int(mk.get("filledCount", 0))
+            mk_exec = int(mk.get("executedSignals", 0))
+            if mk_avail:
+                # Never silently replace 0 Maker fills with Taker returns!
+                used_fallback = False
+                maker_after = float(mk.get("makerAfterFeeBps", 0.0)) if mk_fills > 0 else 0.0
+                expected_after = (
+                    float(mk.get("hybridAfterFeeBps", 0.0))
+                    if chase_on_timeout
+                    else float(mk.get("expectedMakerAfterFeeBps", 0.0))
+                )
+                maker_gross = float(mk.get("makerNetBps", 0.0)) if mk_fills > 0 else 0.0
+                eff_trades = mk_exec if chase_on_timeout else mk_fills
+                score_ret = expected_after
+            else:
+                used_fallback = True
+                maker_after = taker_after
+                expected_after = taker_after
+                maker_gross = hm["nonOverlapExecBps"]
+                eff_trades = int(hm["nonOverlapSignals"])
+                score_ret = taker_after
+
             score_val = float(hm["rankIc"])
             total_cells += 1
-            # Strict after-fee + meaningful IC criterion (no longer marks fee-losing noise as positive plateau!)
-            if maker_after > 0.0 and score_val >= 0.01:
+            trial_tstats.append(float(hm["nonOverlapExecTStat"]))
+            trial_ic_tstats.append(float(hm["icTStat"]))
+
+            # Strict after-fee, minimum sample size, and fill-weighted expected return plateau criterion
+            if eff_trades >= min_trades and score_ret > 0.0 and score_val >= 0.01:
                 pos_cells += 1
 
             row_cells.append({
@@ -863,41 +1052,64 @@ def compute_sensitivity_2d(
                 "th": th,
                 "code": w_code,
                 "rankIc": round(score_val, 4),
+                "icTStat": float(hm["icTStat"]),
+                "nonOverlapExecTStat": float(hm["nonOverlapExecTStat"]),
                 "meanMidBps": hm["meanMidBps"],
                 "takerExecBps": hm["meanExecBps"],
                 "takerAfterFeeBps": taker_after,
                 "makerNetBps": round(maker_gross, 2),
                 "makerAfterFeeBps": round(maker_after, 2),
+                "expectedAfterFeeBps": round(expected_after, 2),
                 "fillRatePct": float(mk.get("fillRatePct", 0.0)),
+                "filledCount": mk_fills,
+                "usedFallback": used_fallback,
                 "signalCount": hm["signalCount"],
+                "nonOverlapSignals": hm["nonOverlapSignals"],
                 "isCurrent": (r_i == cur_r and c_i == cur_c),
             })
         cells.append(row_cells)
 
-    # Stability score based on AFTER-FEE net return plateau & 4-neighbor consistency
+    # Multiple-testing adjustment (Bonferroni & Benjamini-Hochberg FDR 5% across M=25 grid trials)
+    m_trials = max(1, total_cells)
+    bonf_t = _bonferroni_z_threshold(m_trials, alpha=0.05)
+    # Use IC HAC t-stats (always populated across all 25 grid cells) + exec t-stats
+    best_exec_t = max(trial_tstats, default=0.0)
+    best_ic_t = max(trial_ic_tstats, default=0.0)
+    pvals = sorted(_normal_two_sided_p(t) for t in trial_ic_tstats)
+    bh_passed = 0
+    for rank_k, pv in enumerate(pvals, start=1):
+        if pv <= 0.05 * (rank_k / m_trials):
+            bh_passed = rank_k
+    bonf_passed = sum(1 for t in trial_ic_tstats if abs(t) >= bonf_t)
+    mt_warning = (
+        ""
+        if bh_passed > 0
+        else f"多重检验预警：在 {m_trials} 组参数网格中，没有任何网格通过 Benjamini-Hochberg (FDR 5%) 显著性检验（Bonferroni 阈值 |t| >= {bonf_t}），极可能为样本内噪声"
+    )
+
+    # Stability score based on FILL-WEIGHTED expected after-fee return plateau & 4-neighbor consistency
     cur_cell = cells[cur_r][cur_c]
     neighbors = []
     for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
         nr, nc = cur_r + dr, cur_c + dc
         if 0 <= nr < len(windows) and 0 <= nc < len(thresholds):
             neighbors.append(cells[nr][nc])
-    cur_ret = cur_cell["makerAfterFeeBps"] if cur_cell["signalCount"] > 0 else cur_cell["takerAfterFeeBps"]
-    nbr_avg = (
-        float(np.mean([c["makerAfterFeeBps"] if c["signalCount"] > 0 else c["takerAfterFeeBps"] for c in neighbors]))
-        if neighbors
-        else 0.0
-    )
+    cur_ret = cur_cell["expectedAfterFeeBps"]
+    nbr_avg = float(np.mean([c["expectedAfterFeeBps"] for c in neighbors])) if neighbors else 0.0
     pos_ratio = pos_cells / max(1, total_cells)
     spike_gap = max(0.0, cur_ret - nbr_avg)
     smoothness = max(0.0, 1.0 - spike_gap / max(5.0, abs(cur_ret) + 3.0))
     stability_score = round((0.65 * pos_ratio + 0.35 * smoothness) * 100.0, 1)
 
-    if stability_score >= 62.0 and spike_gap < 6.0 and cur_ret > 0.0:
+    if bh_passed == 0 and bonf_passed == 0:
+        verdict = "overfit_spike"
+        verdict_label = f"⚠ 未通过 {m_trials} 重检验 (FDR 5%) · 切勿实盘"
+    elif stability_score >= 62.0 and spike_gap < 6.0 and cur_ret > 0.0:
         verdict = "robust"
-        verdict_label = "费后稳健高原 · 单日参数敏感度低（仍需跨日 OOS 验证）"
+        verdict_label = "费后稳健高原 · 通过多重检验（仍需跨日 OOS 验证）"
     elif spike_gap >= 8.0 or stability_score < 35.0 or cur_ret <= 0.0:
         verdict = "overfit_spike"
-        verdict_label = "⚠ 费后为负或疑似孤峰 · 切勿直接实盘"
+        verdict_label = "⚠ 费后期望为负或疑似孤峰 · 切勿直接实盘"
     else:
         verdict = "moderate"
         verdict_label = "中等参数敏感 · 建议扩大多日样本外检验"
@@ -917,4 +1129,14 @@ def compute_sensitivity_2d(
         "stabilityScore": stability_score,
         "verdict": verdict,
         "verdictLabel": verdict_label,
+        "multipleTesting": {
+            "trials": m_trials,
+            "bonferroniAlpha": round(0.05 / m_trials, 5),
+            "bonferroniThresholdT": bonf_t,
+            "bestExecTStat": round(best_exec_t, 2),
+            "bestIcTStat": round(best_ic_t, 2),
+            "bonferroniPassedCount": bonf_passed,
+            "bhPassedCount": bh_passed,
+            "warning": mt_warning,
+        },
     }

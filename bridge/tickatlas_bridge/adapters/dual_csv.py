@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from typing import Any
 
 import duckdb
 import numpy as np
 
+from ..engine.clock import is_a_share_etf, make_ashare_calendar_id
 from .schema import (
     ASK,
     BID,
@@ -24,6 +26,7 @@ from .schema import (
     DataAuditReport,
     DataCapabilities,
     detect_price_scale,
+    infer_target_price_scale,
     resolve_columns,
 )
 
@@ -186,6 +189,47 @@ def _detect_exchange_auto(order_cols: list[str], trade_cols: list[str]) -> str:
     return "SZSE"
 
 
+def _normalize_date_str(raw: str) -> str:
+    m = re.search(r"(19|20)\d{2}[-_/\.]?\d{2}[-_/\.]?\d{2}", raw)
+    if not m:
+        return ""
+    digits = re.sub(r"[^0-9]", "", m.group(0))
+    if len(digits) == 8:
+        return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+    return ""
+
+
+def _infer_dataset_date_from_table(
+    con: duckdb.DuckDBPyConnection,
+    table_name: str,
+    cols: list[str],
+    time_col: str | None,
+    where_clause: str,
+    fallback_path: str,
+) -> str:
+    date_candidates = ("tradingday", "tradedate", "actionday", "date", "md_date", "交易日期", "日期")
+    lm = {c.lower().strip(): c for c in cols}
+    for cand in date_candidates:
+        if cand in lm:
+            row = con.execute(
+                f'SELECT trim(CAST("{lm[cand]}" AS VARCHAR)) FROM {table_name} {where_clause} LIMIT 1'
+            ).fetchone()
+            if row and row[0]:
+                norm = _normalize_date_str(str(row[0]))
+                if norm:
+                    return norm
+    if time_col:
+        row = con.execute(
+            f'SELECT trim(CAST("{time_col}" AS VARCHAR)) FROM {table_name} {where_clause} LIMIT 1'
+        ).fetchone()
+        if row and row[0]:
+            s = str(row[0]).strip()
+            norm = _normalize_date_str(s)
+            if norm:
+                return norm
+    return _normalize_date_str(str(Path(fallback_path)))
+
+
 def load_dual_table_csv(
     order_csv: str,
     trade_csv: str,
@@ -194,6 +238,8 @@ def load_dual_table_csv(
     order_col_map: dict[str, str] | None = None,
     trade_col_map: dict[str, str] | None = None,
     price_scale: str | float = "auto",
+    target_price_scale: int | None = None,
+    dataset_date: str | None = None,
 ) -> RawMergedStream:
     """Ingest A-share SZSE or SSE dual-table CSV/Parquet fully vectorized in DuckDB SQL."""
     con = duckdb.connect(":memory:")
@@ -287,6 +333,25 @@ def load_dual_table_csv(
         scale = detect_price_scale(sample_px, price_scale)
         audit.detected_price_scale = scale
 
+        is_etf = is_a_share_etf(det_sym)
+        unit_px_samples = [p / scale for p in sample_px if p > 0]
+        px_scale = infer_target_price_scale(
+            unit_px_samples,
+            symbol=det_sym,
+            is_etf=is_etf,
+            requested=target_price_scale,
+        )
+        cal_id = make_ashare_calendar_id(px_scale, is_etf=is_etf)
+        dt_str = _normalize_date_str(dataset_date or "") or _infer_dataset_date_from_table(
+            con, "_raw_orders", o_cols, omap["time"], o_where, order_csv
+        )
+        if is_etf or px_scale > 100:
+            audit.warnings.append(
+                f"已启用高精度价格刻度 ¥{1.0 / px_scale:.3f} (price_scale={px_scale}, calendar={cal_id}"
+                + ("，ETF 免印花税" if is_etf else "")
+                + ")"
+            )
+
         has_unified_seq = bool(omap["seq"] and tmap["seq"])
         if ex == "SSE":
             o_sn = (omap["seq"] or "").lower()
@@ -301,7 +366,7 @@ def load_dual_table_csv(
         o_ch_sql = _sql_int_expr(f'"{omap["channel"]}"') if omap["channel"] else "0::BIGINT"
         o_qty_sql = _sql_int_expr(f'"{omap["qty"]}"')
         o_side_sql = _sql_side_expr(f'"{omap["side"]}"')
-        o_tk_sql = f'COALESCE(CAST(round((TRY_CAST("{omap["price"]}" AS DOUBLE) / {scale}) * 100.0) AS INTEGER), 0)'
+        o_tk_sql = f'COALESCE(CAST(round((TRY_CAST("{omap["price"]}" AS DOUBLE) / {scale}) * {px_scale}.0) AS INTEGER), 0)'
         if omap["ord_type"]:
             ot_u = f'upper(trim(CAST("{omap["ord_type"]}" AS VARCHAR)))'
             if ex == "SSE":
@@ -326,7 +391,7 @@ def load_dual_table_csv(
         t_qty_sql = _sql_int_expr(f'"{tmap["qty"]}"')
         t_bid_sql = _sql_int_expr(f'"{tmap["buy_id"]}"')
         t_ask_sql = _sql_int_expr(f'"{tmap["sell_id"]}"')
-        t_tk_sql = f'COALESCE(CAST(round((TRY_CAST("{tmap["price"]}" AS DOUBLE) / {scale}) * 100.0) AS INTEGER), 0)'
+        t_tk_sql = f'COALESCE(CAST(round((TRY_CAST("{tmap["price"]}" AS DOUBLE) / {scale}) * {px_scale}.0) AS INTEGER), 0)'
         t_agg_sql = _sql_side_expr(f'"{tmap["bs_flag"]}"') if tmap["bs_flag"] else "0"
 
         if tmap["exec_type"]:
@@ -418,6 +483,8 @@ def load_dual_table_csv(
         max_depth=256,
         time_unit="us",
         source_files=[Path(order_csv).name, Path(trade_csv).name],
+        calendar=cal_id,
+        dataset_date=dt_str,
     )
     return RawMergedStream(
         exchange=ex,
@@ -434,10 +501,16 @@ def load_dual_table_csv(
         ord_type=np.ascontiguousarray(out["ord_type"], dtype=np.uint8),
         capabilities=caps,
         audit=audit,
+        calendar=cal_id,
     )
 
 
-def load_single_mbo_csv(csv_path: str, symbol: str | None = None) -> RawMergedStream:
+def load_single_mbo_csv(
+    csv_path: str,
+    symbol: str | None = None,
+    target_price_scale: int | None = None,
+    dataset_date: str | None = None,
+) -> RawMergedStream:
     """Backward-compatible vectorized DuckDB adapter for TickAtlas v0.1 single-table MBO CSV."""
     con = duckdb.connect(":memory:")
     try:
@@ -449,10 +522,24 @@ def load_single_mbo_csv(csv_path: str, symbol: str | None = None) -> RawMergedSt
                 raise ValueError(f"单表 MBO CSV 缺少字段 '{req}'（现有列：{cols}）")
         con.register("_mbo", rel)
         n_raw = int(con.execute("SELECT count(*) FROM _mbo").fetchone()[0])
+        det_sym = symbol or Path(csv_path).stem
+        sample_rows = con.execute(
+            f'SELECT TRY_CAST("{omap["price"]}" AS DOUBLE) FROM _mbo LIMIT 300'
+        ).fetchall()
+        sample_px = [float(r[0]) for r in sample_rows if r[0] is not None and r[0] > 0]
+        is_etf = is_a_share_etf(det_sym)
+        px_scale = infer_target_price_scale(
+            sample_px, symbol=det_sym, is_etf=is_etf, requested=target_price_scale
+        )
+        cal_id = make_ashare_calendar_id(px_scale, is_etf=is_etf)
+        dt_str = _normalize_date_str(dataset_date or "") or _infer_dataset_date_from_table(
+            con, "_mbo", cols, omap["time"], "", csv_path
+        )
+
         t_sql = _sql_session_us_expr(f'"{omap["time"]}"')
         id_sql = _sql_int_expr(f'"{omap["order_id"]}"')
         sd_sql = _sql_side_expr(f'"{omap["side"]}"')
-        tk_sql = f'COALESCE(CAST(round(TRY_CAST("{omap["price"]}" AS DOUBLE) * 100.0) AS INTEGER), 0)'
+        tk_sql = f'COALESCE(CAST(round(TRY_CAST("{omap["price"]}" AS DOUBLE) * {px_scale}.0) AS INTEGER), 0)'
         qty_sql = _sql_int_expr(f'"{omap["qty"]}"')
         act_u = f'upper(trim(CAST("{omap["ord_type"]}" AS VARCHAR)))'
 
@@ -476,7 +563,6 @@ def load_single_mbo_csv(csv_path: str, symbol: str | None = None) -> RawMergedSt
 
     n = len(out["ts_us"])
     audit = DataAuditReport(raw_order_rows=n_raw, raw_trade_rows=0, dropped_out_of_session=max(0, n_raw - n))
-    det_sym = symbol or Path(csv_path).stem
     caps = DataCapabilities(
         exchange="MBO",
         symbol=det_sym,
@@ -487,6 +573,8 @@ def load_single_mbo_csv(csv_path: str, symbol: str | None = None) -> RawMergedSt
         max_depth=256,
         time_unit="us",
         source_files=[Path(csv_path).name],
+        calendar=cal_id,
+        dataset_date=dt_str,
     )
     return RawMergedStream(
         exchange="MBO",
@@ -503,4 +591,5 @@ def load_single_mbo_csv(csv_path: str, symbol: str | None = None) -> RawMergedSt
         ord_type=np.zeros(n, dtype=np.uint8),
         capabilities=caps,
         audit=audit,
+        calendar=cal_id,
     )

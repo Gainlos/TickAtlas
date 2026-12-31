@@ -17,7 +17,21 @@ import type {
 } from '../protocol/types.ts'
 
 export const fmtNum = (n: number) => Math.round(n).toLocaleString('en-US')
-export const fmtPx = (p: number | null | undefined) => (p !== null && p !== undefined && p > 0 && Number.isFinite(p) ? p.toFixed(2) : '—')
+
+export function pxScaleOf(calendar?: MarketCalendarInfo | null): number {
+  return Math.max(100, calendar?.priceScale ?? 100)
+}
+
+export function pxDecimals(calendar?: MarketCalendarInfo | null): number {
+  if (calendar?.priceDecimals !== undefined) return calendar.priceDecimals
+  const ps = calendar?.priceScale ?? 100
+  if (ps >= 10_000) return 4
+  if (ps >= 1_000) return 3
+  return 2
+}
+
+export const fmtPx = (p: number | null | undefined, calendar?: MarketCalendarInfo | null) =>
+  p !== null && p !== undefined && p > 0 && Number.isFinite(p) ? p.toFixed(pxDecimals(calendar)) : '—'
 
 export function isCryptoCal(calendar?: MarketCalendarInfo | null): boolean {
   return Boolean(calendar?.id?.startsWith('CRYPTO_'))
@@ -73,13 +87,14 @@ export function renderDomPanel(
   calendar?: MarketCalendarInfo | null,
 ): void {
   const cur = calendar?.currency ?? '¥'
+  const dec = pxDecimals(calendar)
   const unit = calUnit(calendar)
   const scale = calendar?.qtyScale ?? 1
   const isCrypto = isCryptoCal(calendar)
   const isCme = isCmeCal(calendar)
   els.timestamp.textContent = book.timeStr.slice(0, 12)
-  els.lastPx.textContent = book.mid ? `${cur}${book.mid.toFixed(2)}` : '—'
-  els.spread.textContent = book.spread !== null ? `${cur}${book.spread.toFixed(2)}` : '—'
+  els.lastPx.textContent = book.mid ? `${cur}${book.mid.toFixed(dec)}` : '—'
+  els.spread.textContent = book.spread !== null ? `${cur}${book.spread.toFixed(dec)}` : '—'
   const tot = Math.max(1, book.bidTotal + book.askTotal)
   const imb = ((book.bidTotal - book.askTotal) / tot) * 100
   els.imb.textContent = `${imb >= 0 ? '+' : ''}${imb.toFixed(0)}%`
@@ -131,7 +146,7 @@ export function renderDomPanel(
       .map((row) => {
         const sideLabel = `${isAsk ? '卖' : '买'}${row.level}`
         const cls = isAsk ? 'ask' : 'bid'
-        const pxBtn = `<button type="button" class="px-strip-btn ${cls}" data-strip-tick="${row.tick}" title="点击展开 ${cur}${row.price.toFixed(2)} 单价位无损差分带 (+ADD/-FILL/-CANCEL)">${row.price.toFixed(2)}</button>`
+        const pxBtn = `<button type="button" class="px-strip-btn ${cls}" data-strip-tick="${row.tick}" title="点击展开 ${cur}${row.price.toFixed(dec)} 单价位无损差分带 (+ADD/-FILL/-CANCEL)">${row.price.toFixed(dec)}</button>`
         if (domMode === 'l2') {
           const pct = Math.min(100, (row.qty / maxQty) * 100)
           const cntLbl = isCrypto ? 'L2' : `${row.orderCount}笔`
@@ -202,7 +217,7 @@ export function renderAlphaLab(
     factor.provenance === 'python_sdk' ? 'Jupyter SDK' : factor.provenance === 'sidecar_file' ? '外部文件侧载' : '因果沙盒'
   const gridBadge = factor.grid || diag.grid || '1s'
 
-  // v0.7 Native Rust L3 FIFO Maker v2 + Real Fees + Cancel-Race + Timeout Chase
+  // v0.9 Native Rust L3 FIFO Maker v2 + Real Fees + Mutually Exclusive Outcomes + Maker-to-Maker Exit
   const isUs = calendar?.id === 'US_NASDAQ'
   const isCrypto = isCryptoCal(calendar)
   const isCme = isCmeCal(calendar)
@@ -215,29 +230,34 @@ export function renderAlphaLab(
     const rtCost = mk.roundTripCostBps ?? 0
     const tkAfter = mk.takerAfterFeeBps ?? ((mk.takerExecBps ?? 0) - rtCost)
     const mkAfter = mk.makerAfterFeeBps ?? (mk.makerNetBps - rtCost)
+    const expAfter = mk.expectedMakerAfterFeeBps ?? mkAfter
     const hybAfter = mk.hybridAfterFeeBps ?? mkAfter
     const pFill = mk.filledPassive ?? mk.filledCount
     const rFill = mk.filledCancelRace ?? 0
-    const ptFill = mk.filledPartial ?? 0
-    const cFill = mk.filledChase ?? 0
+    const ptOnly = mk.filledPartialOnly ?? mk.filledPartial ?? 0
+    const ptChase = mk.filledPartialChase ?? 0
+    const chOnly = mk.filledChaseOnly ?? mk.filledChase ?? 0
     const uFill = mk.unfilledCount ?? Math.max(0, mk.simulatedSignals - mk.filledCount)
     const exSlip = mk.avgExitSlipBps ?? 0
+    const isM2m = mk.exitModel === 'maker_passive_exit'
+    const exitLbl = isM2m ? 'Maker被动出' : 'Taker扫单出'
+    const m2mPassCnt = mk.makerExitPassiveCount ?? 0
     makerHtml = `
       <div class="lab-block maker-box">
         <div class="maker-head">
-          <h4>${mktLabel} L3 Maker进+Taker扫单出 (${diag.focusHorizonSec}s · 费 ${rtCost.toFixed(1)}bp)</h4>
+          <h4>${mktLabel} L3 Maker进+${exitLbl} (${diag.focusHorizonSec}s · 费 ${rtCost.toFixed(1)}bp)</h4>
           <span class="badge ${adv >= 0 ? 'emerald' : 'amber'}">Maker ${adv >= 0 ? '+' : ''}${adv.toFixed(1)}bp</span>
         </div>
         <div class="maker-grid">
           <div><small>Taker 费后净收益</small><strong class="${tkAfter >= 0 ? 'bid' : 'ask'}">${tkAfter >= 0 ? '+' : ''}${tkAfter.toFixed(1)} bp</strong></div>
-          <div><small>Maker 费后净收益</small><strong class="${mkAfter >= 0 ? 'bid' : 'ask'}">${mkAfter >= 0 ? '+' : ''}${mkAfter.toFixed(1)} bp</strong></div>
-          <div><small>${mk.execConfig?.chaseOnTimeout ? '追单混合 费后' : 'Maker 费前毛收益'}</small><strong class="${(mk.execConfig?.chaseOnTimeout ? hybAfter : mk.makerNetBps) >= 0 ? 'bid' : 'ask'}">${(mk.execConfig?.chaseOnTimeout ? hybAfter : mk.makerNetBps) >= 0 ? '+' : ''}${(mk.execConfig?.chaseOnTimeout ? hybAfter : mk.makerNetBps).toFixed(1)} bp</strong></div>
+          <div><small>Maker 成交费后</small><strong class="${mkAfter >= 0 ? 'bid' : 'ask'}">${mkAfter >= 0 ? '+' : ''}${mkAfter.toFixed(1)} bp</strong></div>
+          <div><small>${mk.execConfig?.chaseOnTimeout ? '追单混合 费后' : '全信号期望费后'}</small><strong class="${(mk.execConfig?.chaseOnTimeout ? hybAfter : expAfter) >= 0 ? 'bid' : 'ask'}">${(mk.execConfig?.chaseOnTimeout ? hybAfter : expAfter) >= 0 ? '+' : ''}${(mk.execConfig?.chaseOnTimeout ? hybAfter : expAfter).toFixed(2)} bp</strong></div>
           <div><small>被动/总执行率</small><strong>${mk.fillRatePct.toFixed(0)}% / ${(mk.totalExecRatePct ?? mk.fillRatePct).toFixed(0)}%</strong></div>
           <div><small>均排队 / 队前</small><strong>${Math.round(mk.avgWaitMs)}ms · ${fmtQty(mk.avgQueueAhead, calendar)}${unit}</strong></div>
           <div><small>1s / 5s 逆向选择</small><strong class="${mk.adverseSel1sBps >= 0 ? 'bid' : 'ask'}">${mk.adverseSel1sBps >= 0 ? '+' : ''}${mk.adverseSel1sBps.toFixed(1)} / ${mk.adverseSel5sBps >= 0 ? '+' : ''}${mk.adverseSel5sBps.toFixed(1)}bp</strong></div>
         </div>
         <div class="maker-breakdown mono">
-          全成 <b>${pFill}</b> · 竞态 <b class="${rFill > 0 ? 'warn' : ''}">${rFill}</b> · 部成 <b class="${ptFill > 0 ? 'warn' : ''}">${ptFill}</b> · 追单 <b>${cFill}</b> · 未成 <b>${uFill}</b>${exSlip > 0.01 ? ` · 冲击 ${exSlip.toFixed(2)}bp` : ''}
+          全成 <b>${pFill}</b> · 竞态 <b class="${rFill > 0 ? 'warn' : ''}">${rFill}</b> · 纯部成 <b>${ptOnly}</b>${ptChase > 0 ? ` · 部成追 <b>${ptChase}</b>` : ''} · 纯追单 <b>${chOnly}</b> · 未成 <b>${uFill}</b>${isM2m ? ` · 被动平 <b>${m2mPassCnt}</b>` : ''}${exSlip > 0.01 ? ` · 冲击 ${exSlip.toFixed(2)}bp` : ''}
         </div>
       </div>`
   } else if (mk && !mk.available) {
@@ -258,6 +278,89 @@ export function renderAlphaLab(
         </div>
         <div class="maker-breakdown muted">${escapeHtml(mk.reason || '当前数据源不含逐笔委托 OrderID，不模拟 L3 FIFO 排队')}</div>
       </div>`
+  }
+
+  // v0.9 Benchmark Excess-Return Neutralization card
+  const bm = diag.benchmark
+  const benchHtml = bm
+    ? `<div class="lab-block">
+        <div class="maker-head">
+          <h4>基准收益中性化 (Benchmark: ${escapeHtml(bm.symbol)})</h4>
+          <span class="badge sky">β = ${bm.beta.toFixed(2)}</span>
+        </div>
+        <div class="ab-metrics">
+          <div><small>原始 RankIC</small><strong class="${bm.rawRankIc >= 0 ? 'bid' : 'ask'}">${bm.rawRankIc.toFixed(4)}</strong></div>
+          <div><small>超额 (r-r_b) IC</small><strong class="${bm.excessRankIc >= 0 ? 'bid' : 'ask'}">${bm.excessRankIc.toFixed(4)}</strong></div>
+          <div><small>因果 β 中性 IC</small><strong class="${bm.betaAdjRankIc >= 0 ? 'bid' : 'ask'}">${bm.betaAdjRankIc.toFixed(4)}</strong></div>
+          <div><small>对齐样本</small><strong>${fmtNum(bm.samples)}</strong></div>
+        </div>
+      </div>`
+    : ''
+
+  // v0.9 Single-Sided Execution Alpha (Arrival / TWAP — zero stamp duty!)
+  const ea = diag.executionAlpha
+  const execAlphaHtml =
+    ea && ea.available
+      ? `<div class="lab-block">
+          <div class="maker-head">
+            <h4>Execution Alpha 单边拆单 (免印花税 · ${ea.slices ?? 24} 切片)</h4>
+            <span class="badge ${(ea.vsTwapBps ?? 0) >= 0 ? 'emerald' : 'amber'}">vs TWAP ${(ea.vsTwapBps ?? 0) >= 0 ? '+' : ''}${(ea.vsTwapBps ?? 0).toFixed(2)}bp</span>
+          </div>
+          <div class="ab-metrics">
+            <div><small>相对 TWAP 省滑</small><strong class="${(ea.vsTwapBps ?? 0) >= 0 ? 'bid' : 'ask'}">${(ea.vsTwapBps ?? 0) >= 0 ? '+' : ''}${(ea.vsTwapBps ?? 0).toFixed(2)} bp</strong></div>
+            <div><small>相对 Arrival</small><strong class="${(ea.vsArrivalBps ?? 0) >= 0 ? 'bid' : 'ask'}">${(ea.vsArrivalBps ?? 0) >= 0 ? '+' : ''}${(ea.vsArrivalBps ?? 0).toFixed(2)} bp</strong></div>
+            <div><small>买单 / 卖单 vsTWAP</small><strong>${(ea.buyVsTwapBps ?? 0) >= 0 ? '+' : ''}${(ea.buyVsTwapBps ?? 0).toFixed(1)} / ${(ea.sellVsTwapBps ?? 0) >= 0 ? '+' : ''}${(ea.sellVsTwapBps ?? 0).toFixed(1)}bp</strong></div>
+            <div><small>被动占比 / 省费</small><strong>${(ea.passiveRatioPct ?? 0).toFixed(0)}% · +${(ea.feeSavedBps ?? 0).toFixed(2)}bp</strong></div>
+          </div>
+        </div>`
+      : ''
+
+  // v0.9 Stateful Intraday Portfolio & Inventory Simulator
+  const pf = diag.portfolio
+  let portHtml = ''
+  if (pf && pf.available) {
+    const modeLbl =
+      pf.mode === 'cn_t0_inventory'
+        ? `A股 T0 底仓 (${pf.baseInventoryLots ?? 3}手)`
+        : pf.mode === 'cn_long_only'
+          ? 'A股 纯多头'
+          : '多空库存'
+    const eqPts = pf.equityCurve ?? []
+    let eqSvg = ''
+    if (eqPts.length >= 2) {
+      const vals = eqPts.map((p) => p.pnlBps)
+      const minV = Math.min(0, ...vals)
+      const maxV = Math.max(0, ...vals)
+      const sp = Math.max(1, maxV - minV)
+      const W = 310
+      const H = 56
+      const d = vals
+        .map((v, i) => {
+          const x = (i / Math.max(1, vals.length - 1)) * (W - 8) + 4
+          const y = H - 6 - ((v - minV) / sp) * (H - 12)
+          return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`
+        })
+        .join(' ')
+      const zy = H - 6 - ((0 - minV) / sp) * (H - 12)
+      const stroke = (pf.netPnlBps ?? 0) >= 0 ? '#ff627a' : '#26d4ae'
+      eqSvg = `<svg class="batch-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" aria-label="日内有状态库存组合净值曲线">
+        <line x1="4" y1="${zy.toFixed(1)}" x2="${W - 4}" y2="${zy.toFixed(1)}" stroke="rgba(148,163,184,0.3)" stroke-dasharray="3 3" />
+        <path d="${d}" fill="none" stroke="${stroke}" stroke-width="1.7" />
+      </svg>`
+    }
+    portHtml = `<div class="lab-block">
+      <div class="maker-head">
+        <h4>有状态日内组合回测 (${modeLbl})</h4>
+        <span class="badge ${(pf.netPnlBps ?? 0) >= 0 ? 'emerald' : 'rose'}">Sharpe ${(pf.sharpe ?? 0).toFixed(2)}</span>
+      </div>
+      <div class="ab-metrics">
+        <div><small>费后净 PnL</small><strong class="${(pf.netPnlBps ?? 0) >= 0 ? 'bid' : 'ask'}">${(pf.netPnlBps ?? 0) >= 0 ? '+' : ''}${(pf.netPnlBps ?? 0).toFixed(1)} bp</strong></div>
+        <div><small>最大回撤 (MaxDD)</small><strong class="ask">-${(pf.maxDrawdownBps ?? 0).toFixed(1)} bp</strong></div>
+        <div><small>闭环胜率 / 笔数</small><strong>${(pf.winRatePct ?? 0).toFixed(0)}% · ${pf.roundTrips ?? 0}次</strong></div>
+        <div><small>最大持仓 / 利用率</small><strong>${pf.maxAbsPosition ?? 0}/${pf.maxPositionLots ?? 3} · ${(pf.avgCapitalUtilPct ?? 0).toFixed(0)}%</strong></div>
+      </div>
+      ${eqSvg}
+    </div>`
   }
 
   const horizonRows = diag.horizons
@@ -324,17 +427,25 @@ export function renderAlphaLab(
       </div>`
     : ''
 
-  // v0.7 2D Parameter Sensitivity Anti-Overfitting Heatmap (Window × Threshold)
+  // v0.9 2D Parameter Sensitivity Anti-Overfitting Heatmap + Bonferroni / BH-FDR Multiple-Testing Guard
   let sensHtml = ''
   if (factor.provenance === 'sandbox' && factor.code) {
-    let gridBody = '<div class="empty-mini" style="padding:8px">点击「扫描 5×5 参数网格」检验当前窗口/阈值是否落于稳健高原或孤峰过拟合</div>'
+    let gridBody = '<div class="empty-mini" style="padding:8px">点击「扫描 5×5 参数网格」检验当前窗口/阈值是否落于费后期望高原并通过多重检验</div>'
     let verdictBadge = ''
+    let mtBanner = ''
     if (sensitivity) {
       const vCls = sensitivity.verdict === 'robust' ? 'emerald' : sensitivity.verdict === 'overfit_spike' ? 'rose' : 'amber'
       verdictBadge = `<span class="badge ${vCls}">${escapeHtml(sensitivity.verdictLabel)} (${sensitivity.stabilityScore})</span>`
+      const mt = sensitivity.multipleTesting
+      if (mt) {
+        const mtCls = mt.bhPassedCount > 0 ? 'muted' : 'ask'
+        mtBanner = `<div class="sens-meta mono ${mtCls}">多重检验 (${mt.trials}组): Bonferroni |t|≥${mt.bonferroniThresholdT} 通过 ${mt.bonferroniPassedCount} · BH-FDR(5%) 通过 ${mt.bhPassedCount} · 最佳 IC-t=${mt.bestIcTStat.toFixed(2)}${mt.warning ? ` · ${escapeHtml(mt.warning)}` : ''}</div>`
+      }
       const maxAbs = Math.max(
         2,
-        ...sensitivity.cells.flatMap((row) => row.map((cell) => Math.abs(cell.makerAfterFeeBps || cell.takerAfterFeeBps))),
+        ...sensitivity.cells.flatMap((row) =>
+          row.map((cell) => Math.abs(cell.expectedAfterFeeBps ?? cell.makerAfterFeeBps ?? cell.takerAfterFeeBps)),
+        ),
       )
       const thHeads = sensitivity.thresholds.map((t) => `<th>${t}</th>`).join('')
       const rowsHtml = sensitivity.cells
@@ -342,10 +453,10 @@ export function renderAlphaLab(
           const wVal = sensitivity.windows[ri]
           const tds = row
             .map((cell, ci) => {
-              const v = cell.signalCount > 0 ? cell.makerAfterFeeBps : cell.takerAfterFeeBps
+              const v = cell.expectedAfterFeeBps ?? (cell.signalCount > 0 ? cell.makerAfterFeeBps : cell.takerAfterFeeBps)
               const alpha = Math.min(0.62, 0.1 + (Math.abs(v) / maxAbs) * 0.52)
               const bg = v >= 0 ? `rgba(255, 98, 122, ${alpha.toFixed(2)})` : `rgba(38, 212, 174, ${alpha.toFixed(2)})`
-              const tip = `窗口=${cell.w}, 阈值=${cell.th} | IC=${cell.rankIc.toFixed(3)} | Maker税后=${cell.makerAfterFeeBps >= 0 ? '+' : ''}${cell.makerAfterFeeBps}bp | 毛=${cell.makerNetBps >= 0 ? '+' : ''}${cell.makerNetBps}bp | 触发=${cell.signalCount}次 (点击应用)`
+              const tip = `窗口=${cell.w}, 阈值=${cell.th} | IC=${cell.rankIc.toFixed(3)} (t=${(cell.icTStat ?? 0).toFixed(1)}) | 期望费后=${v >= 0 ? '+' : ''}${v.toFixed(2)}bp | Maker成交=${cell.filledCount ?? 0} (${cell.fillRatePct.toFixed(0)}%)${cell.usedFallback ? ' [L2 Taker口径]' : ''} (点击应用)`
               return `<td><button type="button" class="sens-cell${cell.isCurrent ? ' cur' : ''}" style="background:${bg}" data-apply-sens="${ri}:${ci}" title="${escapeHtml(tip)}">${v >= 0 ? '+' : ''}${v.toFixed(1)}<small>${cell.rankIc.toFixed(2)}</small></button></td>`
             })
             .join('')
@@ -353,7 +464,8 @@ export function renderAlphaLab(
         })
         .join('')
       gridBody = `
-        <div class="sens-meta mono muted">${escapeHtml(sensitivity.windowLabel)} × 阈值 · 费后正高原占比 ${sensitivity.positiveRatioPct}% · 点击格子一键应用</div>
+        <div class="sens-meta mono muted">${escapeHtml(sensitivity.windowLabel)} × 阈值 · 期望费后正高原占比 ${sensitivity.positiveRatioPct}% · 点击格子一键应用</div>
+        ${mtBanner}
         <table class="sens-table">
           <thead><tr><th>W\\Th</th>${thHeads}</tr></thead>
           <tbody>${rowsHtml}</tbody>
@@ -362,7 +474,7 @@ export function renderAlphaLab(
     sensHtml = `
       <div class="lab-block sens-box">
         <div class="maker-head">
-          <h4>2D 参数敏感性 (防过拟合)</h4>
+          <h4>2D 参数敏感性 &amp; 多重检验 (防过拟合)</h4>
           <button type="button" class="outline-btn" data-run-sensitivity="1">扫描 5×5 参数网格</button>
         </div>
         ${verdictBadge ? `<div style="margin:5px 0">${verdictBadge}</div>` : ''}
@@ -429,10 +541,13 @@ export function renderAlphaLab(
     <div class="lab-kpis">
       <div class="kpi"><small>RankIC (${diag.focusHorizonSec}s · HAC t=${(fs?.icTStat ?? 0).toFixed(1)})</small><strong class="${(fs?.rankIc ?? 0) >= 0 ? 'bid' : 'ask'}">${(fs?.rankIc ?? 0).toFixed(4)}</strong></div>
       <div class="kpi"><small>Mid 均值 / 独立触发</small><strong class="${(fs?.meanMidBps ?? 0) >= 0 ? 'bid' : 'ask'}">${(fs?.meanMidBps ?? 0) >= 0 ? '+' : ''}${(fs?.meanMidBps ?? 0).toFixed(1)} / ${(fs?.nonOverlapMidBps ?? fs?.meanMidBps ?? 0).toFixed(1)} bp</strong></div>
-      <div class="kpi"><small>Taker 扣点差 Exec</small><strong class="${(fs?.meanExecBps ?? 0) >= 0 ? 'bid' : 'ask'}">${(fs?.meanExecBps ?? 0) >= 0 ? '+' : ''}${(fs?.meanExecBps ?? 0).toFixed(1)} bp</strong></div>
+      <div class="kpi"><small>Taker Exec (独立 t=${(fs?.nonOverlapExecTStat ?? 0).toFixed(1)})</small><strong class="${(fs?.meanExecBps ?? 0) >= 0 ? 'bid' : 'ask'}">${(fs?.meanExecBps ?? 0) >= 0 ? '+' : ''}${(fs?.meanExecBps ?? 0).toFixed(1)} bp</strong></div>
       <div class="kpi"><small>独立信号 / 半衰期</small><strong>${fs?.nonOverlapSignals ?? fs?.signalCount ?? 0}次 · ${diag.distribution.halfLifeSec}s</strong></div>
     </div>
+    ${benchHtml}
     ${makerHtml}
+    ${execAlphaHtml}
+    ${portHtml}
     <div class="lab-block">
       <h4>多视野收益对比（当前延迟 +${diag.latencyMs}ms）</h4>
       <table class="mini-table">
@@ -521,17 +636,58 @@ export function renderBatchLab(batch: BatchAlphaPayload | null, container: HTMLE
           .join('')
       : `<div class="empty-mini">${emptyMsg}</div>`
 
+  const cs = batch.crossSectional
+  const csHtml = cs
+    ? `<div class="lab-block">
+        <div class="maker-head">
+          <h4>真实截面 RankIC (Cross-Sectional)</h4>
+          <span class="badge ${cs.available ? 'sky' : 'amber'}">${cs.available ? `CS-ICIR ${cs.csIcir.toFixed(2)}` : '单标的/无重叠日'}</span>
+        </div>
+        ${
+          cs.available
+            ? `<div class="ab-metrics">
+                <div><small>截面均 RankIC</small><strong class="${cs.meanCsRankIc >= 0 ? 'bid' : 'ask'}">${cs.meanCsRankIc.toFixed(4)}</strong></div>
+                <div><small>CS-ICIR / T-Stat</small><strong>${cs.csIcir.toFixed(2)} · t=${cs.csTStat.toFixed(1)}</strong></div>
+                <div><small>截面组 / 标的</small><strong>${cs.groupCount}组 · ${cs.symbolCount}只</strong></div>
+                <div><small>同步截面点</small><strong>${fmtNum(cs.timestampCount)}</strong></div>
+              </div>`
+            : `<div class="empty-mini">${escapeHtml(cs.note)}</div>`
+        }
+      </div>`
+    : ''
+
+  const io = batch.isOosSplit
+  const ioHtml =
+    io && io.available && io.is && io.oos
+      ? `<div class="lab-block">
+          <div class="maker-head">
+            <h4>样本内 / 样本外切分 (IS vs OOS)</h4>
+            <span class="badge ${(io.oos.meanRankIc ?? 0) > 0 ? 'emerald' : 'amber'}">IC留存 ${(io.icRetentionPct ?? 0).toFixed(0)}%</span>
+          </div>
+          <div class="sens-meta mono muted">${escapeHtml(io.splitRule || '')}</div>
+          <table class="mini-table">
+            <thead><tr><th>样本集</th><th>场次</th><th>RankIC</th><th>ICIR</th><th>Maker费后</th></tr></thead>
+            <tbody>
+              <tr><td>IS (样本内)</td><td>${io.is.sessionCount}</td><td class="${io.is.meanRankIc >= 0 ? 'bid' : 'ask'}">${io.is.meanRankIc.toFixed(4)}</td><td>${io.is.icir.toFixed(2)}</td><td class="${io.is.weightedMakerAfterFeeBps >= 0 ? 'bid' : 'ask'}">${io.is.weightedMakerAfterFeeBps >= 0 ? '+' : ''}${io.is.weightedMakerAfterFeeBps.toFixed(1)}bp</td></tr>
+              <tr><td>OOS (样本外)</td><td>${io.oos.sessionCount}</td><td class="${io.oos.meanRankIc >= 0 ? 'bid' : 'ask'}">${io.oos.meanRankIc.toFixed(4)}</td><td>${io.oos.icir.toFixed(2)}</td><td class="${io.oos.weightedMakerAfterFeeBps >= 0 ? 'bid' : 'ask'}">${io.oos.weightedMakerAfterFeeBps >= 0 ? '+' : ''}${io.oos.weightedMakerAfterFeeBps.toFixed(1)}bp</td></tr>
+            </tbody>
+          </table>
+        </div>`
+      : ''
+
   container.innerHTML = `
     <div class="causal-banner ${batch.allCausalityPassed ? 'ok' : 'fail'}">
-      <strong>${batch.allCausalityPassed ? '✓' : '⚠'} ${escapeHtml(batch.name)} · ${batch.sessionCount} 会话 (${batch.grid})</strong>
+      <strong>${batch.allCausalityPassed ? '✓' : '⚠'} ${escapeHtml(batch.name)} · ${batch.sessionCount} 会话 (${batch.grid}${batch.source === 'offline_disk_cache' ? ' · 离线磁盘 Panel' : ''})</strong>
       <span>视野 ${batch.focusHorizonSec}s · 延迟 +${batch.latencyMs}ms · ${batch.scopeWarning ? escapeHtml(batch.scopeWarning) : `全会话未来函数检测${batch.allCausalityPassed ? '通过' : '存在告警'}`}</span>
     </div>
     <div class="lab-kpis">
-      <div class="kpi"><small>均值 RankIC</small><strong class="${agg.meanRankIc >= 0 ? 'bid' : 'ask'}">${agg.meanRankIc.toFixed(4)}</strong></div>
-      <div class="kpi"><small>ICIR / T-Stat</small><strong class="${agg.icir >= 0 ? 'bid' : 'ask'}">${agg.icir.toFixed(2)} · t=${agg.tStat.toFixed(2)}</strong></div>
-      <div class="kpi"><small>加权 Taker 费后</small><strong class="${(agg.weightedTakerAfterFeeBps ?? agg.meanTakerExecBps) >= 0 ? 'bid' : 'ask'}">${(agg.weightedTakerAfterFeeBps ?? agg.meanTakerExecBps) >= 0 ? '+' : ''}${(agg.weightedTakerAfterFeeBps ?? agg.meanTakerExecBps).toFixed(1)} bp</strong></div>
-      <div class="kpi"><small>加权 Maker 费后</small><strong class="${(agg.weightedMakerAfterFeeBps ?? agg.meanMakerNetBps) >= 0 ? 'bid' : 'ask'}">${(agg.weightedMakerAfterFeeBps ?? agg.meanMakerNetBps) >= 0 ? '+' : ''}${(agg.weightedMakerAfterFeeBps ?? agg.meanMakerNetBps).toFixed(1)} bp</strong></div>
+      <div class="kpi"><small>时序均值 RankIC</small><strong class="${agg.meanRankIc >= 0 ? 'bid' : 'ask'}">${agg.meanRankIc.toFixed(4)}</strong></div>
+      <div class="kpi"><small>TS-ICIR / T-Stat</small><strong class="${agg.icir >= 0 ? 'bid' : 'ask'}">${agg.icir.toFixed(2)} · t=${agg.tStat.toFixed(2)}</strong></div>
+      <div class="kpi"><small>加权 Maker 费后 / Sharpe</small><strong class="${(agg.weightedMakerAfterFeeBps ?? agg.meanMakerNetBps) >= 0 ? 'bid' : 'ask'}">${(agg.weightedMakerAfterFeeBps ?? agg.meanMakerNetBps) >= 0 ? '+' : ''}${(agg.weightedMakerAfterFeeBps ?? agg.meanMakerNetBps).toFixed(1)}bp · ${(agg.sessionSharpeMaker ?? 0).toFixed(2)}</strong></div>
+      <div class="kpi"><small>Maker 最大回撤 / 胜场率</small><strong>-${(agg.maxDrawdownMakerBps ?? 0).toFixed(0)}bp · ${(agg.winSessionRatePct ?? 0).toFixed(0)}%</strong></div>
     </div>
+    ${csHtml}
+    ${ioHtml}
     <div class="lab-block">
       <div class="curve-legend">
         <h4>笔数加权累计费后 PnL (bp)</h4>
@@ -627,33 +783,39 @@ export function renderLiveMonitor(
         ...st.bids.map((b) => b.qty),
         ...st.asks.map((a) => a.qty),
       )
+      const dec = st.priceDecimals ?? 2
       const asksHtml = [...st.asks]
         .reverse()
         .map((a) => {
           const w = Math.min(100, (a.qty / maxQ) * 100)
-          return `<div class="live-lvl"><span class="ask">${a.price.toFixed(2)}</span><div class="live-bar-t"><i class="ask" style="width:${w.toFixed(0)}%"></i></div><span class="mono">${fmtNum(a.qty)}</span><small class="muted">${a.orders}笔</small></div>`
+          return `<div class="live-lvl"><span class="ask">${a.price.toFixed(dec)}</span><div class="live-bar-t"><i class="ask" style="width:${w.toFixed(0)}%"></i></div><span class="mono">${fmtNum(a.qty)}</span><small class="muted">${a.orders}笔</small></div>`
         })
         .join('')
       const bidsHtml = st.bids
         .map((b) => {
           const w = Math.min(100, (b.qty / maxQ) * 100)
-          return `<div class="live-lvl"><span class="bid">${b.price.toFixed(2)}</span><div class="live-bar-t"><i class="bid" style="width:${w.toFixed(0)}%"></i></div><span class="mono">${fmtNum(b.qty)}</span><small class="muted">${b.orders}笔</small></div>`
+          return `<div class="live-lvl"><span class="bid">${b.price.toFixed(dec)}</span><div class="live-bar-t"><i class="bid" style="width:${w.toFixed(0)}%"></i></div><span class="mono">${fmtNum(b.qty)}</span><small class="muted">${b.orders}笔</small></div>`
         })
         .join('')
       const cur = st.currency || (st.calendar === 'US_NASDAQ' ? '$' : '¥')
       const farWarn = st.farAsk5s > (st.calendar === 'US_NASDAQ' ? 1000 : 2500) || st.farBid5s > (st.calendar === 'US_NASDAQ' ? 1000 : 2500)
+      const alphaBadge =
+        st.alphaValue !== undefined && st.alphaValue !== null
+          ? `<span class="badge ${st.alphaSignal ? 'amber' : 'violet'}">α ${st.alphaValue.toFixed(2)}</span>`
+          : ''
       return `<article class="live-card${farWarn ? ' alert-ring' : ''}">
         <div class="live-card-head">
           <div>
             <strong>${escapeHtml(st.symbol)}</strong>
             <span class="muted">${escapeHtml(st.name)}</span>
             <span class="badge sky">${escapeHtml(st.exchange)}${st.datasetDate ? ` · ${escapeHtml(st.datasetDate)}` : ''}</span>
+            ${alphaBadge}
           </div>
           <span class="mono muted">${escapeHtml(st.timeStr)}</span>
         </div>
         <div class="live-px-row">
-          <div class="live-px ${tone}">${cur}${st.close.toFixed(2)}</div>
-          <div class="live-chg ${tone}">${st.change >= 0 ? '+' : ''}${st.change.toFixed(2)} (${st.changePct >= 0 ? '+' : ''}${st.changePct.toFixed(2)}%)</div>
+          <div class="live-px ${tone}">${cur}${st.close.toFixed(dec)}</div>
+          <div class="live-chg ${tone}">${st.change >= 0 ? '+' : ''}${st.change.toFixed(dec)} (${st.changePct >= 0 ? '+' : ''}${st.changePct.toFixed(2)}%)</div>
           <svg class="live-spark" viewBox="0 0 220 38" width="120" height="32" aria-hidden="true">
             <path d="${pathD}" fill="none" stroke="${up ? '#ff627a' : '#26d4ae'}" stroke-width="1.6" />
           </svg>
@@ -705,6 +867,7 @@ export function renderTapeRows(
     return
   }
   const isCrypto = isCryptoCal(calendar)
+  const dec = pxDecimals(calendar)
   tbody.innerHTML = data.rows
     .map((r) => {
       const tone = r.kind === 1 ? (r.aggressor > 0 ? 'bid' : r.aggressor < 0 ? 'ask' : 'warn') : r.side > 0 ? 'bid' : 'ask'
@@ -747,7 +910,7 @@ export function renderTapeRows(
         <td>${oidCell}</td>
         <td><span class="${tone}">${glyph} ${r.kindLabel}</span> ${badge}</td>
         <td class="${tone}">${dirTxt}</td>
-        <td class="${tone}">${r.price.toFixed(2)}</td>
+        <td class="${tone}">${r.price.toFixed(dec)}</td>
         <td>${fmtQty(r.qty, calendar)}</td>
         <td>${fmtQty(r.left, calendar)}</td>
         <td>${fmtQty(r.levelQty, calendar)}</td>
@@ -803,6 +966,7 @@ export function renderOrderLifecycleModal(
   calendar?: MarketCalendarInfo | null,
 ): void {
   const cur = calendar?.currency ?? '¥'
+  const dec = pxDecimals(calendar)
   const unit = calUnit(calendar)
   const tone = lc.side > 0 ? 'bid' : 'ask'
   const dirTxt = lc.side > 0 ? '买盘' : '卖盘'
@@ -824,7 +988,7 @@ export function renderOrderLifecycleModal(
 
   container.innerHTML = `
     <div class="lc-summary">
-      <h3 class="${tone}">${dirTxt} ${cur}${lc.price.toFixed(2)} · 委托 #${lc.orderId}</h3>
+      <h3 class="${tone}">${dirTxt} ${cur}${lc.price.toFixed(dec)} · 委托 #${lc.orderId}</h3>
       <p>初始 <b>${fmtQty(lc.initQty, calendar)}</b> ${unit} · 成交 <b>${fmtQty(lc.filledQty, calendar)}</b> · 撤单 <b>${fmtQty(lc.canceledQty, calendar)}</b> · 剩余 <b>${fmtQty(lc.remainingQty, calendar)}</b>${traj.length ? ` · 入队排前 <b>${fmtQty(initAhead, calendar)}</b> ${unit} · 最高达 <b>${dirTxt[0]}${minRank}</b>` : ''}</p>
       <div class="lc-actions">
         <button type="button" class="primary-btn" data-trace-span="${lc.startUs}:${lc.endUs}" data-trace-oid="${lc.orderId}">在主图高亮轨迹 & 展开排队副轨 ↗</button>

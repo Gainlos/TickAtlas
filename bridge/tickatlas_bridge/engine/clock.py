@@ -62,6 +62,18 @@ class MarketCalendar:
     def is_cme(self) -> bool:
         return self.id.startswith("CME_")
 
+    @property
+    def is_ashare(self) -> bool:
+        return self.id == "CN_ASHARE" or self.id.startswith("CN_ASHARE_")
+
+    @property
+    def price_decimals(self) -> int:
+        if self.price_scale >= 10_000:
+            return 4
+        if self.price_scale >= 1_000:
+            return 3
+        return 2
+
     def to_dict(self) -> dict[str, object]:
         return {
             "id": self.id,
@@ -79,6 +91,7 @@ class MarketCalendar:
             "qtyUnit": self.qty_unit,
             "tickSizeCents": self.tick_size_cents,
             "priceScale": self.price_scale,
+            "priceDecimals": self.price_decimals,
             "lotSize": self.lot_size,
             "defaultMakerFeeBps": self.default_maker_fee_bps,
             "defaultTakerFeeBps": self.default_taker_fee_bps,
@@ -134,33 +147,88 @@ CALENDARS: dict[str, MarketCalendar] = {
     ),
 }
 
-_CRYPTO_CAL_RE = re.compile(r"^CRYPTO_UTC_(\d{2})_(\d{2})(?:_([A-Z0-9]+))?$")
-_CME_CAL_RE = re.compile(r"^CME_EST_(\d{2})(\d{2})_(\d{2})(\d{2})(?:_T(\d+))?$")
+_CRYPTO_CAL_RE = re.compile(r"^CRYPTO_UTC_(\d{2})_(\d{2})(?:_([A-Z0-9]+))?(?:_P(\d+))?$")
+_CME_CAL_RE = re.compile(r"^CME_EST_(\d{2})(\d{2})_(\d{2})(\d{2})(?:_T(\d+))?(?:_P(\d+))?$")
+_ASHARE_CAL_RE = re.compile(r"^CN_ASHARE(?:_(ETF))?(?:_P(\d+))?$")
 
 
-def make_crypto_calendar_id(start_hour: int, end_hour: int, base_asset: str = "BTC") -> str:
+def is_a_share_etf(symbol: str) -> bool:
+    """Detect China A-share ETF / LOF / fund codes (0.001 yuan tick, 0 stamp duty)."""
+    s = symbol.strip().upper().split(".")[0]
+    return len(s) == 6 and s.startswith(("51", "56", "58", "15", "16", "50"))
+
+
+def make_ashare_calendar_id(price_scale: int = 100, is_etf: bool = False) -> str:
+    ps = max(100, int(price_scale))
+    if not is_etf and ps == 100:
+        return "CN_ASHARE"
+    parts = ["CN_ASHARE"]
+    if is_etf:
+        parts.append("ETF")
+    if ps != 100:
+        parts.append(f"P{ps}")
+    return "_".join(parts)
+
+
+def make_crypto_calendar_id(start_hour: int, end_hour: int, base_asset: str = "BTC", price_scale: int = 100) -> str:
     h0 = max(0, min(23, int(start_hour)))
     h1 = max(h0 + 1, min(24, int(end_hour)))
     unit = re.sub(r"[^A-Z0-9]", "", base_asset.upper()) or "BTC"
-    return f"CRYPTO_UTC_{h0:02d}_{h1:02d}_{unit}"
+    ps = max(100, int(price_scale))
+    return f"CRYPTO_UTC_{h0:02d}_{h1:02d}_{unit}" + (f"_P{ps}" if ps != 100 else "")
 
 
-def make_cme_calendar_id(start_min: int, end_min: int, tick_size_cents: int = 25) -> str:
+def make_cme_calendar_id(
+    start_min: int,
+    end_min: int,
+    tick_size_cents: int = 25,
+    price_scale: int = 100,
+) -> str:
     m0 = max(0, min(23 * 60 + 59, int(start_min)))
     m1 = max(m0 + 15, min(24 * 60, int(end_min)))
     ts = max(1, int(tick_size_cents))
-    return f"CME_EST_{m0 // 60:02d}{m0 % 60:02d}_{m1 // 60:02d}{m1 % 60:02d}_T{ts}"
+    ps = max(100, int(price_scale))
+    return f"CME_EST_{m0 // 60:02d}{m0 % 60:02d}_{m1 // 60:02d}{m1 % 60:02d}_T{ts}" + (f"_P{ps}" if ps != 100 else "")
 
 
 def get_calendar(calendar_id: str | None) -> MarketCalendar:
     cid = calendar_id or "CN_ASHARE"
     if cid in CALENDARS:
         return CALENDARS[cid]
+    m_cn = _ASHARE_CAL_RE.match(cid)
+    if m_cn:
+        is_etf = bool(m_cn.group(1))
+        ps = max(100, int(m_cn.group(2) or ("1000" if is_etf else "100")))
+        cal = MarketCalendar(
+            id=cid,
+            currency="¥",
+            tz="CST",
+            continuous_start_s=CONTINUOUS_START_S,
+            close_auction_start_s=CLOSE_AUCTION_START_S,
+            trading_end_s=TRADING_END_S,
+            day_buffer_end_s=DAY_BUFFER_END_S,
+            lunch_fold_s=MORNING_END_S,
+            morning_wall_offset_s=9 * 3600 + 15 * 60,
+            afternoon_wall_offset_s=13 * 3600 - MORNING_END_S,
+            has_price_limits=True,
+            qty_scale=1,
+            qty_unit="股",
+            tick_size_cents=1,
+            price_scale=ps,
+            lot_size=100,
+            default_maker_fee_bps=0.5 if is_etf else 1.5,
+            default_taker_fee_bps=0.5 if is_etf else 1.5,
+            default_stamp_duty_bps=0.0 if is_etf else 5.0,
+            default_sim_qty=100,
+        )
+        CALENDARS[cid] = cal
+        return cal
     m_cme = _CME_CAL_RE.match(cid)
     if m_cme:
         m0 = int(m_cme.group(1)) * 60 + int(m_cme.group(2))
         m1 = int(m_cme.group(3)) * 60 + int(m_cme.group(4))
         ts = max(1, int(m_cme.group(5) or "25"))
+        ps = max(100, int(m_cme.group(6) or "100"))
         dur_s = max(60, (m1 - m0) * 60)
         cal = MarketCalendar(
             id=cid,
@@ -177,7 +245,7 @@ def get_calendar(calendar_id: str | None) -> MarketCalendar:
             qty_scale=1,
             qty_unit="手",
             tick_size_cents=ts,
-            price_scale=100,
+            price_scale=ps,
             lot_size=1,
             default_maker_fee_bps=0.05,
             default_taker_fee_bps=0.05,
@@ -191,6 +259,7 @@ def get_calendar(calendar_id: str | None) -> MarketCalendar:
         h0 = int(m.group(1))
         h1 = max(h0 + 1, min(24, int(m.group(2))))
         unit = m.group(3) or "BTC"
+        ps = max(100, int(m.group(4) or "100"))
         dur_s = (h1 - h0) * 3600
         cal = MarketCalendar(
             id=cid,
@@ -206,7 +275,8 @@ def get_calendar(calendar_id: str | None) -> MarketCalendar:
             has_price_limits=False,
             qty_scale=100_000,
             qty_unit=unit,
-            price_scale=100,
+            tick_size_cents=1,
+            price_scale=ps,
             lot_size=1,
             default_maker_fee_bps=1.0,
             default_taker_fee_bps=2.5,
@@ -326,9 +396,9 @@ def parse_a_share_time(raw: object) -> int | None:
 
 
 def parse_market_time(raw: object, calendar: str = "CN_ASHARE") -> int | None:
-    """Parse market timestamp into session_us for CN_ASHARE, US_NASDAQ, or CRYPTO_UTC slices."""
+    """Parse market timestamp into session_us for CN_ASHARE*, US_NASDAQ, CME_*, or CRYPTO_UTC slices."""
     cal = get_calendar(calendar)
-    if cal.id == "CN_ASHARE":
+    if cal.is_ashare:
         return parse_a_share_time(raw)
     if raw is None:
         return None

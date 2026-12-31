@@ -31,6 +31,7 @@ from .clock import (
     SECOND,
     format_session_us,
     get_calendar,
+    is_a_share_etf,
 )
 from .rust_backend import is_rust_available, reconstruct_book_l3_rust, replay_batch_rust
 
@@ -40,9 +41,12 @@ L3_STRIDE = 4096
 BIG_QTY_DEFAULT = 10_000
 
 
-def infer_a_share_limit_pct(symbol: str) -> float:
-    """Infer standard A-share daily price limit ratio from stock code prefix."""
-    s = symbol.strip().upper().split(".")[0]
+def infer_a_share_limit_pct(symbol: str, is_st: bool = False) -> float:
+    """Infer standard A-share daily price limit ratio from stock code / ST status."""
+    raw = symbol.strip().upper()
+    if is_st or "ST" in raw:
+        return 0.05
+    s = raw.split(".")[0]
     if s.startswith(("688", "689", "300", "301")):
         return 0.20
     if s.startswith(("8", "4", "92")):
@@ -50,19 +54,48 @@ def infer_a_share_limit_pct(symbol: str) -> float:
     return 0.10
 
 
-def infer_a_share_cage_mode(symbol: str, exchange: str) -> tuple[int, int]:
-    """Return (price_cage_bps, cage_mode):
-    - SZSE ChiNext (300/301): (200, 1) -> ±2% holding buffer (暂存队列)
-    - SSE STAR (688/689):     (200, 2) -> ±2% exchange immediate rejection (废单)
-    - Others:                 (0, 0)
+def infer_a_share_cage_mode(
+    symbol: str,
+    exchange: str,
+    dataset_date: str = "",
+) -> tuple[int, int, int]:
+    """Return (price_cage_bps, cage_mode, cage_min_ticks) honoring China A-share historical rule timeline:
+    - Post-2023-04-10 (Comprehensive Registration Reform):
+        * SZSE ChiNext (300/301) & SZSE Mainboard (00xxxx): (200, 1, 10) -> ±2% or 10 ticks park buffer
+        * SSE STAR (688/689) & SSE Mainboard (60xxxx):      (200, 2, 10) -> ±2% or 10 ticks immediate reject
+        * ETFs / Funds:                                     (0, 0, 0)
+    - 2020-08-24 to 2023-04-09:
+        * SZSE ChiNext (300/301): (200, 1, 0) -> ±2% park buffer (no 10-tick floor yet)
+        * SSE STAR (688/689):     (200, 2, 0) -> ±2% immediate reject
+        * Mainboard:              (0, 0, 0)
+    - Pre-2020-08-24:
+        * SSE STAR (688/689):     (200, 2, 0)
+        * Others:                 (0, 0, 0)
     """
+    if is_a_share_etf(symbol):
+        return 0, 0, 0
     s = symbol.strip().upper().split(".")[0]
     ex = exchange.strip().upper()
+    dt = "".join(ch for ch in (dataset_date or "") if ch.isdigit())[:8]
+
+    if dt and dt < "20230410":
+        if s.startswith(("688", "689")) or (ex == "SSE" and s.startswith("68")):
+            return 200, 2, 0
+        if s.startswith(("300", "301")) and (not dt or dt >= "20200824"):
+            return 200, 1, 0
+        return 0, 0, 0
+
+    # Post-2023-04-10 (or unspecified modern date)
     if s.startswith(("300", "301")):
-        return 200, 1
+        return 200, 1, 10
     if s.startswith(("688", "689")) or (ex == "SSE" and s.startswith("68")):
-        return 200, 2
-    return 0, 0
+        return 200, 2, 10
+    if dt >= "20230410":
+        if s.startswith(("000", "001", "002", "003")) or ex == "SZSE":
+            return 200, 1, 10
+        if s.startswith(("600", "601", "603", "605")) or ex == "SSE":
+            return 200, 2, 10
+    return 0, 0, 0
 
 
 @dataclass
@@ -85,7 +118,7 @@ class Pyramid1s:
 
 @dataclass
 class Primitives1s:
-    """1-second aligned Level-1 microstructure feature columns (length = 15,305)."""
+    """1-second aligned Level-1 microstructure feature columns (length = day_buffer_end_s)."""
 
     n_bars: int
     ts_us: np.ndarray
@@ -97,8 +130,10 @@ class Primitives1s:
     m4_close: np.ndarray
     mid: np.ndarray
     micro_price: np.ndarray
+    weighted_mid: np.ndarray
     spread: np.ndarray
     vwap: np.ndarray
+    bar_vwap: np.ndarray
     twap: np.ndarray
     bid1_px: np.ndarray
     ask1_px: np.ndarray
@@ -112,18 +147,28 @@ class Primitives1s:
     sell_vol: np.ndarray
     auction_vol: np.ndarray
     total_vol: np.ndarray
+    big_buy_vol: np.ndarray
+    big_sell_vol: np.ndarray
     cvd: np.ndarray
     add_bid_vol: np.ndarray
     add_ask_vol: np.ndarray
     cancel_bid_vol: np.ndarray
     cancel_ask_vol: np.ndarray
     cancel_vol: np.ndarray
+    cancel_to_add_ratio: np.ndarray
     ofi_1: np.ndarray
     ofi_5: np.ndarray
     depth_imb_1: np.ndarray
     depth_imb_5: np.ndarray
     depth_imb_10: np.ndarray
+    book_slope: np.ndarray
     absorb_ratio: np.ndarray
+    realized_vol: np.ndarray
+    trade_count: np.ndarray
+    buy_trade_count: np.ndarray
+    sell_trade_count: np.ndarray
+    add_count: np.ndarray
+    cancel_count: np.ndarray
     far_cancel_ask: np.ndarray
     far_cancel_bid: np.ndarray
     seal_cancel_bid: np.ndarray
@@ -138,11 +183,13 @@ class Primitives1s:
     def from_prefixed(cls, store: Any, prefix: str) -> Primitives1s:
         fields = [
             "ts_us", "is_continuous", "has_trade", "m4_open", "m4_high", "m4_low", "m4_close",
-            "mid", "micro_price", "spread", "vwap", "twap", "bid1_px", "ask1_px",
-            "bid1_qty", "ask1_qty", "bid5_qty", "ask5_qty", "bid10_qty", "ask10_qty",
-            "buy_vol", "sell_vol", "auction_vol", "total_vol", "cvd",
-            "add_bid_vol", "add_ask_vol", "cancel_bid_vol", "cancel_ask_vol", "cancel_vol",
-            "ofi_1", "ofi_5", "depth_imb_1", "depth_imb_5", "depth_imb_10", "absorb_ratio",
+            "mid", "micro_price", "weighted_mid", "spread", "vwap", "bar_vwap", "twap",
+            "bid1_px", "ask1_px", "bid1_qty", "ask1_qty", "bid5_qty", "ask5_qty", "bid10_qty", "ask10_qty",
+            "buy_vol", "sell_vol", "auction_vol", "total_vol", "big_buy_vol", "big_sell_vol", "cvd",
+            "add_bid_vol", "add_ask_vol", "cancel_bid_vol", "cancel_ask_vol", "cancel_vol", "cancel_to_add_ratio",
+            "ofi_1", "ofi_5", "depth_imb_1", "depth_imb_5", "depth_imb_10", "book_slope",
+            "absorb_ratio", "realized_vol", "trade_count", "buy_trade_count", "sell_trade_count",
+            "add_count", "cancel_count",
             "far_cancel_ask", "far_cancel_bid", "seal_cancel_bid", "seal_cancel_ask",
             "event_count", "event_end_idx",
         ]
@@ -150,59 +197,28 @@ class Primitives1s:
         return cls(n_bars=len(kw["ts_us"]), **kw)
 
     def as_dict(self) -> dict[str, np.ndarray]:
-        return {
-            "ts_us": self.ts_us,
-            "mid": self.mid,
-            "micro_price": self.micro_price,
-            "spread": self.spread,
-            "vwap": self.vwap,
-            "twap": self.twap,
-            "m4_open": self.m4_open,
-            "m4_high": self.m4_high,
-            "m4_low": self.m4_low,
-            "m4_close": self.m4_close,
-            "bid1_px": self.bid1_px,
-            "ask1_px": self.ask1_px,
-            "bid1_qty": self.bid1_qty,
-            "ask1_qty": self.ask1_qty,
-            "bid5_qty": self.bid5_qty,
-            "ask5_qty": self.ask5_qty,
-            "bid10_qty": self.bid10_qty,
-            "ask10_qty": self.ask10_qty,
-            "buy_vol": self.buy_vol,
-            "sell_vol": self.sell_vol,
-            "total_vol": self.total_vol,
-            "cvd": self.cvd,
-            "add_bid_vol": self.add_bid_vol,
-            "add_ask_vol": self.add_ask_vol,
-            "cancel_bid_vol": self.cancel_bid_vol,
-            "cancel_ask_vol": self.cancel_ask_vol,
-            "cancel_vol": self.cancel_vol,
-            "ofi_1": self.ofi_1,
-            "ofi_5": self.ofi_5,
-            "depth_imb_1": self.depth_imb_1,
-            "depth_imb_5": self.depth_imb_5,
-            "depth_imb_10": self.depth_imb_10,
-            "absorb_ratio": self.absorb_ratio,
-            "far_cancel_ask": self.far_cancel_ask,
-            "far_cancel_bid": self.far_cancel_bid,
-            "seal_cancel_bid": self.seal_cancel_bid,
-            "seal_cancel_ask": self.seal_cancel_ask,
-            "event_count": self.event_count.astype(np.float64),
+        out = {
+            k: v
+            for k, v in self.__dict__.items()
+            if isinstance(v, np.ndarray) and k not in ("is_continuous", "has_trade", "auction_vol", "event_count", "event_end_idx")
         }
+        out["event_count"] = self.event_count.astype(np.float64)
+        return out
 
 
 @dataclass
 class Primitives100ms:
-    """100ms sub-second aligned microstructure columns (length = 153,050) for high-frequency Alpha."""
+    """100ms sub-second aligned microstructure columns for high-frequency Alpha."""
 
     n_bars: int
     ts_us: np.ndarray
     is_continuous: np.ndarray
     mid: np.ndarray
     micro_price: np.ndarray
+    weighted_mid: np.ndarray
     spread: np.ndarray
     vwap: np.ndarray
+    bar_vwap: np.ndarray
     twap: np.ndarray
     bid1_px: np.ndarray
     ask1_px: np.ndarray
@@ -215,18 +231,28 @@ class Primitives100ms:
     buy_vol: np.ndarray
     sell_vol: np.ndarray
     total_vol: np.ndarray
+    big_buy_vol: np.ndarray
+    big_sell_vol: np.ndarray
     cvd: np.ndarray
     add_bid_vol: np.ndarray
     add_ask_vol: np.ndarray
     cancel_bid_vol: np.ndarray
     cancel_ask_vol: np.ndarray
     cancel_vol: np.ndarray
+    cancel_to_add_ratio: np.ndarray
     ofi_1: np.ndarray
     ofi_5: np.ndarray
     depth_imb_1: np.ndarray
     depth_imb_5: np.ndarray
     depth_imb_10: np.ndarray
+    book_slope: np.ndarray
     absorb_ratio: np.ndarray
+    realized_vol: np.ndarray
+    trade_count: np.ndarray
+    buy_trade_count: np.ndarray
+    sell_trade_count: np.ndarray
+    add_count: np.ndarray
+    cancel_count: np.ndarray
     far_cancel_ask: np.ndarray
     far_cancel_bid: np.ndarray
     seal_cancel_bid: np.ndarray
@@ -239,11 +265,13 @@ class Primitives100ms:
     @classmethod
     def from_prefixed(cls, store: Any, prefix: str) -> Primitives100ms:
         fields = [
-            "ts_us", "is_continuous", "mid", "micro_price", "spread", "vwap", "twap",
+            "ts_us", "is_continuous", "mid", "micro_price", "weighted_mid", "spread", "vwap", "bar_vwap", "twap",
             "bid1_px", "ask1_px", "bid1_qty", "ask1_qty", "bid5_qty", "ask5_qty", "bid10_qty", "ask10_qty",
-            "buy_vol", "sell_vol", "total_vol", "cvd",
-            "add_bid_vol", "add_ask_vol", "cancel_bid_vol", "cancel_ask_vol", "cancel_vol",
-            "ofi_1", "ofi_5", "depth_imb_1", "depth_imb_5", "depth_imb_10", "absorb_ratio",
+            "buy_vol", "sell_vol", "total_vol", "big_buy_vol", "big_sell_vol", "cvd",
+            "add_bid_vol", "add_ask_vol", "cancel_bid_vol", "cancel_ask_vol", "cancel_vol", "cancel_to_add_ratio",
+            "ofi_1", "ofi_5", "depth_imb_1", "depth_imb_5", "depth_imb_10", "book_slope",
+            "absorb_ratio", "realized_vol", "trade_count", "buy_trade_count", "sell_trade_count",
+            "add_count", "cancel_count",
             "far_cancel_ask", "far_cancel_bid", "seal_cancel_bid", "seal_cancel_ask", "event_end_idx",
         ]
         kw = {f: store[f"{prefix}{f}"] for f in fields}
@@ -291,6 +319,8 @@ class MarketTape:
     mid_tick: np.ndarray
     best_bid_tick: np.ndarray
     best_ask_tick: np.ndarray
+    best_bid_qty: np.ndarray
+    best_ask_qty: np.ndarray
     twap_area: np.ndarray
     twap_covered: np.ndarray
     l2_checkpoints: list[np.ndarray]
@@ -352,6 +382,10 @@ class MarketTape:
         mask = (self.order_id == oid) | (self.buy_id == oid) | (self.sell_id == oid)
         return [int(x) for x in np.nonzero(mask)[0]]
 
+    @property
+    def price_scale(self) -> float:
+        return float(max(1, int(get_calendar(self.calendar).price_scale)))
+
     def twap_at(self, t_us: int) -> float:
         i = self.before(t_us)
         if i < 0:
@@ -361,7 +395,7 @@ class MarketTape:
         cov = self.twap_covered[i] + elapsed
         if cov <= 0:
             return float("nan")
-        return float((self.twap_area[i] + mid * elapsed) / cov) / 100.0
+        return float((self.twap_area[i] + mid * elapsed) / cov) / self.price_scale
 
     def vwap_at(self, idx_exclusive: int) -> float:
         if idx_exclusive <= 0:
@@ -369,7 +403,7 @@ class MarketTape:
         vol = int(self.traded_cum[idx_exclusive])
         if vol <= 0:
             return float("nan")
-        return float(self.vwap_pv_cum[idx_exclusive] / vol) / 100.0
+        return float(self.vwap_pv_cum[idx_exclusive] / vol) / self.price_scale
 
     def book_l2_at(self, event_idx: int, depth: int = DEPTH) -> dict[str, list[list[int]]]:
         if event_idx < 0 or self.n == 0:
@@ -487,6 +521,7 @@ class MarketTape:
         depth: int = DEPTH,
         max_bricks_per_level: int = 16,
     ) -> dict[str, Any]:
+        ps = self.price_scale
         if is_rust_available() and self.n > 0:
             bids, asks = reconstruct_book_l3_rust(
                 self, event_idx, prev_event_idx=prev_event_idx, depth=depth, max_bricks=max_bricks_per_level
@@ -505,8 +540,8 @@ class MarketTape:
                 "asks": asks,
                 "bidTotal": sum(r["qty"] for r in bids),
                 "askTotal": sum(r["qty"] for r in asks),
-                "spread": (spread_ticks / 100.0) if spread_ticks is not None else None,
-                "mid": ((best_ask + best_bid) / 200.0) if (best_ask > 0 and best_bid > 0) else None,
+                "spread": (spread_ticks / ps) if spread_ticks is not None else None,
+                "mid": ((best_ask + best_bid) / (2.0 * ps)) if (best_ask > 0 and best_bid > 0) else None,
                 "farCancelAsk": float(self.primitives.far_cancel_ask[sec]),
                 "farCancelBid": float(self.primitives.far_cancel_bid[sec]),
                 "sealCancelBid": float(self.primitives.seal_cancel_bid[sec]),
@@ -589,7 +624,7 @@ class MarketTape:
                 rows.append({
                     "level": rank,
                     "tick": tk,
-                    "price": tk / 100.0,
+                    "price": tk / ps,
                     "qty": tot,
                     "prevQty": prev_q,
                     "delta": tot - prev_q,
@@ -615,8 +650,8 @@ class MarketTape:
             "asks": asks,
             "bidTotal": sum(r["qty"] for r in bids),
             "askTotal": sum(r["qty"] for r in asks),
-            "spread": (spread_ticks / 100.0) if spread_ticks is not None else None,
-            "mid": ((best_ask + best_bid) / 200.0) if (best_ask > 0 and best_bid > 0) else None,
+            "spread": (spread_ticks / ps) if spread_ticks is not None else None,
+            "mid": ((best_ask + best_bid) / (2.0 * ps)) if (best_ask > 0 and best_bid > 0) else None,
             "farCancelAsk": float(self.primitives.far_cancel_ask[sec]),
             "farCancelBid": float(self.primitives.far_cancel_bid[sec]),
             "sealCancelBid": float(self.primitives.seal_cancel_bid[sec]),
@@ -669,7 +704,7 @@ class MarketTape:
                 "kind": kd,
                 "kindLabel": ("新增", "成交", "撤单")[kd],
                 "side": ord_side,
-                "price": int(self.tick[idx]) / 100.0,
+                "price": int(self.tick[idx]) / self.price_scale,
                 "qty": q,
                 "left": running_left,
                 "levelQty": level_tot,
@@ -714,6 +749,14 @@ class MarketTape:
         sample_every = max(1, span_ev // 350)
         last_rank = traj[-1]["rank"]
         last_qa = queue_ahead
+
+        cr = self.cage_releases
+        cr_ptr = 0
+        cr_len = 0
+        if cr is not None and len(cr[0]) > 0:
+            cr_ev, cr_oid, cr_sd, cr_tk, cr_qy, cr_sq = cr
+            cr_len = len(cr_ev)
+            cr_ptr = int(np.searchsorted(cr_ev, first_idx + 1, side="left"))
 
         for j in range(first_idx + 1, end_scan + 1):
             kd = int(self.kind[j])
@@ -761,6 +804,22 @@ class MarketTape:
                         if ent[2] <= 0:
                             del active[a_oid]
 
+            # Synchronize price-cage releases so rank & queue-ahead never drift on ChiNext/Mainboard
+            while cr_ptr < cr_len and int(cr_ev[cr_ptr]) == j:
+                c_q = int(cr_qy[cr_ptr])
+                c_tk = int(cr_tk[cr_ptr])
+                c_sd = int(cr_sd[cr_ptr])
+                c_sq = int(cr_sq[cr_ptr])
+                c_oid = int(cr_oid[cr_ptr])
+                if c_q > 0 and c_tk > 0:
+                    active[c_oid] = [c_sd, c_tk, c_q, c_sq]
+                    if c_sd == ord_side:
+                        side_totals[c_tk] = side_totals.get(c_tk, 0) + c_q
+                        if c_tk == ord_tick and c_sq < enter_seq:
+                            queue_ahead += c_q
+                        touched = True
+                cr_ptr += 1
+
             if touched:
                 rk = _calc_rank()
                 if rk != last_rank or queue_ahead != last_qa or j == end_scan or (j - first_idx) % sample_every == 0:
@@ -771,7 +830,7 @@ class MarketTape:
         return {
             "orderId": int(oid),
             "side": ord_side,
-            "price": ord_tick / 100.0,
+            "price": ord_tick / self.price_scale,
             "tick": ord_tick,
             "initQty": init_qty,
             "filledQty": filled_qty,
@@ -867,7 +926,7 @@ class MarketTape:
 
         return {
             "tick": tick,
-            "price": tick / 100.0,
+            "price": tick / self.price_scale,
             "startUs": start_us,
             "endUs": end_us,
             "isLossless": is_lossless,
@@ -880,6 +939,7 @@ def build_market_tape(
     stream: RawMergedStream,
     big_qty: int | None = None,
     prev_close_yuan: float | None = None,
+    is_st: bool = False,
 ) -> MarketTape:
     """Build verified MarketTape using Native Rust L3 Core (5M+ events/s)."""
     if not is_rust_available():
@@ -889,6 +949,7 @@ def build_market_tape(
         )
 
     cal = get_calendar(stream.calendar)
+    px_scale = float(max(1, int(cal.price_scale)))
     ns = cal.day_buffer_end_s
     n100 = ns * 10
     if big_qty is not None:
@@ -903,15 +964,17 @@ def build_market_tape(
         eff_big_qty = BIG_QTY_DEFAULT
 
     if cal.has_price_limits:
-        limit_pct = infer_a_share_limit_pct(stream.symbol)
+        limit_pct = infer_a_share_limit_pct(stream.symbol, is_st=is_st)
         limit_pct_bps = int(round(limit_pct * 10_000))
         if prev_close_yuan and prev_close_yuan > 0:
-            lu_tk = int(round(prev_close_yuan * (1.0 + limit_pct) * 100))
-            ld_tk = int(round(prev_close_yuan * (1.0 - limit_pct) * 100))
+            lu_tk = int(round(prev_close_yuan * (1.0 + limit_pct) * px_scale))
+            ld_tk = int(round(prev_close_yuan * (1.0 - limit_pct) * px_scale))
         else:
             lu_tk = 0
             ld_tk = 0
-        price_cage_bps, cage_mode = infer_a_share_cage_mode(stream.symbol, stream.exchange)
+        price_cage_bps, cage_mode, cage_min_ticks = infer_a_share_cage_mode(
+            stream.symbol, stream.exchange, dataset_date=stream.capabilities.dataset_date
+        )
     else:
         limit_pct = 0.0
         limit_pct_bps = 0
@@ -919,6 +982,7 @@ def build_market_tape(
         ld_tk = -1
         price_cage_bps = 0
         cage_mode = 0
+        cage_min_ticks = 0
 
     out = replay_batch_rust(
         stream.ts_us,
@@ -936,6 +1000,7 @@ def build_market_tape(
         limit_pct_bps=limit_pct_bps,
         price_cage_bps=price_cage_bps,
         cage_mode=cage_mode,
+        cage_min_ticks=cage_min_ticks,
         calendar=cal.id,
     )
 
@@ -1010,6 +1075,9 @@ def build_market_tape(
     if cal.has_price_limits and lu_tk == 0 and meta.open_tick > 0:
         lu_tk = int(round(meta.open_tick * (1.0 + limit_pct)))
         ld_tk = int(round(meta.open_tick * (1.0 - limit_pct)))
+        audit.warnings.append(
+            f"未提供前收盘价 prev_close，涨跌停价暂按开盘首笔成交价推算（±{int(round(limit_pct * 100))}%）；若大幅高/低开，请导入时填入昨收价以保证封单撤单精度"
+        )
     elif not cal.has_price_limits:
         lu_tk = 0
         ld_tk = 0
@@ -1020,12 +1088,13 @@ def build_market_tape(
     duck_con.unregister("primitives_1s_view")
 
     stats = {
-        "open": meta.open_tick / 100.0,
-        "close": meta.close_tick / 100.0,
-        "high": meta.high_tick / 100.0,
-        "low": meta.low_tick / 100.0,
-        "limitUp": lu_tk / 100.0,
-        "limitDown": ld_tk / 100.0,
+        "open": meta.open_tick / px_scale,
+        "close": meta.close_tick / px_scale,
+        "high": meta.high_tick / px_scale,
+        "low": meta.low_tick / px_scale,
+        "prevClose": round(float(prev_close_yuan), cal.price_decimals) if (prev_close_yuan and prev_close_yuan > 0) else 0.0,
+        "limitUp": lu_tk / px_scale,
+        "limitDown": ld_tk / px_scale,
         "limitPct": int(round(limit_pct * 100)),
         "totalVol": int(meta.total_vol),
         "buyVol": int(meta.buy_vol),
@@ -1036,12 +1105,15 @@ def build_market_tape(
         "bigAdds": len(dyn["big_adds"]),
         "bigCancels": len(dyn["big_cancels"]),
         "farCancels": len(dyn["far_cancels"]),
+        "bigQty": int(eff_big_qty),
         "maxLogQty": float(np.log1p(max(10_000, int(meta.max_peak_qty)))),
         "engineBackend": "rust-l3-core",
         "calendar": cal.id,
         "currency": cal.currency,
         "qtyScale": cal.qty_scale,
         "qtyUnit": cal.qty_unit,
+        "priceScale": cal.price_scale,
+        "priceDecimals": cal.price_decimals,
     }
 
     return MarketTape(
@@ -1070,6 +1142,8 @@ def build_market_tape(
         mid_tick=ev["mid_tick"],
         best_bid_tick=ev["best_bid_tick"],
         best_ask_tick=ev["best_ask_tick"],
+        best_bid_qty=ev["best_bid_qty"],
+        best_ask_qty=ev["best_ask_qty"],
         twap_area=ev["twap_area"],
         twap_covered=ev["twap_covered"],
         l2_checkpoints=l2_cps,

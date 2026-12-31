@@ -1,14 +1,17 @@
 """Strictly causal multi-grid feature matrix builder for Alpha runtime: 1s, 100ms, 500ms, event_bar, volume_bar.
 
-Quant Rigor Guarantees (v0.8):
+Quant Rigor Guarantees (v0.9):
   - Zero look-ahead bias: `event_bar` and `volume_bar` NEVER use full-day `n` or `traded_cum[n]`
-    to pick bar step sizes, and map any auxiliary 100ms primitives strictly via closed bars
-    `p100.ts_us[k] <= ts` (`k = ts // 100_000 - 1`).
+    to pick bar step sizes, and reconstruct exact bar-end Top-1/5/10 depth, OFI-1/5, weighted_mid,
+    book_slope, bar_vwap, realized_vol, and flow counts in a single O(N) native Rust pass
+    (`ta_build_event_bars`) — zero 100ms lag between BBO prices and depth.
+  - Physical asset units: when `calendar.qty_scale > 1` (e.g. Binance BTCUSDT `qty_scale = 100_000`),
+    quantity/volume/OFI feature columns exposed to Alpha formulas are normalized into true physical
+    units (e.g. BTC), while keeping dimensionless ratios (`absorb_ratio`, `book_slope`, `cancel_to_add_ratio`,
+    `depth_imb_*`) exact.
   - Atomic timestamp boundaries: `event_bar` / `volume_bar` always close at the end of an
     exchange atomic timestamp matching group so transient SZSE aggressive-add crossings never
     produce inverted `bid1_px >= ask1_px` bar closes.
-  - Consistent feature definitions: 100ms & 500ms use native Rust multi-level `ofi_5`, `vwap`,
-    `twap`, `add_bid/ask_vol`, `depth_imb_10`, and symmetric `absorb_ratio` (no silent column aliasing).
   - Segment isolation: every grid emits `segment_ids` separating open auction, morning continuous,
     afternoon continuous (across CN lunch break), and close auction.
 """
@@ -19,11 +22,38 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..adapters.schema import ASK, BID, KIND_ADD, KIND_CANCEL, KIND_FILL
 from ..engine.clock import SECOND, get_calendar
 from ..engine.orderbook import MarketTape
+from ..engine.rust_backend import build_event_bars_rust
 
 VALID_GRIDS = ("1s", "100ms", "500ms", "event_bar", "volume_bar")
+
+_QTY_COLS = frozenset({
+    "bid1_qty", "ask1_qty", "bid5_qty", "ask5_qty", "bid10_qty", "ask10_qty",
+    "buy_vol", "sell_vol", "total_vol", "big_buy_vol", "big_sell_vol", "cvd",
+    "add_bid_vol", "add_ask_vol", "cancel_bid_vol", "cancel_ask_vol", "cancel_vol",
+    "ofi_1", "ofi_5",
+    "far_cancel_ask", "far_cancel_bid", "seal_cancel_bid", "seal_cancel_ask",
+})
+
+
+def _finalize_grid_cols(cols: dict[str, np.ndarray], qty_scale: int) -> dict[str, np.ndarray]:
+    """Attach `rel_spread_bps` and normalize physical quantity columns by `qty_scale`."""
+    out = dict(cols)
+    mid = out.get("mid")
+    sp = out.get("spread")
+    if mid is not None and sp is not None:
+        valid_ms = np.isfinite(mid) & np.isfinite(sp) & (mid > 0.0)
+        safe_mid = np.where(valid_ms, mid, 1.0)
+        safe_sp = np.where(valid_ms, sp, 0.0)
+        out["rel_spread_bps"] = np.where(valid_ms, (safe_sp / safe_mid) * 10_000.0, np.nan)
+    qs = max(1, int(qty_scale))
+    if qs > 1:
+        inv = 1.0 / float(qs)
+        for k in _QTY_COLS:
+            if k in out:
+                out[k] = np.asarray(out[k], dtype=np.float64) * inv
+    return out
 
 
 @dataclass
@@ -48,10 +78,6 @@ def compute_segment_ids(ts_us: np.ndarray, calendar: str) -> np.ndarray:
 
     seg = np.zeros(len(ts_us), dtype=np.int8)
     if lunch_fold > 0:
-        # 0: pre-open/open auction (<= cont_start)
-        # 1: morning continuous (cont_start < ts <= lunch_fold)
-        # 2: afternoon continuous (lunch_fold < ts <= close_start)
-        # 3: close auction (> close_start)
         seg[(ts_us > cont_start) & (ts_us <= lunch_fold)] = 1
         seg[(ts_us > lunch_fold) & (ts_us <= close_start)] = 2
         seg[ts_us > close_start] = 3
@@ -63,45 +89,6 @@ def compute_segment_ids(ts_us: np.ndarray, calendar: str) -> np.ndarray:
             seg[ts_us <= close_start] = 1
             seg[ts_us > close_start] = 2
     return seg
-
-
-def _compute_cks_ofi1(
-    b1p: np.ndarray,
-    b1q: np.ndarray,
-    a1p: np.ndarray,
-    a1q: np.ndarray,
-    segment_ids: np.ndarray,
-) -> np.ndarray:
-    """Exact Cont-Kukanov-Stoikov Level-1 OFI with segment boundary reset."""
-    m = len(b1p)
-    ofi = np.zeros(m, dtype=np.float64)
-    if m <= 1:
-        return ofi
-    pb_p = b1p[:-1]
-    cb_p = b1p[1:]
-    pb_q = b1q[:-1]
-    cb_q = b1q[1:]
-    pa_p = a1p[:-1]
-    ca_p = a1p[1:]
-    pa_q = a1q[:-1]
-    ca_q = a1q[1:]
-
-    same_seg = segment_ids[1:] == segment_ids[:-1]
-    b_ok = same_seg & (pb_p > 0) & (cb_p > 0)
-    a_ok = same_seg & (pa_p > 0) & (ca_p > 0)
-
-    eb = np.where(
-        b_ok,
-        np.where(cb_p > pb_p, cb_q, np.where(cb_p == pb_p, cb_q - pb_q, -pb_q)),
-        0.0,
-    )
-    ea = np.where(
-        a_ok,
-        np.where(ca_p < pa_p, ca_q, np.where(ca_p == pa_p, ca_q - pa_q, -pa_q)),
-        0.0,
-    )
-    ofi[1:] = eb - ea
-    return ofi
 
 
 def _snap_stops_to_atomic_ts(ts_all: np.ndarray, raw_stops: np.ndarray, n: int) -> np.ndarray:
@@ -155,6 +142,8 @@ def build_feature_grid(
 ) -> FeatureGrid:
     """Return a strictly causal feature column matrix on the requested time/event/volume grid."""
     g = grid if grid in VALID_GRIDS else "1s"
+    cal = get_calendar(tape.calendar)
+    px_scale = float(max(1, cal.price_scale))
 
     if g == "1s":
         p = tape.primitives
@@ -164,7 +153,7 @@ def build_feature_grid(
             ts_us=p.ts_us,
             is_continuous=p.is_continuous,
             segment_ids=compute_segment_ids(p.ts_us, tape.calendar),
-            cols=p.as_dict(),
+            cols=_finalize_grid_cols(p.as_dict(), cal.qty_scale),
             bar_sec_approx=1.0,
             calendar=tape.calendar,
         )
@@ -177,7 +166,7 @@ def build_feature_grid(
             ts_us=p.ts_us,
             is_continuous=p.is_continuous,
             segment_ids=compute_segment_ids(p.ts_us, tape.calendar),
-            cols=p.as_dict(),
+            cols=_finalize_grid_cols(p.as_dict(), cal.qty_scale),
             bar_sec_approx=0.1,
             calendar=tape.calendar,
         )
@@ -200,12 +189,27 @@ def build_feature_grid(
         a1q = last_of(p.ask1_qty)
         bv = sum_of(p.buy_vol)
         sv = sum_of(p.sell_vol)
+        tv = sum_of(p.total_vol)
+        ab = sum_of(p.add_bid_vol)
+        aa = sum_of(p.add_ask_vol)
+        ct = sum_of(p.cancel_vol)
+        mid = last_of(p.mid)
+        # Volume-weighted bar_vwap across 5x100ms sub-bars
+        bvwap_sub = np.nan_to_num(p.bar_vwap[:n_use], nan=0.0).reshape(m, k)
+        tv_sub = p.total_vol[:n_use].reshape(m, k)
+        pv_500 = np.sum(bvwap_sub * tv_sub, axis=1)
+        bar_vwap = np.where((tv > 0.0) & (pv_500 > 0.0), pv_500 / np.maximum(1e-12, tv), mid)
+        rv_sub = np.nan_to_num(p.realized_vol[:n_use], nan=0.0).reshape(m, k)
+        rvol = np.sqrt(np.sum(rv_sub * rv_sub, axis=1))
+
         cols = {
             "ts_us": ts,
-            "mid": last_of(p.mid),
+            "mid": mid,
             "micro_price": last_of(p.micro_price),
+            "weighted_mid": last_of(p.weighted_mid),
             "spread": last_of(p.spread),
             "vwap": last_of(p.vwap),
+            "bar_vwap": bar_vwap,
             "twap": last_of(p.twap),
             "bid1_px": last_of(p.bid1_px),
             "ask1_px": last_of(p.ask1_px),
@@ -217,19 +221,29 @@ def build_feature_grid(
             "ask10_qty": last_of(p.ask10_qty),
             "buy_vol": bv,
             "sell_vol": sv,
-            "total_vol": sum_of(p.total_vol),
+            "total_vol": tv,
+            "big_buy_vol": sum_of(p.big_buy_vol),
+            "big_sell_vol": sum_of(p.big_sell_vol),
             "cvd": last_of(p.cvd),
-            "add_bid_vol": sum_of(p.add_bid_vol),
-            "add_ask_vol": sum_of(p.add_ask_vol),
+            "add_bid_vol": ab,
+            "add_ask_vol": aa,
             "cancel_bid_vol": sum_of(p.cancel_bid_vol),
             "cancel_ask_vol": sum_of(p.cancel_ask_vol),
-            "cancel_vol": sum_of(p.cancel_vol),
+            "cancel_vol": ct,
+            "cancel_to_add_ratio": ct / (ab + aa + 1.0),
             "ofi_1": sum_of(p.ofi_1),
             "ofi_5": sum_of(p.ofi_5),
             "depth_imb_1": last_of(p.depth_imb_1),
             "depth_imb_5": last_of(p.depth_imb_5),
             "depth_imb_10": last_of(p.depth_imb_10),
+            "book_slope": last_of(p.book_slope),
             "absorb_ratio": np.where(bv > 0, bv / (a1q + 1.0), 0.0) - np.where(sv > 0, sv / (b1q + 1.0), 0.0),
+            "realized_vol": rvol,
+            "trade_count": sum_of(p.trade_count),
+            "buy_trade_count": sum_of(p.buy_trade_count),
+            "sell_trade_count": sum_of(p.sell_trade_count),
+            "add_count": sum_of(p.add_count),
+            "cancel_count": sum_of(p.cancel_count),
             "far_cancel_ask": sum_of(p.far_cancel_ask),
             "far_cancel_bid": sum_of(p.far_cancel_bid),
             "seal_cancel_bid": sum_of(p.seal_cancel_bid),
@@ -241,7 +255,7 @@ def build_feature_grid(
             ts_us=ts,
             is_continuous=cont,
             segment_ids=compute_segment_ids(ts, tape.calendar),
-            cols=cols,
+            cols=_finalize_grid_cols(cols, cal.qty_scale),
             bar_sec_approx=0.5,
             calendar=tape.calendar,
         )
@@ -278,105 +292,31 @@ def build_feature_grid(
     m = len(stops)
     end_ev = np.clip(stops - 1, 0, n - 1)
     ts = ts_slice[end_ev].astype(np.int64)
-    cal = get_calendar(tape.calendar)
     cont = (ts >= cal.continuous_start_s * SECOND) & (ts < cal.close_auction_start_s * SECOND)
     seg_ids = compute_segment_ids(ts, tape.calendar)
 
-    # STRICTLY CAUSAL 100ms mapping: k = (ts // 100_000) - 1 guarantees p100.ts_us[k] <= ts (0 us lookahead!)
-    p100 = tape.primitives_100ms
-    has_closed_100 = ts >= 100_000
-    b100 = np.clip((ts // 100_000) - 1, 0, p100.n_bars - 1)
-    b100_prev = np.empty_like(b100)
-    b100_prev[0] = -1
-    if m > 1:
-        b100_prev[1:] = np.where(has_closed_100[:-1], b100[:-1], -1)
-
-    # Exact flow sums via prefix sums on raw events [0..n)
-    kind_s = tape.kind[:n]
-    side_s = tape.side[:n]
-    agg_s = tape.aggressor[:n]
-    qty_s = tape.qty[:n]
-    far_s = tape.is_far_cancel[:n]
-
-    is_add = kind_s == KIND_ADD
-    is_fill = kind_s == KIND_FILL
-    is_can = kind_s == KIND_CANCEL
-    ab_ev = np.where(is_add & (side_s == BID), qty_s, 0).astype(np.float64)
-    aa_ev = np.where(is_add & (side_s == ASK), qty_s, 0).astype(np.float64)
-    buy_ev = np.where(is_fill & (agg_s == BID), qty_s, 0).astype(np.float64)
-    sell_ev = np.where(is_fill & (agg_s == ASK), qty_s, 0).astype(np.float64)
-    cb_ev = np.where(is_can & (side_s == BID), qty_s, 0).astype(np.float64)
-    ca_ev = np.where(is_can & (side_s == ASK), qty_s, 0).astype(np.float64)
-    fa_ev = np.where((far_s == 1) & (side_s == ASK), qty_s, 0).astype(np.float64)
-    fb_ev = np.where((far_s == 1) & (side_s == BID), qty_s, 0).astype(np.float64)
-
-    def range_sum(arr: np.ndarray) -> np.ndarray:
-        cs = np.concatenate(([0.0], np.cumsum(arr)))
-        return cs[stops] - cs[starts]
-
-    ab = range_sum(ab_ev)
-    aa = range_sum(aa_ev)
-    bv = range_sum(buy_ev)
-    sv = range_sum(sell_ev)
-    cb = range_sum(cb_ev)
-    ca = range_sum(ca_ev)
-    fa = range_sum(fa_ev)
-    fb = range_sum(fb_ev)
-
-    # Exact event-end BBO (atomic transaction close -> zero inversion in continuous trading!)
-    b1_tk = tape.best_bid_tick[end_ev]
-    a1_tk = tape.best_ask_tick[end_ev]
-    b1p = np.where(b1_tk > 0, b1_tk / 100.0, np.where(has_closed_100, p100.bid1_px[b100], 0.0))
-    a1p = np.where(a1_tk > 0, a1_tk / 100.0, np.where(has_closed_100, p100.ask1_px[b100], 0.0))
-    valid_book = (b1p > 0) & (a1p > 0) & (a1p > b1p)
-    mid = np.where(
-        tape.mid_tick[end_ev] > 0,
-        tape.mid_tick[end_ev] / 100.0,
-        np.where(valid_book, (b1p + a1p) * 0.5, np.where(has_closed_100, p100.mid[b100], np.nan)),
+    # Single O(N) native Rust pass: exact bar-end depth, exact bar-to-bar OFI-1/5, weighted_mid,
+    # book_slope, bar_vwap, m4_high/low, realized_vol, big_buy/sell_vol, flow counts (0 lag!)
+    big_q = int(
+        tape.stats.get(
+            "bigQty",
+            cal.qty_scale if cal.is_crypto else (40 if cal.is_cme else (1_000 if cal.id == "US_NASDAQ" else 2_000)),
+        )
     )
-    sp = np.where(valid_book, a1p - b1p, np.nan)
+    eb = build_event_bars_rust(tape, stops, seg_ids, n, big_fill_qty=big_q)
 
-    # Depth columns come strictly from last closed 100ms bar (zero lookahead)
-    b1q = np.where(has_closed_100, p100.bid1_qty[b100], 0.0)
-    a1q = np.where(has_closed_100, p100.ask1_qty[b100], 0.0)
-    b5q = np.where(has_closed_100, p100.bid5_qty[b100], 0.0)
-    a5q = np.where(has_closed_100, p100.ask5_qty[b100], 0.0)
-    b10q = np.where(has_closed_100, p100.bid10_qty[b100], 0.0)
-    a10q = np.where(has_closed_100, p100.ask10_qty[b100], 0.0)
-
-    # Causal microprice computed from current exact BBO + last closed top-of-book depth
-    t1q = b1q + a1q
-    micro_px = np.where(
-        valid_book & (t1q > 0),
-        (b1p * a1q + a1p * b1q) / np.maximum(1.0, t1q),
+    mid = eb["mid"]
+    tw_cov = tape.twap_covered[end_ev]
+    twap = np.where(tw_cov > 0, (tape.twap_area[end_ev] / np.maximum(1.0, tw_cov)) / px_scale, mid)
+    vwap = np.where(
+        tr_cum_slice[stops] > 0,
+        (tape.vwap_pv_cum[stops] / np.maximum(1, tr_cum_slice[stops])) / px_scale,
         mid,
     )
-
-    # Exact causal TWAP at end_ev
-    tw_cov = tape.twap_covered[end_ev]
-    twap = np.where(tw_cov > 0, (tape.twap_area[end_ev] / np.maximum(1.0, tw_cov)) / 100.0, mid)
-
-    # Causal multi-level OFI-5 summed strictly over closed 100ms intervals (b100_prev, b100]
-    ofi5_cs = np.concatenate(([0.0], np.cumsum(p100.ofi_5)))
-    hi_c = np.where(has_closed_100, b100 + 1, 0)
-    lo_c = np.where(b100_prev >= 0, b100_prev + 1, 0)
-    lo_c = np.minimum(lo_c, hi_c)
-    ofi5_bar = ofi5_cs[hi_c] - ofi5_cs[lo_c]
-    # Zero out multi-level OFI across segment boundaries
-    if m > 1:
-        ofi5_bar[1:] = np.where(seg_ids[1:] == seg_ids[:-1], ofi5_bar[1:], 0.0)
-
-    # Exact CKS Level-1 OFI on bar-close BBO + closed depth
-    ofi1_bar = _compute_cks_ofi1(b1p, b1q, a1p, a1q, seg_ids)
-
     cvd = tape.cvd_cum[stops].astype(np.float64)
     tot_v_bar = (tr_cum_slice[stops] - tr_cum_slice[starts]).astype(np.float64)
+    cancel_vol = eb["cancel_bid_vol"] + eb["cancel_ask_vol"]
 
-    # Seal cancels over closed 100ms intervals
-    sb_cs = np.concatenate(([0.0], np.cumsum(p100.seal_cancel_bid)))
-    sa_cs = np.concatenate(([0.0], np.cumsum(p100.seal_cancel_ask)))
-
-    # Approximate avg seconds per bar during continuous session
     cont_ts = ts[cont]
     avg_sec = float(np.median(np.diff(cont_ts)) / SECOND) if len(cont_ts) > 2 else 1.0
     avg_sec = max(0.05, avg_sec)
@@ -384,37 +324,51 @@ def build_feature_grid(
     cols = {
         "ts_us": ts,
         "mid": mid,
-        "micro_price": micro_px,
-        "spread": sp,
-        "vwap": np.where(tr_cum_slice[stops] > 0, (tape.vwap_pv_cum[stops] / np.maximum(1, tr_cum_slice[stops])) / 100.0, mid),
+        "micro_price": eb["micro_price"],
+        "weighted_mid": eb["weighted_mid"],
+        "spread": eb["spread"],
+        "vwap": vwap,
+        "bar_vwap": eb["bar_vwap"],
         "twap": twap,
-        "bid1_px": b1p,
-        "ask1_px": a1p,
-        "bid1_qty": b1q,
-        "ask1_qty": a1q,
-        "bid5_qty": b5q,
-        "ask5_qty": a5q,
-        "bid10_qty": b10q,
-        "ask10_qty": a10q,
-        "buy_vol": bv,
-        "sell_vol": sv,
+        "m4_high": eb["m4_high"],
+        "m4_low": eb["m4_low"],
+        "bid1_px": eb["bid1_px"],
+        "ask1_px": eb["ask1_px"],
+        "bid1_qty": eb["bid1_qty"],
+        "ask1_qty": eb["ask1_qty"],
+        "bid5_qty": eb["bid5_qty"],
+        "ask5_qty": eb["ask5_qty"],
+        "bid10_qty": eb["bid10_qty"],
+        "ask10_qty": eb["ask10_qty"],
+        "buy_vol": eb["buy_vol"],
+        "sell_vol": eb["sell_vol"],
         "total_vol": tot_v_bar,
+        "big_buy_vol": eb["big_buy_vol"],
+        "big_sell_vol": eb["big_sell_vol"],
         "cvd": cvd,
-        "add_bid_vol": ab,
-        "add_ask_vol": aa,
-        "cancel_bid_vol": cb,
-        "cancel_ask_vol": ca,
-        "cancel_vol": cb + ca,
-        "ofi_1": ofi1_bar,
-        "ofi_5": ofi5_bar,
-        "depth_imb_1": np.where(b1q + a1q > 0, (b1q - a1q) / np.maximum(1.0, b1q + a1q), 0.0),
-        "depth_imb_5": np.where(b5q + a5q > 0, (b5q - a5q) / np.maximum(1.0, b5q + a5q), 0.0),
-        "depth_imb_10": np.where(b10q + a10q > 0, (b10q - a10q) / np.maximum(1.0, b10q + a10q), 0.0),
-        "absorb_ratio": np.where(bv > 0, bv / (a1q + 1.0), 0.0) - np.where(sv > 0, sv / (b1q + 1.0), 0.0),
-        "far_cancel_ask": fa,
-        "far_cancel_bid": fb,
-        "seal_cancel_bid": sb_cs[hi_c] - sb_cs[lo_c],
-        "seal_cancel_ask": sa_cs[hi_c] - sa_cs[lo_c],
+        "add_bid_vol": eb["add_bid_vol"],
+        "add_ask_vol": eb["add_ask_vol"],
+        "cancel_bid_vol": eb["cancel_bid_vol"],
+        "cancel_ask_vol": eb["cancel_ask_vol"],
+        "cancel_vol": cancel_vol,
+        "cancel_to_add_ratio": eb["cancel_to_add_ratio"],
+        "ofi_1": eb["ofi_1"],
+        "ofi_5": eb["ofi_5"],
+        "depth_imb_1": eb["depth_imb_1"],
+        "depth_imb_5": eb["depth_imb_5"],
+        "depth_imb_10": eb["depth_imb_10"],
+        "book_slope": eb["book_slope"],
+        "absorb_ratio": eb["absorb_ratio"],
+        "realized_vol": eb["realized_vol"],
+        "trade_count": eb["trade_count"],
+        "buy_trade_count": eb["buy_trade_count"],
+        "sell_trade_count": eb["sell_trade_count"],
+        "add_count": eb["add_count"],
+        "cancel_count": eb["cancel_count"],
+        "far_cancel_ask": eb["far_cancel_ask"],
+        "far_cancel_bid": eb["far_cancel_bid"],
+        "seal_cancel_bid": eb["seal_cancel_bid"],
+        "seal_cancel_ask": eb["seal_cancel_ask"],
     }
     return FeatureGrid(
         grid=g,
@@ -422,7 +376,7 @@ def build_feature_grid(
         ts_us=ts,
         is_continuous=cont,
         segment_ids=seg_ids,
-        cols=cols,
+        cols=_finalize_grid_cols(cols, cal.qty_scale),
         bar_sec_approx=avg_sec,
         calendar=tape.calendar,
         end_event_idxs=stops,

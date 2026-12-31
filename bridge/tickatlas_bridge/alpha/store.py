@@ -25,6 +25,8 @@ from ..engine.clock import SECOND, format_session_us, get_calendar, parse_market
 from ..engine.orderbook import MarketTape, build_market_tape
 from .batch import run_batch_alpha
 from .diagnostics import compare_factors_ab, compute_sensitivity_2d, diagnose_factor
+from .grids import VALID_GRIDS, build_feature_grid
+from .panel import list_cached_sessions, run_offline_panel
 from .runtime import ALPHA_TEMPLATES, evaluate_alpha_formula, export_factor_module
 
 
@@ -94,9 +96,11 @@ class ResearchSession:
         }
 
     def summary(self) -> dict[str, Any]:
+        cal = get_calendar(self.tape.calendar)
         prim = self.tape.primitives
         step = max(1, prim.n_bars // 640)
-        ov_px = [round(float(prim.m4_close[i]), 3) for i in range(0, prim.n_bars, step)]
+        dec = cal.price_decimals
+        ov_px = [round(float(prim.m4_close[i]), dec) for i in range(0, prim.n_bars, step)]
         ov_vol = [float(np.sum(prim.total_vol[i : i + step])) for i in range(0, prim.n_bars, step)]
         ov_far = [
             float(np.sum(prim.far_cancel_ask[i : i + step] + prim.far_cancel_bid[i : i + step]))
@@ -107,7 +111,7 @@ class ResearchSession:
             "label": self.label,
             "symbol": self.tape.symbol,
             "exchange": self.tape.exchange,
-            "calendar": get_calendar(self.tape.calendar).to_dict(),
+            "calendar": cal.to_dict(),
             "loadMs": round(self.load_ms, 1),
             "fromCache": self.from_cache,
             "stats": self.tape.stats,
@@ -306,6 +310,7 @@ class SessionStore:
         end_min: int | None = None,
         dataset_date: str | None = None,
         tick_size_cents: int | None = None,
+        target_price_scale: int | None = None,
         label: str | None = None,
         use_cache: bool = True,
     ) -> ResearchSession:
@@ -313,12 +318,13 @@ class SessionStore:
         fp = compute_fingerprint(
             [mbo_path],
             {
-                "adapter": "cme_mbo_l3_v2",
+                "adapter": "cme_mbo_l3_v3",
                 "symbol": symbol,
                 "s_min": start_min,
                 "e_min": end_min,
                 "date": dataset_date,
                 "tick": tick_size_cents,
+                "target_price_scale": target_price_scale,
             },
         )
         tape: MarketTape | None = load_tape_cache(self.cache_dir, fp) if use_cache else None
@@ -331,6 +337,7 @@ class SessionStore:
                 end_min=end_min,
                 dataset_date=dataset_date,
                 tick_size_cents=tick_size_cents,
+                target_price_scale=target_price_scale,
             )
             tape = build_market_tape(stream)
             if use_cache:
@@ -416,6 +423,7 @@ class SessionStore:
         start_hour: int = 0,
         end_hour: int = 4,
         market: str = "spot",
+        target_price_scale: int | None = None,
         label: str | None = None,
         use_cache: bool = True,
     ) -> ResearchSession:
@@ -424,12 +432,13 @@ class SessionStore:
         fp = compute_fingerprint(
             fp_paths,
             {
-                "adapter": "binance_tardis_l2",
+                "adapter": "binance_tardis_l2_v2",
                 "symbol": symbol,
                 "date": dataset_date,
                 "h0": int(start_hour),
                 "h1": int(end_hour),
                 "market": market,
+                "target_price_scale": target_price_scale,
             },
         )
         tape: MarketTape | None = load_tape_cache(self.cache_dir, fp) if use_cache else None
@@ -443,6 +452,7 @@ class SessionStore:
                 start_hour=start_hour,
                 end_hour=end_hour,
                 market=market,
+                target_price_scale=target_price_scale,
             )
             tape = build_market_tape(stream)
             if use_cache:
@@ -527,6 +537,10 @@ class SessionStore:
         order_col_map: dict[str, str] | None = None,
         trade_col_map: dict[str, str] | None = None,
         price_scale: str | float = "auto",
+        target_price_scale: int | None = None,
+        prev_close_yuan: float | None = None,
+        dataset_date: str | None = None,
+        is_st: bool = False,
         label: str | None = None,
         regimes: dict[str, str] | None = None,
         use_cache: bool = True,
@@ -534,7 +548,18 @@ class SessionStore:
         t0 = time.perf_counter()
         fp = compute_fingerprint(
             [order_csv, trade_csv],
-            {"adapter": "dual_csv_v2", "exchange": exchange, "symbol": symbol, "omap": order_col_map, "tmap": trade_col_map, "scale": price_scale},
+            {
+                "adapter": "dual_csv_v3",
+                "exchange": exchange,
+                "symbol": symbol,
+                "omap": order_col_map,
+                "tmap": trade_col_map,
+                "scale": price_scale,
+                "target_price_scale": target_price_scale,
+                "prev_close": prev_close_yuan,
+                "date": dataset_date,
+                "is_st": is_st,
+            },
         )
         tape: MarketTape | None = load_tape_cache(self.cache_dir, fp) if use_cache else None
         from_cache = tape is not None
@@ -547,8 +572,10 @@ class SessionStore:
                 order_col_map=order_col_map,
                 trade_col_map=trade_col_map,
                 price_scale=price_scale,
+                target_price_scale=target_price_scale,
+                dataset_date=dataset_date,
             )
-            tape = build_market_tape(stream)
+            tape = build_market_tape(stream, prev_close_yuan=prev_close_yuan, is_st=is_st)
             if use_cache:
                 try:
                     save_tape_cache(tape, self.cache_dir, fp)
@@ -572,11 +599,20 @@ class SessionStore:
         snapshot_csv: str,
         symbol: str | None = None,
         price_scale: str | float = "auto",
+        target_price_scale: int | None = None,
+        prev_close_yuan: float | None = None,
+        dataset_date: str | None = None,
         label: str | None = None,
     ) -> ResearchSession:
         t0 = time.perf_counter()
-        stream = load_mbp_snapshot_csv(snapshot_csv, symbol=symbol, price_scale=price_scale)
-        tape = build_market_tape(stream)
+        stream = load_mbp_snapshot_csv(
+            snapshot_csv,
+            symbol=symbol,
+            price_scale=price_scale,
+            target_price_scale=target_price_scale,
+            dataset_date=dataset_date,
+        )
+        tape = build_market_tape(stream, prev_close_yuan=prev_close_yuan)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         sid = uuid.uuid4().hex[:10]
         sess = ResearchSession(
@@ -588,10 +624,23 @@ class SessionStore:
         self._register_session(sess)
         return sess
 
-    def load_single_mbo(self, csv_path: str, symbol: str | None = None, label: str | None = None) -> ResearchSession:
+    def load_single_mbo(
+        self,
+        csv_path: str,
+        symbol: str | None = None,
+        target_price_scale: int | None = None,
+        prev_close_yuan: float | None = None,
+        dataset_date: str | None = None,
+        label: str | None = None,
+    ) -> ResearchSession:
         t0 = time.perf_counter()
-        stream = load_single_mbo_csv(csv_path, symbol=symbol)
-        tape = build_market_tape(stream)
+        stream = load_single_mbo_csv(
+            csv_path,
+            symbol=symbol,
+            target_price_scale=target_price_scale,
+            dataset_date=dataset_date,
+        )
+        tape = build_market_tape(stream, prev_close_yuan=prev_close_yuan)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         sid = uuid.uuid4().hex[:10]
         sess = ResearchSession(
@@ -616,16 +665,21 @@ class SessionStore:
         direction: int = 1,
         focus_horizon: int = 30,
         latency_ms: int = 0,
-        fee_bps: float = 1.5,
-        stamp_duty_bps: float = 5.0,
+        fee_bps: float | None = None,
+        stamp_duty_bps: float | None = None,
         maker_fee_bps: float | None = None,
         taker_fee_bps: float | None = None,
         max_wait_ms: int = 10_000,
         cancel_latency_ms: int = 20,
         chase_on_timeout: bool = False,
+        exit_mode: str = "taker_sweep",
+        exit_max_wait_ms: int = 5_000,
+        warmup_exclude_s: int = 0,
+        benchmark_session_id: str | None = None,
         sim_qty: int | None = None,
     ) -> FactorRecord:
         sess = self.get(session_id)
+        bm_tape = self.get(benchmark_session_id).tape if benchmark_session_id else None
         res = evaluate_alpha_formula(
             sess.tape,
             code=code,
@@ -654,6 +708,10 @@ class SessionStore:
             max_wait_ms=max_wait_ms,
             cancel_latency_ms=cancel_latency_ms,
             chase_on_timeout=chase_on_timeout,
+            exit_mode=exit_mode,
+            exit_max_wait_ms=exit_max_wait_ms,
+            warmup_exclude_s=warmup_exclude_s,
+            benchmark_tape=bm_tape,
             sim_qty=sim_qty,
         )
         rec = FactorRecord(
@@ -687,19 +745,29 @@ class SessionStore:
         values: list[float] | np.ndarray,
         signals: list[int] | np.ndarray | None = None,
         factor_id: str | None = None,
+        grid: str = "1s",
         render: str = "subchart",
         threshold: float = 2.0,
         signal_mode: str = "symmetric",
+        signal_mode_ext: str = "impulse",
+        max_staleness_ms: int | None = None,
         direction: int = 1,
         provenance: str = "python_sdk",
         focus_horizon: int = 30,
         latency_ms: int = 0,
+        exit_mode: str = "taker_sweep",
+        warmup_exclude_s: int = 0,
+        benchmark_session_id: str | None = None,
     ) -> FactorRecord:
-        """Align external QR timestamps to 1s bars via strictly causal DuckDB ASOF JOIN."""
+        """Align external QR timestamps to 1s/100ms/500ms bars via strictly causal, lunch-isolated & staleness-bounded ASOF."""
         sess = self.get(session_id)
         cal = get_calendar(sess.tape.calendar)
-        prim = sess.tape.primitives
-        n_bars = prim.n_bars
+        eff_grid = grid if grid in ("1s", "100ms", "500ms") else "1s"
+        fg = build_feature_grid(sess.tape, grid=eff_grid)
+        bar_ts = fg.ts_us
+        cont_mask = fg.is_continuous
+        n_bars = fg.n_bars
+        lunch_u = cal.lunch_fold_s * SECOND
 
         ts_list: list[int] = []
         val_list: list[float] = []
@@ -722,32 +790,46 @@ class SessionStore:
         if not ts_list:
             raise ValueError(f"外部因子中没有处于当前市场交易时段 ({cal.id}) 的有效时间戳")
 
-        import pyarrow as pa
+        order = np.argsort(np.asarray(ts_list, dtype=np.int64), kind="mergesort")
+        ext_ts = np.asarray(ts_list, dtype=np.int64)[order]
+        ext_val = np.asarray(val_list, dtype=np.float64)[order]
+        ext_sig = np.clip(np.asarray(sig_list, dtype=np.int8)[order], -1, 1)
 
-        ext_tbl = pa.table({
-            "ts_us": pa.array(ts_list, type=pa.int64()),
-            "val": pa.array(val_list, type=pa.float64()),
-            "sig": pa.array(sig_list, type=pa.int8()),
-        })
-        con = sess.tape.duck
-        assert con is not None
-        con.register("_ext_factor", ext_tbl)
-        try:
-            joined = con.execute(
-                """
-                SELECT p.ts_us, e.val, COALESCE(e.sig, 0) AS sig
-                FROM primitives_1s p
-                ASOF LEFT JOIN (SELECT * FROM _ext_factor ORDER BY ts_us) e
-                  ON p.ts_us >= e.ts_us
-                ORDER BY p.ts_us
-                """
-            ).fetchnumpy()
-        finally:
-            con.unregister("_ext_factor")
+        # Strictly causal ASOF lookup: latest ext_ts <= bar_ts
+        idx = np.searchsorted(ext_ts, bar_ts, side="right") - 1
+        valid = idx >= 0
+        safe_idx = np.clip(idx, 0, len(ext_ts) - 1)
+        matched_ts = ext_ts[safe_idx]
 
-        aligned_vals = np.asarray(joined["val"], dtype=np.float64)
+        # Enforce lunch-break boundary isolation (never carry morning external factor into afternoon!)
+        if lunch_u > 0:
+            valid = valid & (~((matched_ts <= lunch_u) & (bar_ts > lunch_u)))
+
+        # Enforce optional max staleness window (prevents infinite forward-fill across sparse triggers)
+        stale_us = int(max_staleness_ms) * 1000 if (max_staleness_ms is not None and int(max_staleness_ms) >= 0) else None
+        if stale_us is not None:
+            valid = valid & ((bar_ts - matched_ts) <= stale_us)
+
+        aligned_vals = np.where(valid, ext_val[safe_idx], np.nan).astype(np.float64)
+
         if has_sig:
-            aligned_sigs = np.clip(np.asarray(joined["sig"], dtype=np.int8), -1, 1)
+            if signal_mode_ext == "hold":
+                aligned_sigs = np.where(valid, ext_sig[safe_idx], 0).astype(np.int8)
+            else:
+                # Impulse mode (default): each external signal fires ONLY on the single bar containing/closing after ext_ts
+                aligned_sigs = np.zeros(n_bars, dtype=np.int8)
+                nz = np.nonzero(ext_sig != 0)[0]
+                if len(nz) > 0:
+                    bar_idx = np.searchsorted(bar_ts, ext_ts[nz], side="left")
+                    in_b = bar_idx < n_bars
+                    for src_k, b_k in zip(nz[in_b], bar_idx[in_b]):
+                        et = int(ext_ts[src_k])
+                        bt = int(bar_ts[b_k])
+                        if lunch_u > 0 and et <= lunch_u and bt > lunch_u:
+                            continue
+                        if stale_us is not None and (bt - et) > stale_us:
+                            continue
+                        aligned_sigs[int(b_k)] = int(ext_sig[src_k])
         else:
             aligned_sigs = np.zeros(n_bars, dtype=np.int8)
             finite = np.isfinite(aligned_vals)
@@ -758,13 +840,15 @@ class SessionStore:
             else:
                 aligned_sigs[finite & (aligned_vals >= threshold)] = dir_s
 
+        bm_tape = self.get(benchmark_session_id).tape if benchmark_session_id else None
         diag = diagnose_factor(
             sess.tape,
             aligned_vals,
             aligned_sigs,
-            ts_us=prim.ts_us,
-            is_continuous=prim.is_continuous,
-            grid="1s",
+            ts_us=bar_ts,
+            is_continuous=cont_mask,
+            grid=eff_grid,
+            bar_sec_approx=fg.bar_sec_approx,
             focus_horizon=focus_horizon,
             latency_ms=latency_ms,
             direction=direction,
@@ -772,27 +856,31 @@ class SessionStore:
             maker_fee_bps=cal.default_maker_fee_bps,
             taker_fee_bps=cal.default_taker_fee_bps,
             stamp_duty_bps=cal.default_stamp_duty_bps,
+            exit_mode=exit_mode,
+            warmup_exclude_s=warmup_exclude_s,
+            benchmark_tape=bm_tape,
             sim_qty=cal.default_sim_qty,
         )
         fid = factor_id or f"ext_{uuid.uuid4().hex[:6]}"
+        stale_note = f", max_staleness={max_staleness_ms}ms" if stale_us is not None else ""
         rec = FactorRecord(
             id=fid,
             name=name,
-            grid="1s",
+            grid=eff_grid,
             render=render if render in ("marker", "subchart") else "subchart",
             threshold=float(threshold),
             signal_mode=signal_mode,
             direction=direction,
             provenance=provenance,
-            ts_us=prim.ts_us,
-            is_continuous=prim.is_continuous,
-            bar_sec_approx=1.0,
+            ts_us=bar_ts,
+            is_continuous=cont_mask,
+            bar_sec_approx=fg.bar_sec_approx,
             values=aligned_vals,
             signals=aligned_sigs,
             causality={
                 "checked": True,
                 "passed": True,
-                "message": f"外部因子通过 DuckDB ASOF JOIN (ext.ts <= bar.ts) 严格因果对齐（原始 {len(ts_list)} 点）",
+                "message": f"外部因子严格因果对齐至 {eff_grid} 网格（午休隔离, signal={signal_mode_ext}{stale_note} · 原始 {len(ts_list)} 点）",
             },
             diagnostics=diag,
         )
@@ -808,9 +896,12 @@ class SessionStore:
         value_col: str | None = None,
         signal_col: str | None = None,
         name: str | None = None,
+        grid: str = "1s",
         render: str = "subchart",
         threshold: float = 2.0,
         signal_mode: str = "symmetric",
+        signal_mode_ext: str = "impulse",
+        max_staleness_ms: int | None = None,
         direction: int = 1,
     ) -> FactorRecord:
         p = Path(file_path).expanduser().resolve()
@@ -832,9 +923,12 @@ class SessionStore:
             timestamps=data[t_col],
             values=data[v_col],
             signals=data[s_col] if s_col else None,
+            grid=grid,
             render=render,
             threshold=threshold,
             signal_mode=signal_mode,
+            signal_mode_ext=signal_mode_ext,
+            max_staleness_ms=max_staleness_ms,
             direction=direction,
             provenance="sidecar_file",
         )
@@ -864,13 +958,16 @@ class SessionStore:
         direction: int = 1,
         focus_horizon: int = 30,
         latency_ms: int = 0,
-        fee_bps: float = 1.5,
-        stamp_duty_bps: float = 5.0,
+        fee_bps: float | None = None,
+        stamp_duty_bps: float | None = None,
         maker_fee_bps: float | None = None,
         taker_fee_bps: float | None = None,
         max_wait_ms: int = 10_000,
         cancel_latency_ms: int = 20,
         chase_on_timeout: bool = False,
+        exit_mode: str = "taker_sweep",
+        exit_max_wait_ms: int = 5_000,
+        warmup_exclude_s: int = 0,
         sim_qty: int | None = None,
     ) -> dict[str, Any]:
         sess = self.get(session_id)
@@ -890,6 +987,9 @@ class SessionStore:
             max_wait_ms=max_wait_ms,
             cancel_latency_ms=cancel_latency_ms,
             chase_on_timeout=chase_on_timeout,
+            exit_mode=exit_mode,
+            exit_max_wait_ms=exit_max_wait_ms,
+            warmup_exclude_s=warmup_exclude_s,
             sim_qty=sim_qty,
         )
 
@@ -920,6 +1020,19 @@ class SessionStore:
         direction: int = 1,
         focus_horizon: int = 30,
         latency_ms: int = 0,
+        fee_bps: float | None = None,
+        maker_fee_bps: float | None = None,
+        taker_fee_bps: float | None = None,
+        stamp_duty_bps: float | None = None,
+        max_wait_ms: int = 10_000,
+        cancel_latency_ms: int = 20,
+        chase_on_timeout: bool = False,
+        exit_mode: str = "taker_sweep",
+        exit_max_wait_ms: int = 5_000,
+        warmup_exclude_s: int = 0,
+        sim_qty: int | None = None,
+        oos_split_ratio: float | None = None,
+        oos_split_date: str | None = None,
     ) -> dict[str, Any]:
         sids = session_ids if session_ids else self.ensure_multiday_batch_sessions(4)
         return run_batch_alpha(
@@ -933,11 +1046,90 @@ class SessionStore:
             direction=direction,
             focus_horizon=focus_horizon,
             latency_ms=latency_ms,
+            fee_bps=fee_bps,
+            maker_fee_bps=maker_fee_bps,
+            taker_fee_bps=taker_fee_bps,
+            stamp_duty_bps=stamp_duty_bps,
+            max_wait_ms=max_wait_ms,
+            cancel_latency_ms=cancel_latency_ms,
+            chase_on_timeout=chase_on_timeout,
+            exit_mode=exit_mode,
+            exit_max_wait_ms=exit_max_wait_ms,
+            warmup_exclude_s=warmup_exclude_s,
+            sim_qty=sim_qty,
+            oos_split_ratio=oos_split_ratio,
+            oos_split_date=oos_split_date,
+        )
+
+    def list_cached_sessions(self) -> list[dict[str, Any]]:
+        return list_cached_sessions(self.cache_dir)
+
+    def offline_panel(
+        self,
+        code: str,
+        name: str = "离线缓存 Panel 批量 Alpha",
+        grid: str = "1s",
+        threshold: float = 2.0,
+        signal_mode: str = "upper",
+        direction: int = 1,
+        focus_horizon: int = 30,
+        latency_ms: int = 0,
+        symbols: list[str] | None = None,
+        exchange: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        fingerprints: list[str] | None = None,
+        limit: int | None = None,
+        fee_bps: float | None = None,
+        maker_fee_bps: float | None = None,
+        taker_fee_bps: float | None = None,
+        stamp_duty_bps: float | None = None,
+        max_wait_ms: int = 10_000,
+        cancel_latency_ms: int = 20,
+        chase_on_timeout: bool = False,
+        exit_mode: str = "taker_sweep",
+        exit_max_wait_ms: int = 5_000,
+        warmup_exclude_s: int = 0,
+        sim_qty: int | None = None,
+        oos_split_ratio: float | None = None,
+        oos_split_date: str | None = None,
+    ) -> dict[str, Any]:
+        return run_offline_panel(
+            self.cache_dir,
+            code=code,
+            name=name,
+            grid=grid,
+            threshold=threshold,
+            signal_mode=signal_mode,
+            direction=direction,
+            focus_horizon=focus_horizon,
+            latency_ms=latency_ms,
+            symbols=symbols,
+            exchange=exchange,
+            date_from=date_from,
+            date_to=date_to,
+            fingerprints=fingerprints,
+            limit=limit,
+            fee_bps=fee_bps,
+            maker_fee_bps=maker_fee_bps,
+            taker_fee_bps=taker_fee_bps,
+            stamp_duty_bps=stamp_duty_bps,
+            max_wait_ms=max_wait_ms,
+            cancel_latency_ms=cancel_latency_ms,
+            chase_on_timeout=chase_on_timeout,
+            exit_mode=exit_mode,
+            exit_max_wait_ms=exit_max_wait_ms,
+            warmup_exclude_s=warmup_exclude_s,
+            sim_qty=sim_qty,
+            oos_split_ratio=oos_split_ratio,
+            oos_split_date=oos_split_date,
         )
 
     def push_fills(self, session_id: str, fills: list[dict[str, Any]]) -> list[dict[str, Any]]:
         sess = self.get(session_id)
         cal = get_calendar(sess.tape.calendar)
+        px_scale = float(max(1, cal.price_scale))
+        dec = cal.price_decimals
         normalized: list[dict[str, Any]] = []
         for f in fills:
             raw_t = f.get("tsUs", f.get("time", f.get("ts")))
@@ -952,7 +1144,7 @@ class SessionStore:
             px = float(f.get("price", 0))
             qty = int(f.get("qty", 0))
             ev_i = max(0, sess.tape.before(t_us + 1))
-            mid_ref = float(sess.tape.mid_tick[min(ev_i, sess.tape.n - 1)]) / 100.0 if sess.tape.n else px
+            mid_ref = float(sess.tape.mid_tick[min(ev_i, sess.tape.n - 1)]) / px_scale if sess.tape.n else px
             slip_bps = ((px - mid_ref) / mid_ref * 10_000.0 * sd) if mid_ref > 0 else 0.0
             normalized.append({
                 "tsUs": t_us,
@@ -961,7 +1153,7 @@ class SessionStore:
                 "price": px,
                 "qty": qty,
                 "label": str(f.get("label", "")),
-                "midRef": round(mid_ref, 3),
+                "midRef": round(mid_ref, dec),
                 "slippageBps": round(slip_bps, 2),
             })
         sess.execution_fills = normalized

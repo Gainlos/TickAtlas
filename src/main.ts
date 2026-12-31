@@ -34,6 +34,8 @@ import {
   fmtQty,
   isCmeCal,
   isCryptoCal,
+  pxDecimals,
+  pxScaleOf,
   renderAlphaLab,
   renderAuditPanel,
   renderBatchLab,
@@ -113,6 +115,7 @@ const state: {
   templates: Record<string, AlphaTemplate>
   diagHorizon: number
   diagLatency: number
+  benchmarkSessionId: string
   caseTab: 'worstMisses' | 'bestHits' | 'extremes'
   compareOtherId: string
   compareResult: FactorComparePayload | null
@@ -144,6 +147,7 @@ const state: {
   templates: {},
   diagHorizon: 30,
   diagLatency: 0,
+  benchmarkSessionId: '',
   caseTab: 'worstMisses',
   compareOtherId: '',
   compareResult: null,
@@ -156,6 +160,8 @@ const state: {
     maxWaitMs: 10_000,
     cancelLatencyMs: 20,
     chaseOnTimeout: false,
+    exitMode: 'taker_sweep',
+    exitMaxWaitMs: 5_000,
     simQty: 100,
   },
   batchResult: null,
@@ -306,9 +312,32 @@ function updateLiveUI(data: LiveMonitorPayload) {
   $('liveNavDot').className = data.running ? 'live-dot on' : 'live-dot'
   $('liveStatusLabel').textContent = data.running ? `实时推流运行中 (${data.speed}×)` : '实时流已暂停'
   $('btnLiveToggle').textContent = data.running ? '暂停实时监控流' : '启动实时监控流'
+  const attBtn = $('btnLiveAttachAlpha')
+  attBtn.textContent = data.attachedAlpha ? `已挂载 Alpha: ${data.attachedAlpha.name} (点击卸载)` : '挂载当前 Alpha'
   $<HTMLSelectElement>('liveSpeedSelect').value = String(data.speed)
   renderLiveMonitor(data, $('liveCardsGrid'), $('liveAlertsFeed'))
 }
+
+$('btnLiveAttachAlpha').addEventListener('click', async () => {
+  try {
+    if (state.liveData?.attachedAlpha) {
+      await client.liveDetachAlpha()
+      toast('已从实时告警总线卸载 Alpha 因子')
+    } else {
+      const code = $<HTMLTextAreaElement>('alphaCode').value.trim()
+      if (!code) return toast('请先在研究工作台的 Alpha 编辑器中输入公式')
+      const name = $<HTMLInputElement>('alphaName').value.trim() || 'Live Alpha'
+      const threshold = parseFloat($<HTMLInputElement>('alphaThreshold').value) || 2.0
+      const signalMode = $<HTMLSelectElement>('alphaSigMode').value as 'upper' | 'symmetric'
+      const direction = parseInt($<HTMLSelectElement>('alphaDirection').value, 10) || 1
+      await client.liveAttachAlpha({ name, code, threshold, signalMode, direction })
+      toast(`已将因果公式「${name}」挂载至盘中实时告警总线`)
+    }
+    updateLiveUI(await client.liveStatus())
+  } catch (err) {
+    toast(`实时 Alpha 挂载失败: ${(err as Error).message}`)
+  }
+})
 
 $('btnModeResearch').addEventListener('click', () => void switchAppMode('research'))
 $('btnModeLive').addEventListener('click', () => void switchAppMode('live'))
@@ -362,6 +391,21 @@ async function refreshSessionDropdown() {
         `<option value="${escapeHtml(s.sessionId)}" ${s.sessionId === state.summary?.sessionId ? 'selected' : ''}>${escapeHtml(s.label)} · ${fmtNum(s.events)}笔</option>`,
     )
     .join('')
+  const bmSel = $<HTMLSelectElement>('diagBenchmark')
+  const curSid = state.summary?.sessionId
+  const others = sessions.filter((s) => s.sessionId !== curSid)
+  bmSel.innerHTML =
+    '<option value="">基准中性: 关闭</option>' +
+    others
+      .map(
+        (s) =>
+          `<option value="${escapeHtml(s.sessionId)}" ${s.sessionId === state.benchmarkSessionId ? 'selected' : ''}>基准: ${escapeHtml(s.symbol)} (${escapeHtml(s.exchange)})</option>`,
+      )
+      .join('')
+  if (!others.some((s) => s.sessionId === state.benchmarkSessionId)) {
+    state.benchmarkSessionId = ''
+    bmSel.value = ''
+  }
 }
 
 function parseCmeSliceMins(cal: MarketCalendarInfo): [number, number] | null {
@@ -479,18 +523,19 @@ function renderSummaryHeader(s: SessionSummary) {
   const st = s.stats
   const cal = s.calendar ?? DEFAULT_CN_CALENDAR
   const cur = cal.currency
+  const dec = pxDecimals(cal)
   const chg = st.close - st.open
   const pct = st.open > 0 ? (chg / st.open) * 100 : 0
-  $('kpiClose').textContent = st.close > 0 ? `${cur}${st.close.toFixed(2)}` : '—'
+  $('kpiClose').textContent = st.close > 0 ? `${cur}${st.close.toFixed(dec)}` : '—'
   $('kpiClose').className = chg >= 0 ? 'bid' : 'ask'
-  $('kpiChange').textContent = st.open > 0 ? `${chg >= 0 ? '+' : ''}${chg.toFixed(2)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)` : '无成交'
+  $('kpiChange').textContent = st.open > 0 ? `${chg >= 0 ? '+' : ''}${chg.toFixed(dec)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)` : '无成交'
   $('kpiChange').className = chg >= 0 ? 'bid' : 'ask'
-  $('kpiOpen').textContent = st.open > 0 ? `${cur}${st.open.toFixed(2)}` : '—'
-  $('kpiHigh').textContent = st.high > 0 ? `${cur}${st.high.toFixed(2)}` : '—'
-  $('kpiLow').textContent = st.low > 0 ? `${cur}${st.low.toFixed(2)}` : '—'
+  $('kpiOpen').textContent = st.open > 0 ? `${cur}${st.open.toFixed(dec)}` : '—'
+  $('kpiHigh').textContent = st.high > 0 ? `${cur}${st.high.toFixed(dec)}` : '—'
+  $('kpiLow').textContent = st.low > 0 ? `${cur}${st.low.toFixed(dec)}` : '—'
   $('kpiLimits').textContent =
     cal.hasPriceLimits && st.limitUp && st.limitDown
-      ? `${cur}${st.limitUp.toFixed(2)} / ${cur}${st.limitDown.toFixed(2)}`
+      ? `${cur}${st.limitUp.toFixed(dec)} / ${cur}${st.limitDown.toFixed(dec)}`
       : cal.hasPriceLimits
         ? '—'
         : '无涨跌停'
@@ -608,7 +653,7 @@ async function refreshActivePriceStrip() {
     const strip = await client.getPriceStrip(s.sessionId, state.activeStripTick, startUs, endUs)
     state.activeStrip = strip
     $('priceStripPanel').hidden = false
-    $('priceStripTitle').textContent = `单价位差分带 · ${cal.currency}${strip.price.toFixed(2)} (${fmtNum(strip.totalEvents)} 笔事件)`
+    $('priceStripTitle').textContent = `单价位差分带 · ${cal.currency}${strip.price.toFixed(pxDecimals(cal))} (${fmtNum(strip.totalEvents)} 笔事件)`
     $('priceStripBadge').textContent = strip.isLossless ? '1:1 无损逐笔' : `高密聚合 (${strip.bars.length}柱)`
     $('priceStripBadge').className = strip.isLossless ? 'badge emerald' : 'badge amber'
     drawPriceDeltaStrip($<HTMLCanvasElement>('priceStripCanvas'), strip, cal)
@@ -716,11 +761,13 @@ function updateTrustAndRangeUI(f: FramePayload) {
   const cal = f.calendar ?? activeCal()
   const binTicks = f.heatmap.priceBinTicks ?? 1
   const nativeTick = cal.tickSizeCents ?? 1
+  const ps = pxScaleOf(cal)
+  const dec = pxDecimals(cal)
   const binTag =
     binTicks > 1
       ? isCmeCal(cal) && binTicks === nativeTick
-        ? ` · ${cal.currency}${(binTicks / 100).toFixed(2)}原生跳`
-        : ` · ${cal.currency}${(binTicks / 100).toFixed(2)}/格`
+        ? ` · ${cal.currency}${(binTicks / ps).toFixed(dec)}原生跳`
+        : ` · ${cal.currency}${(binTicks / ps).toFixed(dec)}/格`
       : ''
   if (f.trust.isLossless) {
     badge.textContent = `1:1 无损逐笔 · ${f.trust.timeStandard}${binTag}`
@@ -833,15 +880,18 @@ async function activateSession(summary: SessionSummary, keepRange = false) {
   state.activeStrip = null
   $('orderTrackPanel').hidden = true
   $('priceStripPanel').hidden = true
-  // Sync market-appropriate fee preset & DOM mode automatically
+  // Sync market-appropriate fee preset & DOM mode automatically (including A-share ETF 0-stamp preset)
   const feeSel = $<HTMLSelectElement>('execFeePreset')
+  const isEtf = cal.id.includes('_ETF') || (cal.hasPriceLimits && cal.defaultStampDutyBps === 0)
   const desiredFee = isCmeCal(cal)
     ? 'cme_futures'
     : isCryptoCal(cal)
       ? 'binance_spot'
       : cal.id === 'US_NASDAQ'
         ? 'us_nasdaq'
-        : 'ashare'
+        : isEtf
+          ? 'etf'
+          : 'ashare'
   feeSel.value = Array.from(feeSel.options).some((o) => o.value === desiredFee) ? desiredFee : 'us_nasdaq'
   state.domMode = summary.capabilities.hasOrderLifecycle ? 'l3' : 'l2'
   readExecConfigFromUI()
@@ -903,7 +953,7 @@ async function openOrderModal(oid: number) {
     $<HTMLDialogElement>('orderDialog').showModal()
     // Automatically populate synchronized Order Rank + Queue-Ahead track
     $('orderTrackPanel').hidden = false
-    $('orderTrackTitle').textContent = `委托 #${lc.orderId} (${lc.side > 0 ? '买' : '卖'} ${cal.currency}${lc.price.toFixed(2)}) · 档位阶梯 & 队前排队消耗`
+    $('orderTrackTitle').textContent = `委托 #${lc.orderId} (${lc.side > 0 ? '买' : '卖'} ${cal.currency}${lc.price.toFixed(pxDecimals(cal))}) · 档位阶梯 & 队前排队消耗`
     redrawMicroTracks()
     void fetchFrame(false)
   } catch (err) {
@@ -1031,6 +1081,8 @@ $('btnLoadPath').addEventListener('click', async () => {
   setLoading(true, 'DuckDB 向量化归并 + Rust L3 重建盘口…')
   try {
     const ex = $<HTMLSelectElement>('importExchange').value
+    const prevCloseRaw = parseFloat($<HTMLInputElement>('importPrevClose').value)
+    const targetScaleRaw = parseInt($<HTMLSelectElement>('importTargetScale').value, 10)
     const sum = await client.loadPaths({
       orderCsv,
       tradeCsv: tradeCsv || undefined,
@@ -1047,6 +1099,8 @@ $('btnLoadPath').addEventListener('click', async () => {
                 : 'auto',
       symbol: $<HTMLInputElement>('importSymbol').value.trim() || undefined,
       priceScale: $<HTMLSelectElement>('importPriceScale').value,
+      prevClose: Number.isFinite(prevCloseRaw) && prevCloseRaw > 0 ? prevCloseRaw : undefined,
+      targetPriceScale: Number.isFinite(targetScaleRaw) && targetScaleRaw >= 100 ? targetScaleRaw : undefined,
     })
     await activateSession(sum)
     toast(`导入成功 (${sum.loadMs} ms${sum.fromCache ? ' · 缓存命中' : ''} · ${fmtNum(sum.stats.events)} 笔)`)
@@ -1126,12 +1180,18 @@ $('btnUploadLoad').addEventListener('click', async () => {
   if (!oFile) return toast('请先选择委托表 CSV 文件')
   $<HTMLDialogElement>('importDialog').close()
   setLoading(true, '上传并重建 L2/L3 盘口…')
+  const prevCloseRaw = parseFloat($<HTMLInputElement>('importPrevClose').value)
+  const targetScaleRaw = parseInt($<HTMLSelectElement>('importTargetScale').value, 10)
+  const prevClose = Number.isFinite(prevCloseRaw) && prevCloseRaw > 0 ? prevCloseRaw : undefined
+  const targetPriceScale = Number.isFinite(targetScaleRaw) && targetScaleRaw >= 100 ? targetScaleRaw : undefined
   try {
     const sum = await client.loadUpload(
       oFile,
       tFile,
       $<HTMLSelectElement>('importExchange').value,
       $<HTMLInputElement>('importSymbol').value.trim() || undefined,
+      prevClose,
+      targetPriceScale,
     )
     await activateSession(sum)
     toast(`上传解析成功 (${sum.loadMs} ms)`)
@@ -1569,6 +1629,7 @@ $('btnRunAlpha').addEventListener('click', async () => {
       direction: parseInt($<HTMLSelectElement>('alphaDirection').value, 10) || 1,
       focusHorizon: state.diagHorizon,
       latencyMs: state.diagLatency,
+      benchmarkSessionId: state.benchmarkSessionId || undefined,
       ...state.execConfig,
     })
     state.compareResult = null
@@ -1590,13 +1651,18 @@ $('btnRunAlpha').addEventListener('click', async () => {
   }
 })
 
-async function runBatchBacktest() {
+async function runBatchBacktest(useOfflinePanel = false) {
   const code = $<HTMLTextAreaElement>('alphaCode').value.trim()
   if (!code) return toast('请先输入因子公式')
   const grid = $<HTMLSelectElement>('alphaGrid').value as AlphaGrid
-  setLoading(true, `真实多股跨标批量回测中 (${grid} · AAPL/AMZN/GOOG/INTC · ICIR + Maker)…`)
+  setLoading(
+    true,
+    useOfflinePanel
+      ? `正在流式遍历磁盘 v0.9 离线缓存 Panel (${grid} · TS-IC + CS-IC + IS/OOS)…`
+      : `真实多股跨标批量回测中 (${grid} · TS-IC + CS-IC + IS/OOS + Maker)…`,
+  )
   try {
-    const res = await client.batchAlpha({
+    const baseReq = {
       code,
       name: $<HTMLInputElement>('alphaName').value.trim() || '自定义 Alpha',
       grid,
@@ -1605,12 +1671,16 @@ async function runBatchBacktest() {
       direction: parseInt($<HTMLSelectElement>('alphaDirection').value, 10) || 1,
       focusHorizon: state.diagHorizon,
       latencyMs: state.diagLatency,
-    })
+      ...state.execConfig,
+    }
+    const res = useOfflinePanel ? await client.offlinePanel(baseReq) : await client.batchAlpha(baseReq)
     state.batchResult = res
     await refreshSessionDropdown()
     renderBatchLab(res, $('batchLabBody'))
     $('tabBatchLab').click()
-    toast(`真实多股批量完成 (${res.sessionCount} 会话 · ICIR ${res.aggregate.icir.toFixed(2)})`)
+    toast(
+      `${useOfflinePanel ? '离线磁盘 Panel' : '多股批量'}完成 (${res.sessionCount} 会话 · TS-ICIR ${res.aggregate.icir.toFixed(2)})`,
+    )
   } catch (err) {
     toast(`批量回测失败: ${(err as Error).message}`)
   } finally {
@@ -1618,8 +1688,9 @@ async function runBatchBacktest() {
   }
 }
 
-$('btnRunBatch').addEventListener('click', () => void runBatchBacktest())
-$('btnBatchRerun').addEventListener('click', () => void runBatchBacktest())
+$('btnRunBatch').addEventListener('click', () => void runBatchBacktest(false))
+$('btnBatchRerun').addEventListener('click', () => void runBatchBacktest(false))
+$('btnBatchPanel').addEventListener('click', () => void runBatchBacktest(true))
 
 $('batchLabBody').addEventListener('click', async (e) => {
   const jumpBtn = (e.target as HTMLElement).closest<HTMLElement>('[data-batch-jump]')
@@ -1760,6 +1831,7 @@ async function refreshDiagnostics() {
     state.diagLatency,
     undefined,
     state.execConfig,
+    state.benchmarkSessionId || undefined,
   )
   f.diagnostics = diag
   renderAlphaLab(
@@ -1802,9 +1874,9 @@ function readExecConfigFromUI(): void {
     state.execConfig.stampDutyBps = 5.0
     state.execConfig.simQty = 100
   } else if (preset === 'etf') {
-    state.execConfig.feeBps = 1.0
-    state.execConfig.makerFeeBps = 1.0
-    state.execConfig.takerFeeBps = 1.0
+    state.execConfig.feeBps = 0.5
+    state.execConfig.makerFeeBps = 0.5
+    state.execConfig.takerFeeBps = 0.5
     state.execConfig.stampDutyBps = 0.0
     state.execConfig.simQty = 100
   } else {
@@ -1814,17 +1886,23 @@ function readExecConfigFromUI(): void {
     state.execConfig.stampDutyBps = 0.0
     state.execConfig.simQty = isCmeCal(activeCal()) ? 5 : 100
   }
+  state.execConfig.exitMode = $<HTMLSelectElement>('execExitMode').value === 'maker_passive' ? 'maker_passive' : 'taker_sweep'
   state.execConfig.chaseOnTimeout = $<HTMLSelectElement>('execChase').value === '1'
   state.execConfig.maxWaitMs = parseInt($<HTMLSelectElement>('execWaitMs').value, 10) || 10_000
   state.execConfig.cancelLatencyMs = parseInt($<HTMLSelectElement>('execCancelLat').value, 10) || 0
 }
 
-for (const id of ['execFeePreset', 'execChase', 'execWaitMs', 'execCancelLat']) {
+for (const id of ['execFeePreset', 'execExitMode', 'execChase', 'execWaitMs', 'execCancelLat']) {
   $(id).addEventListener('change', () => {
     readExecConfigFromUI()
     void refreshDiagnostics()
   })
 }
+
+$('diagBenchmark').addEventListener('change', (e) => {
+  state.benchmarkSessionId = (e.target as HTMLSelectElement).value
+  void refreshDiagnostics()
+})
 
 $('diagHorizon').addEventListener('change', (e) => {
   state.diagHorizon = parseInt((e.target as HTMLSelectElement).value, 10) || 30

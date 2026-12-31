@@ -8,7 +8,7 @@ import type {
   SessionSummary,
   SubchartMode,
 } from '../protocol/types.ts'
-import { calUnit, fmtQty } from '../ui/panels.ts'
+import { calUnit, fmtQty, pxDecimals, pxScaleOf } from '../ui/panels.ts'
 import { HeatmapRenderer } from './gl_heatmap.ts'
 
 export interface LayerToggles {
@@ -503,6 +503,8 @@ export class WorkbenchCanvas {
 
     // 1. Price horizontal grid (snapped to native exchange tickSizeCents for CME ES/GC/NQ)
     const cal = f.calendar ?? DEFAULT_CN_CALENDAR
+    const ps = pxScaleOf(cal)
+    const dec = pxDecimals(cal)
     const baseTick = Math.max(1, cal.tickSizeCents ?? 1)
     const pxPerTick = plot.height / Math.max(1, f.priceBounds.highTick - f.priceBounds.lowTick)
     const rawTickStep = Math.max(baseTick, Math.ceil(36 / Math.max(1e-6, pxPerTick)))
@@ -519,7 +521,7 @@ export class WorkbenchCanvas {
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.11)'
     ctx.lineWidth = 0.75
     for (let tk = Math.ceil(f.priceBounds.lowTick / tickStep) * tickStep; tk <= f.priceBounds.highTick; tk += tickStep) {
-      const y = Math.round(yOf(tk / 100)) + 0.5
+      const y = Math.round(yOf(tk / ps)) + 0.5
       ctx.beginPath()
       ctx.moveTo(plot.left, y)
       ctx.lineTo(plot.left + plot.width, y)
@@ -540,12 +542,12 @@ export class WorkbenchCanvas {
       ctx.stroke()
       ctx.setLineDash([])
       ctx.fillStyle = 'rgba(255, 98, 122, 0.22)'
-      ctx.fillRect(plot.left + 6, ly + 3, 76, 15)
+      ctx.fillRect(plot.left + 6, ly + 3, 82, 15)
       ctx.fillStyle = '#fecdd3'
       ctx.font = `10px ${FONT_MONO}`
       ctx.textAlign = 'left'
       ctx.textBaseline = 'middle'
-      ctx.fillText(`涨停 ${limitUp.toFixed(2)}`, plot.left + 10, ly + 10.5)
+      ctx.fillText(`涨停 ${limitUp.toFixed(dec)}`, plot.left + 10, ly + 10.5)
       ctx.restore()
     }
     if (cal.hasPriceLimits && limitDown && limitDown >= low && limitDown <= high) {
@@ -560,12 +562,12 @@ export class WorkbenchCanvas {
       ctx.stroke()
       ctx.setLineDash([])
       ctx.fillStyle = 'rgba(38, 212, 174, 0.22)'
-      ctx.fillRect(plot.left + 6, ly - 18, 76, 15)
+      ctx.fillRect(plot.left + 6, ly - 18, 82, 15)
       ctx.fillStyle = '#a7f3d0'
       ctx.font = `10px ${FONT_MONO}`
       ctx.textAlign = 'left'
       ctx.textBaseline = 'middle'
-      ctx.fillText(`跌停 ${limitDown.toFixed(2)}`, plot.left + 10, ly - 10.5)
+      ctx.fillText(`跌停 ${limitDown.toFixed(dec)}`, plot.left + 10, ly - 10.5)
       ctx.restore()
     }
 
@@ -891,9 +893,9 @@ export class WorkbenchCanvas {
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
     for (let tk = Math.ceil(f.priceBounds.lowTick / tickStep) * tickStep; tk <= f.priceBounds.highTick; tk += tickStep) {
-      const y = yOf(tk / 100)
+      const y = yOf(tk / ps)
       if (y < plot.top + 6 || y > plot.top + plot.height - 6) continue
-      ctx.fillText((tk / 100).toFixed(2), plot.left + plot.width + 6, y)
+      ctx.fillText((tk / ps).toFixed(dec), plot.left + plot.width + 6, y)
     }
 
     // 9. Bottom Active Clock Axis
@@ -1060,7 +1062,8 @@ export class WorkbenchCanvas {
       labelTop = fmtQty(maxAbs, cal, true)
       labelBot = fmtQty(-maxAbs, cal, true)
     } else if (this.subMode === 'spread') {
-      let maxS = 0.02
+      const dec = pxDecimals(cal)
+      let maxS = 2 / pxScaleOf(cal)
       for (let i = iVis0; i <= iVis1; i++) if (cols.spread[i] > maxS) maxS = cols.spread[i]
       const yOf = (v: number) => topPad + plotH - (v / maxS) * (plotH - 8) - 4
       ctx.strokeStyle = '#fbbf24'
@@ -1073,8 +1076,8 @@ export class WorkbenchCanvas {
         else ctx.lineTo(cx, y)
       }
       ctx.stroke()
-      labelTop = maxS.toFixed(2)
-      labelBot = '0.00'
+      labelTop = maxS.toFixed(dec)
+      labelBot = (0).toFixed(dec)
     }
 
     // Draw Active Alpha Curve on subchart whenever mode === 'alpha' OR active factor targets 'subchart'
@@ -1235,6 +1238,8 @@ export class WorkbenchCanvas {
     ctx.setLineDash([])
 
     // Right price pill
+    const cal = f.calendar ?? DEFAULT_CN_CALENDAR
+    const dec = pxDecimals(cal)
     const tagY = Math.max(plot.top + 9, Math.min(plot.top + plot.height - 9, hy))
     ctx.fillStyle = '#2563eb'
     ctx.fillRect(plot.left + plot.width + 2, tagY - 9, PAD.right - 4, 18)
@@ -1242,7 +1247,7 @@ export class WorkbenchCanvas {
     ctx.font = `11px ${FONT_MONO}`
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
-    ctx.fillText(this.hoverPrice.toFixed(2), plot.left + plot.width + 6, tagY)
+    ctx.fillText(this.hoverPrice.toFixed(dec), plot.left + plot.width + 6, tagY)
 
     // Synced subchart crosshair
     sCtx.strokeStyle = 'rgba(226, 232, 240, 0.55)'
@@ -1255,7 +1260,6 @@ export class WorkbenchCanvas {
     sCtx.setLineDash([])
 
     // Trust-Contract Hover Tooltip disclosing real column compression & flow breakdown
-    const cal = f.calendar ?? DEFAULT_CN_CALENDAR
     const isCrypto = cal.id.startsWith('CRYPTO_')
     const cur = cal.currency
     const unit = calUnit(cal)
@@ -1284,13 +1288,13 @@ export class WorkbenchCanvas {
             : '卖盘'
       rows.push(
         [`${agLabel} · ${kLabel}`, hit.orderId > 0 ? `#${hit.orderId}` : isCrypto ? 'Binance L2' : 'Hidden (Type 5)'],
-        ['价格 × 数量', `${cur}${hit.price.toFixed(2)} × ${fmtQty(hit.qty, cal)}${unit}`],
+        ['价格 × 数量', `${cur}${hit.price.toFixed(dec)} × ${fmtQty(hit.qty, cal)}${unit}`],
         ['委托剩余', `${fmtQty(hit.left, cal)} ${unit}`],
       )
     } else {
       rows.push(
         ['区间事件', `${meta.events.toLocaleString('en-US')} 笔`],
-        ['M4 OHLC', `${cur}${f.columns.m4Open[col].toFixed(2)} / ${f.columns.m4High[col].toFixed(2)} / ${f.columns.m4Low[col].toFixed(2)} / ${f.columns.m4Close[col].toFixed(2)}`],
+        ['M4 OHLC', `${cur}${f.columns.m4Open[col].toFixed(dec)} / ${f.columns.m4High[col].toFixed(dec)} / ${f.columns.m4Low[col].toFixed(dec)} / ${f.columns.m4Close[col].toFixed(dec)}`],
         ['主买 / 主卖', `${fmtQty(f.columns.buyVol[col], cal)} / ${fmtQty(f.columns.sellVol[col], cal)} ${unit}`],
         ['撤单总量', `${fmtQty(f.columns.cancelVol[col], cal)} ${unit}`],
       )
@@ -1494,9 +1498,10 @@ export function drawPriceDeltaStrip(
 
   if (!strip.bars.length) {
     const cur = calendar?.currency ?? '¥'
+    const dec = pxDecimals(calendar)
     ctx.fillStyle = '#94a3b8'
     ctx.font = `11px ${FONT_MONO}`
-    ctx.fillText(`视口内价位 ${cur}${strip.price.toFixed(2)} 无新增 / 成交 / 撤单变动`, padL, yMid)
+    ctx.fillText(`视口内价位 ${cur}${strip.price.toFixed(dec)} 无新增 / 成交 / 撤单变动`, padL, yMid)
     return
   }
 

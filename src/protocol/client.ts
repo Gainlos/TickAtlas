@@ -146,6 +146,10 @@ export class BridgeClient {
     mode?: string
     symbol?: string
     priceScale?: string | number
+    targetPriceScale?: number
+    prevClose?: number
+    datasetDate?: string
+    isSt?: boolean
     label?: string
     startHour?: number
     endHour?: number
@@ -161,12 +165,21 @@ export class BridgeClient {
     })
   }
 
-  async loadUpload(orderFile: File, tradeFile: File | null, exchange: string, symbol?: string): Promise<SessionSummary> {
+  async loadUpload(
+    orderFile: File,
+    tradeFile: File | null,
+    exchange: string,
+    symbol?: string,
+    prevClose?: number,
+    targetPriceScale?: number,
+  ): Promise<SessionSummary> {
     const fd = new FormData()
     fd.append('order_file', orderFile)
     if (tradeFile) fd.append('trade_file', tradeFile)
     fd.append('exchange', exchange)
     if (symbol) fd.append('symbol', symbol)
+    if (prevClose !== undefined && Number.isFinite(prevClose) && prevClose > 0) fd.append('prev_close', String(prevClose))
+    if (targetPriceScale !== undefined && targetPriceScale >= 100) fd.append('target_price_scale', String(targetPriceScale))
     return reqJson('/api/sessions/load-upload', { method: 'POST', body: fd })
   }
 
@@ -259,6 +272,10 @@ export class BridgeClient {
       maxWaitMs?: number
       cancelLatencyMs?: number
       chaseOnTimeout?: boolean
+      exitMode?: 'taker_sweep' | 'maker_passive'
+      exitMaxWaitMs?: number
+      warmupExcludeS?: number
+      benchmarkSessionId?: string
       simQty?: number
     },
   ): Promise<FactorMeta> {
@@ -286,6 +303,9 @@ export class BridgeClient {
       maxWaitMs?: number
       cancelLatencyMs?: number
       chaseOnTimeout?: boolean
+      exitMode?: 'taker_sweep' | 'maker_passive'
+      exitMaxWaitMs?: number
+      warmupExcludeS?: number
       simQty?: number
     },
   ): Promise<Sensitivity2DPayload> {
@@ -321,8 +341,53 @@ export class BridgeClient {
     direction: number
     focusHorizon: number
     latencyMs: number
+    feeBps?: number
+    makerFeeBps?: number
+    takerFeeBps?: number
+    stampDutyBps?: number
+    maxWaitMs?: number
+    cancelLatencyMs?: number
+    chaseOnTimeout?: boolean
+    exitMode?: 'taker_sweep' | 'maker_passive'
+    exitMaxWaitMs?: number
+    warmupExcludeS?: number
+    simQty?: number
+    oosSplitRatio?: number
+    oosSplitDate?: string
   }): Promise<BatchAlphaPayload> {
     return reqJson('/api/alpha/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    })
+  }
+
+  async offlinePanel(req: {
+    code: string
+    name: string
+    grid: AlphaGrid
+    threshold: number
+    signalMode: 'upper' | 'symmetric'
+    direction: number
+    focusHorizon: number
+    latencyMs: number
+    symbols?: string[]
+    exchange?: string
+    limit?: number
+    feeBps?: number
+    makerFeeBps?: number
+    takerFeeBps?: number
+    stampDutyBps?: number
+    maxWaitMs?: number
+    cancelLatencyMs?: number
+    chaseOnTimeout?: boolean
+    exitMode?: 'taker_sweep' | 'maker_passive'
+    exitMaxWaitMs?: number
+    warmupExcludeS?: number
+    simQty?: number
+    oosSplitRatio?: number
+  }): Promise<BatchAlphaPayload> {
+    return reqJson('/api/alpha/panel', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(req),
@@ -369,9 +434,11 @@ export class BridgeClient {
     latencyMs: number,
     direction?: number,
     exec?: ExecConfig,
+    benchmarkSessionId?: string,
   ): Promise<DiagnosticsPayload> {
     const q = new URLSearchParams({ focus_horizon: String(focusHorizon), latency_ms: String(latencyMs) })
     if (direction !== undefined) q.set('direction', String(direction))
+    if (benchmarkSessionId) q.set('benchmark_session_id', benchmarkSessionId)
     if (exec) {
       q.set('fee_bps', String(exec.feeBps))
       if (exec.makerFeeBps !== undefined) q.set('maker_fee_bps', String(exec.makerFeeBps))
@@ -380,6 +447,9 @@ export class BridgeClient {
       q.set('max_wait_ms', String(exec.maxWaitMs))
       q.set('cancel_latency_ms', String(exec.cancelLatencyMs))
       q.set('chase_on_timeout', String(exec.chaseOnTimeout))
+      if (exec.exitMode) q.set('exit_mode', exec.exitMode)
+      if (exec.exitMaxWaitMs !== undefined) q.set('exit_max_wait_ms', String(exec.exitMaxWaitMs))
+      if (exec.warmupExcludeS) q.set('warmup_exclude_s', String(exec.warmupExcludeS))
       if (exec.simQty) q.set('sim_qty', String(exec.simQty))
     }
     return reqJson(`/api/sessions/${sid}/alpha/${factorId}/diagnose?${q}`)
@@ -389,7 +459,7 @@ export class BridgeClient {
     return reqJson(`/api/sessions/${sid}/alpha/${factorId}`, { method: 'DELETE' })
   }
 
-  // v0.6 Live Monitor
+  // v0.9 Live Monitor & Live Alpha Attachment
   async liveStatus(): Promise<LiveMonitorPayload> {
     return reqJson('/api/live/status')
   }
@@ -404,6 +474,24 @@ export class BridgeClient {
 
   async liveStop(): Promise<LiveMonitorPayload> {
     return reqJson('/api/live/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+  }
+
+  async liveAttachAlpha(req: {
+    name: string
+    code: string
+    threshold: number
+    signalMode: 'upper' | 'symmetric'
+    direction: number
+  }): Promise<{ attached: boolean; name: string }> {
+    return reqJson('/api/live/attach-alpha', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    })
+  }
+
+  async liveDetachAlpha(): Promise<{ attached: boolean }> {
+    return reqJson('/api/live/attach-alpha', { method: 'DELETE' })
   }
 
   async liveOpenSession(symbol: string): Promise<SessionSummary> {

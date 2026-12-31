@@ -30,6 +30,8 @@ class BatchInputs(ctypes.Structure):
         ("limit_pct_bps", ctypes.c_int32),
         ("price_cage_bps", ctypes.c_int32),
         ("cage_mode", ctypes.c_uint8),
+        ("cage_min_ticks", ctypes.c_int32),
+        ("price_scale", ctypes.c_int32),
         ("day_buffer_end_s", ctypes.c_size_t),
         ("continuous_start_us", ctypes.c_int64),
         ("close_auction_start_us", ctypes.c_int64),
@@ -68,6 +70,8 @@ class BatchEventOutputs(ctypes.Structure):
         ("mid_tick", ctypes.POINTER(ctypes.c_double)),
         ("best_bid_tick", ctypes.POINTER(ctypes.c_int32)),
         ("best_ask_tick", ctypes.POINTER(ctypes.c_int32)),
+        ("best_bid_qty", ctypes.POINTER(ctypes.c_int64)),
+        ("best_ask_qty", ctypes.POINTER(ctypes.c_int64)),
         ("twap_area", ctypes.POINTER(ctypes.c_double)),
         ("twap_covered", ctypes.POINTER(ctypes.c_double)),
     ]
@@ -82,8 +86,10 @@ class Prim1sOutputs(ctypes.Structure):
         ("m4_close", ctypes.POINTER(ctypes.c_double)),
         ("mid", ctypes.POINTER(ctypes.c_double)),
         ("micro_price", ctypes.POINTER(ctypes.c_double)),
+        ("weighted_mid", ctypes.POINTER(ctypes.c_double)),
         ("spread", ctypes.POINTER(ctypes.c_double)),
         ("vwap", ctypes.POINTER(ctypes.c_double)),
+        ("bar_vwap", ctypes.POINTER(ctypes.c_double)),
         ("twap", ctypes.POINTER(ctypes.c_double)),
         ("bid1_px", ctypes.POINTER(ctypes.c_double)),
         ("ask1_px", ctypes.POINTER(ctypes.c_double)),
@@ -97,18 +103,28 @@ class Prim1sOutputs(ctypes.Structure):
         ("sell_vol", ctypes.POINTER(ctypes.c_double)),
         ("auction_vol", ctypes.POINTER(ctypes.c_double)),
         ("total_vol", ctypes.POINTER(ctypes.c_double)),
+        ("big_buy_vol", ctypes.POINTER(ctypes.c_double)),
+        ("big_sell_vol", ctypes.POINTER(ctypes.c_double)),
         ("cvd", ctypes.POINTER(ctypes.c_double)),
         ("add_bid_vol", ctypes.POINTER(ctypes.c_double)),
         ("add_ask_vol", ctypes.POINTER(ctypes.c_double)),
         ("cancel_bid_vol", ctypes.POINTER(ctypes.c_double)),
         ("cancel_ask_vol", ctypes.POINTER(ctypes.c_double)),
         ("cancel_vol", ctypes.POINTER(ctypes.c_double)),
+        ("cancel_to_add_ratio", ctypes.POINTER(ctypes.c_double)),
         ("ofi_1", ctypes.POINTER(ctypes.c_double)),
         ("ofi_5", ctypes.POINTER(ctypes.c_double)),
         ("depth_imb_1", ctypes.POINTER(ctypes.c_double)),
         ("depth_imb_5", ctypes.POINTER(ctypes.c_double)),
         ("depth_imb_10", ctypes.POINTER(ctypes.c_double)),
+        ("book_slope", ctypes.POINTER(ctypes.c_double)),
         ("absorb_ratio", ctypes.POINTER(ctypes.c_double)),
+        ("realized_vol", ctypes.POINTER(ctypes.c_double)),
+        ("trade_count", ctypes.POINTER(ctypes.c_double)),
+        ("buy_trade_count", ctypes.POINTER(ctypes.c_double)),
+        ("sell_trade_count", ctypes.POINTER(ctypes.c_double)),
+        ("add_count", ctypes.POINTER(ctypes.c_double)),
+        ("cancel_count", ctypes.POINTER(ctypes.c_double)),
         ("far_cancel_ask", ctypes.POINTER(ctypes.c_double)),
         ("far_cancel_bid", ctypes.POINTER(ctypes.c_double)),
         ("seal_cancel_bid", ctypes.POINTER(ctypes.c_double)),
@@ -122,8 +138,10 @@ class Prim100msOutputs(ctypes.Structure):
     _fields_ = [
         ("mid", ctypes.POINTER(ctypes.c_double)),
         ("micro_price", ctypes.POINTER(ctypes.c_double)),
+        ("weighted_mid", ctypes.POINTER(ctypes.c_double)),
         ("spread", ctypes.POINTER(ctypes.c_double)),
         ("vwap", ctypes.POINTER(ctypes.c_double)),
+        ("bar_vwap", ctypes.POINTER(ctypes.c_double)),
         ("twap", ctypes.POINTER(ctypes.c_double)),
         ("bid1_px", ctypes.POINTER(ctypes.c_double)),
         ("ask1_px", ctypes.POINTER(ctypes.c_double)),
@@ -136,18 +154,28 @@ class Prim100msOutputs(ctypes.Structure):
         ("buy_vol", ctypes.POINTER(ctypes.c_double)),
         ("sell_vol", ctypes.POINTER(ctypes.c_double)),
         ("total_vol", ctypes.POINTER(ctypes.c_double)),
+        ("big_buy_vol", ctypes.POINTER(ctypes.c_double)),
+        ("big_sell_vol", ctypes.POINTER(ctypes.c_double)),
         ("cvd", ctypes.POINTER(ctypes.c_double)),
         ("add_bid_vol", ctypes.POINTER(ctypes.c_double)),
         ("add_ask_vol", ctypes.POINTER(ctypes.c_double)),
         ("cancel_bid_vol", ctypes.POINTER(ctypes.c_double)),
         ("cancel_ask_vol", ctypes.POINTER(ctypes.c_double)),
         ("cancel_vol", ctypes.POINTER(ctypes.c_double)),
+        ("cancel_to_add_ratio", ctypes.POINTER(ctypes.c_double)),
         ("ofi_1", ctypes.POINTER(ctypes.c_double)),
         ("ofi_5", ctypes.POINTER(ctypes.c_double)),
         ("depth_imb_1", ctypes.POINTER(ctypes.c_double)),
         ("depth_imb_5", ctypes.POINTER(ctypes.c_double)),
         ("depth_imb_10", ctypes.POINTER(ctypes.c_double)),
+        ("book_slope", ctypes.POINTER(ctypes.c_double)),
         ("absorb_ratio", ctypes.POINTER(ctypes.c_double)),
+        ("realized_vol", ctypes.POINTER(ctypes.c_double)),
+        ("trade_count", ctypes.POINTER(ctypes.c_double)),
+        ("buy_trade_count", ctypes.POINTER(ctypes.c_double)),
+        ("sell_trade_count", ctypes.POINTER(ctypes.c_double)),
+        ("add_count", ctypes.POINTER(ctypes.c_double)),
+        ("cancel_count", ctypes.POINTER(ctypes.c_double)),
         ("far_cancel_ask", ctypes.POINTER(ctypes.c_double)),
         ("far_cancel_bid", ctypes.POINTER(ctypes.c_double)),
         ("seal_cancel_bid", ctypes.POINTER(ctypes.c_double)),
@@ -215,6 +243,7 @@ class LiveSnapshotOut(ctypes.Structure):
 class TapeQueryView(ctypes.Structure):
     _fields_ = [
         ("n", ctypes.c_size_t),
+        ("price_scale", ctypes.c_int32),
         ("ts_us", ctypes.POINTER(ctypes.c_int64)),
         ("kind", ctypes.POINTER(ctypes.c_uint8)),
         ("side", ctypes.POINTER(ctypes.c_int8)),
@@ -304,6 +333,9 @@ class MakerSimConfig(ctypes.Structure):
         ("max_wait_ms", ctypes.c_int64),
         ("cancel_latency_ms", ctypes.c_int64),
         ("chase_on_timeout", ctypes.c_uint8),
+        ("exit_mode", ctypes.c_uint8),
+        ("allow_anon_queue_decay", ctypes.c_uint8),
+        ("exit_max_wait_ms", ctypes.c_int64),
         ("maker_fee_bps", ctypes.c_double),
         ("taker_fee_bps", ctypes.c_double),
         ("stamp_duty_bps", ctypes.c_double),
@@ -314,23 +346,100 @@ class MakerSimConfig(ctypes.Structure):
 class MakerSimOut(ctypes.Structure):
     _fields_ = [
         ("simulated_signals", ctypes.c_uint32),
+        ("executed_signals", ctypes.c_uint32),
         ("filled_passive", ctypes.c_uint32),
         ("filled_cancel_race", ctypes.c_uint32),
-        ("filled_partial", ctypes.c_uint32),
-        ("filled_chase", ctypes.c_uint32),
+        ("filled_partial_only", ctypes.c_uint32),
+        ("filled_partial_chase", ctypes.c_uint32),
+        ("filled_chase_only", ctypes.c_uint32),
         ("unfilled", ctypes.c_uint32),
+        ("maker_exit_passive_count", ctypes.c_uint32),
         ("avg_wait_ms", ctypes.c_double),
         ("avg_queue_ahead", ctypes.c_double),
         ("avg_fill_ratio", ctypes.c_double),
+        ("total_filled_weight", ctypes.c_double),
+        ("total_hybrid_weight", ctypes.c_double),
         ("maker_mid_bps", ctypes.c_double),
         ("maker_gross_bps", ctypes.c_double),
         ("maker_after_fee_bps", ctypes.c_double),
+        ("expected_maker_after_fee_bps", ctypes.c_double),
         ("hybrid_after_fee_bps", ctypes.c_double),
         ("adverse_sel_1s_bps", ctypes.c_double),
         ("adverse_sel_5s_bps", ctypes.c_double),
         ("round_trip_cost_bps", ctypes.c_double),
         ("taker_rt_cost_bps", ctypes.c_double),
         ("avg_exit_slip_bps", ctypes.c_double),
+    ]
+
+
+class EventBarView(ctypes.Structure):
+    _fields_ = [
+        ("n", ctypes.c_size_t),
+        ("price_scale", ctypes.c_int32),
+        ("big_fill_qty", ctypes.c_int64),
+        ("limit_up_tick", ctypes.c_int32),
+        ("limit_down_tick", ctypes.c_int32),
+        ("kind", ctypes.POINTER(ctypes.c_uint8)),
+        ("side", ctypes.POINTER(ctypes.c_int8)),
+        ("aggressor", ctypes.POINTER(ctypes.c_int8)),
+        ("tick", ctypes.POINTER(ctypes.c_int32)),
+        ("qty", ctypes.POINTER(ctypes.c_int64)),
+        ("level_qty", ctypes.POINTER(ctypes.c_int64)),
+        ("opp_tick", ctypes.POINTER(ctypes.c_int32)),
+        ("opp_level_qty", ctypes.POINTER(ctypes.c_int64)),
+        ("is_far_cancel", ctypes.POINTER(ctypes.c_uint8)),
+        ("mid_tick", ctypes.POINTER(ctypes.c_double)),
+        ("cage_rel_len", ctypes.c_size_t),
+        ("cage_rel_ev_idx", ctypes.POINTER(ctypes.c_int32)),
+        ("cage_rel_side", ctypes.POINTER(ctypes.c_int8)),
+        ("cage_rel_tick", ctypes.POINTER(ctypes.c_int32)),
+        ("cage_rel_qty", ctypes.POINTER(ctypes.c_int64)),
+    ]
+
+
+class EventBarOutputs(ctypes.Structure):
+    _fields_ = [
+        ("bid1_px", ctypes.POINTER(ctypes.c_double)),
+        ("ask1_px", ctypes.POINTER(ctypes.c_double)),
+        ("bid1_qty", ctypes.POINTER(ctypes.c_double)),
+        ("ask1_qty", ctypes.POINTER(ctypes.c_double)),
+        ("bid5_qty", ctypes.POINTER(ctypes.c_double)),
+        ("ask5_qty", ctypes.POINTER(ctypes.c_double)),
+        ("bid10_qty", ctypes.POINTER(ctypes.c_double)),
+        ("ask10_qty", ctypes.POINTER(ctypes.c_double)),
+        ("mid", ctypes.POINTER(ctypes.c_double)),
+        ("micro_price", ctypes.POINTER(ctypes.c_double)),
+        ("weighted_mid", ctypes.POINTER(ctypes.c_double)),
+        ("spread", ctypes.POINTER(ctypes.c_double)),
+        ("bar_vwap", ctypes.POINTER(ctypes.c_double)),
+        ("m4_high", ctypes.POINTER(ctypes.c_double)),
+        ("m4_low", ctypes.POINTER(ctypes.c_double)),
+        ("ofi_1", ctypes.POINTER(ctypes.c_double)),
+        ("ofi_5", ctypes.POINTER(ctypes.c_double)),
+        ("depth_imb_1", ctypes.POINTER(ctypes.c_double)),
+        ("depth_imb_5", ctypes.POINTER(ctypes.c_double)),
+        ("depth_imb_10", ctypes.POINTER(ctypes.c_double)),
+        ("book_slope", ctypes.POINTER(ctypes.c_double)),
+        ("buy_vol", ctypes.POINTER(ctypes.c_double)),
+        ("sell_vol", ctypes.POINTER(ctypes.c_double)),
+        ("big_buy_vol", ctypes.POINTER(ctypes.c_double)),
+        ("big_sell_vol", ctypes.POINTER(ctypes.c_double)),
+        ("add_bid_vol", ctypes.POINTER(ctypes.c_double)),
+        ("add_ask_vol", ctypes.POINTER(ctypes.c_double)),
+        ("cancel_bid_vol", ctypes.POINTER(ctypes.c_double)),
+        ("cancel_ask_vol", ctypes.POINTER(ctypes.c_double)),
+        ("cancel_to_add_ratio", ctypes.POINTER(ctypes.c_double)),
+        ("absorb_ratio", ctypes.POINTER(ctypes.c_double)),
+        ("far_cancel_ask", ctypes.POINTER(ctypes.c_double)),
+        ("far_cancel_bid", ctypes.POINTER(ctypes.c_double)),
+        ("seal_cancel_bid", ctypes.POINTER(ctypes.c_double)),
+        ("seal_cancel_ask", ctypes.POINTER(ctypes.c_double)),
+        ("realized_vol", ctypes.POINTER(ctypes.c_double)),
+        ("trade_count", ctypes.POINTER(ctypes.c_double)),
+        ("buy_trade_count", ctypes.POINTER(ctypes.c_double)),
+        ("sell_trade_count", ctypes.POINTER(ctypes.c_double)),
+        ("add_count", ctypes.POINTER(ctypes.c_double)),
+        ("cancel_count", ctypes.POINTER(ctypes.c_double)),
     ]
 
 
@@ -396,6 +505,16 @@ def _bind_rust_lib(path: Path) -> ctypes.CDLL:
 
     lib.ta_live_new.argtypes = [ctypes.c_int32, ctypes.c_int32]
     lib.ta_live_new.restype = ctypes.c_void_p
+    lib.ta_live_new_ex.argtypes = [
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_uint8,
+        ctypes.c_int32,
+    ]
+    lib.ta_live_new_ex.restype = ctypes.c_void_p
     lib.ta_live_free.argtypes = [ctypes.c_void_p]
     lib.ta_live_free.restype = None
     lib.ta_live_apply.argtypes = [
@@ -527,6 +646,15 @@ def _bind_rust_lib(path: Path) -> ctypes.CDLL:
         ctypes.c_uint8,
     ]
     lib.ta_normalize_cme_mbo.restype = ctypes.c_void_p
+
+    lib.ta_build_event_bars.argtypes = [
+        ctypes.POINTER(EventBarView),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int8),
+        ctypes.POINTER(EventBarOutputs),
+    ]
+    lib.ta_build_event_bars.restype = None
     return lib
 
 
@@ -725,11 +853,10 @@ def normalize_cme_mbo_rust(
     slice_start_ns: int,
     slice_end_ns: int,
     max_rel_us: int,
-    band_lo_tick: int = 0,
-    band_hi_tick: int = 0,
+    band_radius_ticks: int = 0,
     emit_t_as_fill: bool = False,
 ) -> dict[str, Any]:
-    """Replay CME Globex / Databento MBO (A/M/C/F/T/R) into exact canonical L3 slice with FIFO seed."""
+    """Replay CME Globex / Databento MBO (A/M/C/F/T/R) into strictly causal L3 slice with FIFO seed."""
     lib = get_rust_lib()
     if lib is None:
         raise RuntimeError("Rust core library not compiled")
@@ -752,8 +879,8 @@ def normalize_cme_mbo_rust(
         int(slice_start_ns),
         int(slice_end_ns),
         int(max_rel_us),
-        int(band_lo_tick),
-        int(band_hi_tick),
+        int(band_radius_ticks),
+        0,
         1 if emit_t_as_fill else 0,
     )
     try:
@@ -814,6 +941,7 @@ def replay_batch_rust(
     limit_pct_bps: int = 1000,
     price_cage_bps: int = 0,
     cage_mode: int = 0,
+    cage_min_ticks: int = 0,
     calendar: str = "CN_ASHARE",
 ) -> dict[str, Any]:
     """Run native Rust single-pass L2/L3 replay directly into contiguous NumPy arrays."""
@@ -825,6 +953,7 @@ def replay_batch_rust(
     n = len(ts_us)
     ns = cal.day_buffer_end_s
     n100 = ns * 10
+    px_scale = max(1, int(cal.price_scale))
 
     # Ensure C-contiguous typed inputs
     r_ts = np.ascontiguousarray(ts_us, dtype=np.int64)
@@ -845,6 +974,8 @@ def replay_batch_rust(
         limit_pct_bps=int(limit_pct_bps) if cal.has_price_limits else 0,
         price_cage_bps=int(price_cage_bps) if cal.has_price_limits else 0,
         cage_mode=int(cage_mode) if cal.has_price_limits else 0,
+        cage_min_ticks=int(cage_min_ticks) if cal.has_price_limits else 0,
+        price_scale=px_scale,
         day_buffer_end_s=ns,
         continuous_start_us=cal.continuous_start_s * SECOND,
         close_auction_start_us=cal.close_auction_start_s * SECOND,
@@ -881,6 +1012,8 @@ def replay_batch_rust(
         "mid_tick": np.zeros(n, dtype=np.float64),
         "best_bid_tick": np.zeros(n, dtype=np.int32),
         "best_ask_tick": np.zeros(n, dtype=np.int32),
+        "best_bid_qty": np.zeros(n, dtype=np.int64),
+        "best_ask_qty": np.zeros(n, dtype=np.int64),
         "twap_area": np.zeros(n, dtype=np.float64),
         "twap_covered": np.zeros(n, dtype=np.float64),
     }
@@ -905,17 +1038,22 @@ def replay_batch_rust(
         mid_tick=_ptr(ev_bufs["mid_tick"], ctypes.c_double),
         best_bid_tick=_ptr(ev_bufs["best_bid_tick"], ctypes.c_int32),
         best_ask_tick=_ptr(ev_bufs["best_ask_tick"], ctypes.c_int32),
+        best_bid_qty=_ptr(ev_bufs["best_bid_qty"], ctypes.c_int64),
+        best_ask_qty=_ptr(ev_bufs["best_ask_qty"], ctypes.c_int64),
         twap_area=_ptr(ev_bufs["twap_area"], ctypes.c_double),
         twap_covered=_ptr(ev_bufs["twap_covered"], ctypes.c_double),
     )
 
     p1_keys_f64 = [
-        "m4_open", "m4_high", "m4_low", "m4_close", "mid", "micro_price", "spread", "vwap", "twap",
+        "m4_open", "m4_high", "m4_low", "m4_close", "mid", "micro_price", "weighted_mid", "spread",
+        "vwap", "bar_vwap", "twap",
         "bid1_px", "ask1_px", "bid1_qty", "ask1_qty", "bid5_qty", "ask5_qty", "bid10_qty", "ask10_qty",
-        "buy_vol", "sell_vol", "auction_vol", "total_vol", "cvd",
-        "add_bid_vol", "add_ask_vol", "cancel_bid_vol", "cancel_ask_vol", "cancel_vol",
-        "ofi_1", "ofi_5", "depth_imb_1", "depth_imb_5", "depth_imb_10",
-        "absorb_ratio", "far_cancel_ask", "far_cancel_bid", "seal_cancel_bid", "seal_cancel_ask",
+        "buy_vol", "sell_vol", "auction_vol", "total_vol", "big_buy_vol", "big_sell_vol", "cvd",
+        "add_bid_vol", "add_ask_vol", "cancel_bid_vol", "cancel_ask_vol", "cancel_vol", "cancel_to_add_ratio",
+        "ofi_1", "ofi_5", "depth_imb_1", "depth_imb_5", "depth_imb_10", "book_slope",
+        "absorb_ratio", "realized_vol", "trade_count", "buy_trade_count", "sell_trade_count",
+        "add_count", "cancel_count",
+        "far_cancel_ask", "far_cancel_bid", "seal_cancel_bid", "seal_cancel_ask",
     ]
     p1_bufs: dict[str, np.ndarray] = {"has_trade": np.zeros(ns, dtype=np.uint8)}
     for k in p1_keys_f64:
@@ -930,11 +1068,13 @@ def replay_batch_rust(
     )
 
     p100_keys_f64 = [
-        "mid", "micro_price", "spread", "vwap", "twap",
+        "mid", "micro_price", "weighted_mid", "spread", "vwap", "bar_vwap", "twap",
         "bid1_px", "ask1_px", "bid1_qty", "ask1_qty", "bid5_qty", "ask5_qty", "bid10_qty", "ask10_qty",
-        "buy_vol", "sell_vol", "total_vol", "cvd",
-        "add_bid_vol", "add_ask_vol", "cancel_bid_vol", "cancel_ask_vol", "cancel_vol",
-        "ofi_1", "ofi_5", "depth_imb_1", "depth_imb_5", "depth_imb_10", "absorb_ratio",
+        "buy_vol", "sell_vol", "total_vol", "big_buy_vol", "big_sell_vol", "cvd",
+        "add_bid_vol", "add_ask_vol", "cancel_bid_vol", "cancel_ask_vol", "cancel_vol", "cancel_to_add_ratio",
+        "ofi_1", "ofi_5", "depth_imb_1", "depth_imb_5", "depth_imb_10", "book_slope",
+        "absorb_ratio", "realized_vol", "trade_count", "buy_trade_count", "sell_trade_count",
+        "add_count", "cancel_count",
         "far_cancel_ask", "far_cancel_bid", "seal_cancel_bid", "seal_cancel_ask",
     ]
     p100_bufs: dict[str, np.ndarray] = {k: np.zeros(n100, dtype=np.float64) for k in p100_keys_f64}
@@ -1042,13 +1182,31 @@ def replay_batch_rust(
 class RustLiveOrderBook:
     """Thread-safe same-engine real-time Rust L3OrderBook handle for live monitor & alert bus."""
 
-    def __init__(self, limit_up_tick: int = 0, limit_down_tick: int = 0):
+    def __init__(
+        self,
+        limit_up_tick: int = 0,
+        limit_down_tick: int = 0,
+        limit_pct_bps: int = 1000,
+        price_scale: int = 100,
+        price_cage_bps: int = 0,
+        cage_mode: int = 0,
+        cage_min_ticks: int = 0,
+    ):
         lib = get_rust_lib()
         if lib is None:
             raise RuntimeError("Rust core library not compiled")
         self._lib = lib
         self._lock = threading.RLock()
-        self._ptr = lib.ta_live_new(limit_up_tick, limit_down_tick)
+        self.price_scale = max(1, int(price_scale))
+        self._ptr = lib.ta_live_new_ex(
+            int(limit_up_tick),
+            int(limit_down_tick),
+            int(limit_pct_bps),
+            self.price_scale,
+            int(price_cage_bps),
+            int(cage_mode),
+            int(cage_min_ticks),
+        )
 
     def apply(
         self,
@@ -1071,25 +1229,26 @@ class RustLiveOrderBook:
             out = LiveSnapshotOut()
             if self._ptr:
                 self._lib.ta_live_snapshot(self._ptr, ctypes.byref(out))
+        ps = float(self.price_scale)
         return {
             "tsUs": int(out.ts_us),
-            "open": out.open_tick / 100.0,
-            "close": out.close_tick / 100.0,
-            "bestBid": out.best_bid_tick / 100.0,
-            "bestAsk": out.best_ask_tick / 100.0,
-            "spread": out.spread_ticks / 100.0,
+            "open": out.open_tick / ps,
+            "close": out.close_tick / ps,
+            "bestBid": out.best_bid_tick / ps,
+            "bestAsk": out.best_ask_tick / ps,
+            "spread": out.spread_ticks / ps,
             "totalVol": int(out.total_vol),
             "cvd": int(out.cvd),
             "events": int(out.events),
             "farAsk5s": int(out.far_ask_5s),
             "farBid5s": int(out.far_bid_5s),
             "bids": [
-                {"price": out.bid_ticks[i] / 100.0, "qty": int(out.bid_qtys[i]), "orders": int(out.bid_orders[i])}
+                {"price": out.bid_ticks[i] / ps, "qty": int(out.bid_qtys[i]), "orders": int(out.bid_orders[i])}
                 for i in range(5)
                 if out.bid_ticks[i] > 0
             ],
             "asks": [
-                {"price": out.ask_ticks[i] / 100.0, "qty": int(out.ask_qtys[i]), "orders": int(out.ask_orders[i])}
+                {"price": out.ask_ticks[i] / ps, "qty": int(out.ask_qtys[i]), "orders": int(out.ask_orders[i])}
                 for i in range(5)
                 if out.ask_ticks[i] > 0
             ],
@@ -1159,8 +1318,10 @@ def _make_tape_query_view(tape: Any) -> tuple[TapeQueryView, list[np.ndarray]]:
         cr_len = 0
         keep.extend([cr_ev, cr_oid, cr_sd, cr_tk, cr_qy, cr_sq])
 
+    cal = get_calendar(getattr(tape, "calendar", "CN_ASHARE"))
     view = TapeQueryView(
         n=tape.n,
+        price_scale=max(1, int(cal.price_scale)),
         ts_us=_ptr(ts, ctypes.c_int64),
         kind=_ptr(kd, ctypes.c_uint8),
         side=_ptr(sd, ctypes.c_int8),
@@ -1224,6 +1385,7 @@ def reconstruct_book_l3_rust(
     asks: list[dict[str, Any]] = []
     ts_us = tape.ts_us
     n_tot = tape.n
+    ps = float(max(1, int(get_calendar(tape.calendar).price_scale)))
 
     for i in range(int(n_lvls.value)):
         lv = lvl_arr[i]
@@ -1248,7 +1410,7 @@ def reconstruct_book_l3_rust(
         row = {
             "level": int(lv.level),
             "tick": int(lv.tick),
-            "price": int(lv.tick) / 100.0,
+            "price": int(lv.tick) / ps,
             "qty": int(lv.qty),
             "prevQty": int(lv.prev_qty),
             "delta": int(lv.delta),
@@ -1358,13 +1520,16 @@ def simulate_maker_v2_rust(
     max_wait_ms: int = 10_000,
     cancel_latency_ms: int = 20,
     chase_on_timeout: bool = False,
+    exit_mode: str = "taker_sweep",
+    exit_max_wait_ms: int = 5_000,
+    allow_anon_queue_decay: bool = False,
     fee_bps: float = 1.5,
     stamp_duty_bps: float = 5.0,
     maker_fee_bps: float | None = None,
     taker_fee_bps: float | None = None,
     lunch_fold_us: int = 0,
 ) -> dict[str, Any]:
-    """Native Rust L3 FIFO Maker v2 simulator with separate Maker/Taker fees, partial fills, sweep exit & lunch isolation."""
+    """Native Rust L3 FIFO Maker v2 simulator (v0.9): supports price_scale, Maker-to-Maker exit & Type 5 isolation."""
     lib = get_rust_lib()
     if lib is None:
         raise RuntimeError("Rust core library not compiled")
@@ -1373,6 +1538,7 @@ def simulate_maker_v2_rust(
     dir_c = np.ascontiguousarray(sig_dir, dtype=np.int8)
     m_fee = float(fee_bps if maker_fee_bps is None else maker_fee_bps)
     t_fee = float(fee_bps if taker_fee_bps is None else taker_fee_bps)
+    em_code = 1 if exit_mode == "maker_passive" else 0
     cfg = MakerSimConfig(
         horizon_s=int(horizon_s),
         latency_ms=int(latency_ms),
@@ -1380,6 +1546,9 @@ def simulate_maker_v2_rust(
         max_wait_ms=int(max_wait_ms),
         cancel_latency_ms=int(cancel_latency_ms),
         chase_on_timeout=1 if chase_on_timeout else 0,
+        exit_mode=em_code,
+        allow_anon_queue_decay=1 if allow_anon_queue_decay else 0,
+        exit_max_wait_ms=int(exit_max_wait_ms),
         maker_fee_bps=m_fee,
         taker_fee_bps=t_fee,
         stamp_duty_bps=float(stamp_duty_bps),
@@ -1397,29 +1566,40 @@ def simulate_maker_v2_rust(
     sim_n = int(out.simulated_signals)
     filled_passive = int(out.filled_passive)
     filled_race = int(out.filled_cancel_race)
-    filled_partial = int(out.filled_partial)
-    filled_chase = int(out.filled_chase)
+    filled_partial_only = int(out.filled_partial_only)
+    filled_partial_chase = int(out.filled_partial_chase)
+    filled_chase_only = int(out.filled_chase_only)
+    filled_partial = filled_partial_only + filled_partial_chase
+    filled_chase = filled_chase_only + filled_partial_chase
     filled_maker = filled_passive + filled_race + filled_partial
-    tot_exec = min(sim_n, filled_maker + (filled_chase if filled_partial == 0 else max(0, sim_n - filled_maker - int(out.unfilled))))
+    exec_n = int(out.executed_signals)
     return {
         "available": True,
         "engine": "rust-maker-v2",
-        "exitModel": "taker_sweep_exit",
+        "exitModel": "maker_passive_exit" if em_code == 1 else "taker_sweep_exit",
         "simulatedSignals": sim_n,
+        "executedSignals": exec_n,
         "filledCount": filled_maker,
         "filledPassive": filled_passive,
         "filledCancelRace": filled_race,
         "filledPartial": filled_partial,
+        "filledPartialOnly": filled_partial_only,
+        "filledPartialChase": filled_partial_chase,
         "filledChase": filled_chase,
+        "filledChaseOnly": filled_chase_only,
         "unfilledCount": int(out.unfilled),
+        "makerExitPassiveCount": int(out.maker_exit_passive_count),
         "fillRatePct": round((filled_maker / max(1, sim_n)) * 100.0, 1),
         "avgFillRatioPct": round(float(out.avg_fill_ratio) * 100.0, 1),
-        "totalExecRatePct": round((tot_exec / max(1, sim_n)) * 100.0, 1),
+        "totalFilledWeight": round(float(out.total_filled_weight), 4),
+        "totalHybridWeight": round(float(out.total_hybrid_weight), 4),
+        "totalExecRatePct": round((exec_n / max(1, sim_n)) * 100.0, 1),
         "avgWaitMs": round(float(out.avg_wait_ms), 1),
         "avgQueueAhead": int(round(float(out.avg_queue_ahead))),
         "makerMidBps": round(float(out.maker_mid_bps), 2),
         "makerNetBps": round(float(out.maker_gross_bps), 2),
         "makerAfterFeeBps": round(float(out.maker_after_fee_bps), 2),
+        "expectedMakerAfterFeeBps": round(float(out.expected_maker_after_fee_bps), 2),
         "hybridAfterFeeBps": round(float(out.hybrid_after_fee_bps), 2),
         "roundTripCostBps": round(float(out.round_trip_cost_bps), 2),
         "takerRoundTripCostBps": round(float(out.taker_rt_cost_bps), 2),
@@ -1434,6 +1614,102 @@ def simulate_maker_v2_rust(
             "maxWaitMs": max_wait_ms,
             "cancelLatencyMs": cancel_latency_ms,
             "chaseOnTimeout": chase_on_timeout,
+            "exitMode": "maker_passive" if em_code == 1 else "taker_sweep",
+            "exitMaxWaitMs": exit_max_wait_ms,
             "simQty": max(1, int(sim_qty)),
         },
     }
+
+
+def build_event_bars_rust(
+    tape: Any,
+    stops: np.ndarray,
+    segment_ids: np.ndarray,
+    n_events: int,
+    big_fill_qty: int = 2_000,
+) -> dict[str, np.ndarray]:
+    """Single-pass native Rust exact bar-end depth, OFI-1/5 & microstructure feature builder for event/volume bars."""
+    lib = get_rust_lib()
+    if lib is None:
+        raise RuntimeError("Rust core library not compiled")
+
+    cal = get_calendar(tape.calendar)
+    px_scale = max(1, int(cal.price_scale))
+    n = max(0, min(tape.n, int(n_events)))
+    m = len(stops)
+
+    def _c(arr: np.ndarray, dtype: Any) -> np.ndarray:
+        sub = arr[:n]
+        return sub if (sub.dtype == dtype and sub.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(sub, dtype=dtype)
+
+    kd = _c(tape.kind, np.uint8)
+    sd = _c(tape.side, np.int8)
+    ag = _c(tape.aggressor, np.int8)
+    tk = _c(tape.tick, np.int32)
+    qy = _c(tape.qty, np.int64)
+    lq = _c(tape.level_qty, np.int64)
+    ot = _c(tape.opp_tick, np.int32)
+    oq = _c(tape.opp_level_qty, np.int64)
+    fc = _c(tape.is_far_cancel, np.uint8)
+    md = _c(tape.mid_tick, np.float64)
+
+    cr_tuple = getattr(tape, "cage_releases", None)
+    if cr_tuple is not None and len(cr_tuple[0]) > 0:
+        cr_ev = np.ascontiguousarray(cr_tuple[0], dtype=np.int32)
+        cr_sd = np.ascontiguousarray(cr_tuple[2], dtype=np.int8)
+        cr_tk = np.ascontiguousarray(cr_tuple[3], dtype=np.int32)
+        cr_qy = np.ascontiguousarray(cr_tuple[4], dtype=np.int64)
+        cr_len = len(cr_ev)
+    else:
+        cr_ev = np.zeros(1, dtype=np.int32)
+        cr_sd = np.zeros(1, dtype=np.int8)
+        cr_tk = np.zeros(1, dtype=np.int32)
+        cr_qy = np.zeros(1, dtype=np.int64)
+        cr_len = 0
+
+    view = EventBarView(
+        n=n,
+        price_scale=px_scale,
+        big_fill_qty=max(1, int(big_fill_qty)),
+        limit_up_tick=int(tape.limit_up_tick),
+        limit_down_tick=int(tape.limit_down_tick),
+        kind=_ptr(kd, ctypes.c_uint8),
+        side=_ptr(sd, ctypes.c_int8),
+        aggressor=_ptr(ag, ctypes.c_int8),
+        tick=_ptr(tk, ctypes.c_int32),
+        qty=_ptr(qy, ctypes.c_int64),
+        level_qty=_ptr(lq, ctypes.c_int64),
+        opp_tick=_ptr(ot, ctypes.c_int32),
+        opp_level_qty=_ptr(oq, ctypes.c_int64),
+        is_far_cancel=_ptr(fc, ctypes.c_uint8),
+        mid_tick=_ptr(md, ctypes.c_double),
+        cage_rel_len=cr_len,
+        cage_rel_ev_idx=_ptr(cr_ev, ctypes.c_int32),
+        cage_rel_side=_ptr(cr_sd, ctypes.c_int8),
+        cage_rel_tick=_ptr(cr_tk, ctypes.c_int32),
+        cage_rel_qty=_ptr(cr_qy, ctypes.c_int64),
+    )
+
+    out_keys = [
+        "bid1_px", "ask1_px", "bid1_qty", "ask1_qty", "bid5_qty", "ask5_qty", "bid10_qty", "ask10_qty",
+        "mid", "micro_price", "weighted_mid", "spread", "bar_vwap", "m4_high", "m4_low",
+        "ofi_1", "ofi_5", "depth_imb_1", "depth_imb_5", "depth_imb_10", "book_slope",
+        "buy_vol", "sell_vol", "big_buy_vol", "big_sell_vol",
+        "add_bid_vol", "add_ask_vol", "cancel_bid_vol", "cancel_ask_vol",
+        "cancel_to_add_ratio", "absorb_ratio",
+        "far_cancel_ask", "far_cancel_bid", "seal_cancel_bid", "seal_cancel_ask",
+        "realized_vol", "trade_count", "buy_trade_count", "sell_trade_count", "add_count", "cancel_count",
+    ]
+    bufs = {k: np.zeros(m, dtype=np.float64) for k in out_keys}
+    out_struct = EventBarOutputs(**{k: _ptr(bufs[k], ctypes.c_double) for k in out_keys})
+
+    c_stops = np.ascontiguousarray(stops, dtype=np.int64)
+    c_segs = np.ascontiguousarray(segment_ids, dtype=np.int8)
+    lib.ta_build_event_bars(
+        ctypes.byref(view),
+        m,
+        _ptr(c_stops, ctypes.c_int64),
+        _ptr(c_segs, ctypes.c_int8),
+        ctypes.byref(out_struct),
+    )
+    return bufs

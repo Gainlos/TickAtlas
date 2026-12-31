@@ -19,6 +19,13 @@ export interface MarketCalendarInfo {
   qtyScale?: number
   qtyUnit?: string
   tickSizeCents?: number
+  priceScale?: number
+  priceDecimals?: number
+  lotSize?: number
+  defaultMakerFeeBps?: number
+  defaultTakerFeeBps?: number
+  defaultStampDutyBps?: number
+  defaultSimQty?: number
 }
 
 export interface DataCapabilities {
@@ -147,6 +154,7 @@ export interface HorizonMetric {
   effectiveSamples?: number
   ic: number
   rankIc: number
+  excessRankIc?: number | null
   icTStat?: number
   signalCount: number
   nonOverlapSignals?: number
@@ -154,6 +162,7 @@ export interface HorizonMetric {
   meanExecBps: number
   nonOverlapMidBps?: number
   nonOverlapExecBps?: number
+  nonOverlapExecTStat?: number
   nonOverlapTakerAfterFeeBps?: number
   execTStat?: number
   takerAfterFeeBps?: number
@@ -171,6 +180,9 @@ export interface ExecConfig {
   maxWaitMs: number
   cancelLatencyMs: number
   chaseOnTimeout: boolean
+  exitMode?: 'taker_sweep' | 'maker_passive'
+  exitMaxWaitMs?: number
+  warmupExcludeS?: number
   simQty?: number
 }
 
@@ -188,20 +200,28 @@ export interface MakerSimPayload {
   exitModel?: string
   reason?: string
   simulatedSignals: number
+  executedSignals?: number
   filledCount: number
   filledPassive?: number
   filledCancelRace?: number
   filledPartial?: number
+  filledPartialOnly?: number
+  filledPartialChase?: number
   filledChase?: number
+  filledChaseOnly?: number
   unfilledCount?: number
+  makerExitPassiveCount?: number
   fillRatePct: number
   avgFillRatioPct?: number
+  totalFilledWeight?: number
+  totalHybridWeight?: number
   totalExecRatePct?: number
   avgWaitMs: number
   avgQueueAhead: number
   makerMidBps: number
   makerNetBps: number
   makerAfterFeeBps?: number
+  expectedMakerAfterFeeBps?: number
   hybridAfterFeeBps?: number
   roundTripCostBps?: number
   takerRoundTripCostBps?: number
@@ -215,6 +235,51 @@ export interface MakerSimPayload {
   execConfig?: ExecConfig
 }
 
+export interface ExecutionAlphaPayload {
+  available: boolean
+  reason?: string
+  stampDutyExcluded?: boolean
+  slices?: number
+  vsTwapBps?: number
+  priceVsTwapBps?: number
+  feeSavedBps?: number
+  vsArrivalBps?: number
+  passiveRatioPct?: number
+  avgWaitMs?: number
+  buyVsTwapBps?: number
+  sellVsTwapBps?: number
+}
+
+export interface PortfolioSimPayload {
+  available: boolean
+  reason?: string
+  mode: 'cn_t0_inventory' | 'cn_long_only' | 'long_short' | string
+  allowShort?: boolean
+  baseInventoryLots?: number
+  maxPositionLots?: number
+  netPnlBps?: number
+  grossPnlBps?: number
+  totalCostBps?: number
+  maxDrawdownBps?: number
+  sharpe?: number
+  winRatePct?: number
+  tradeCount?: number
+  roundTrips?: number
+  turnoverLots?: number
+  maxAbsPosition?: number
+  avgCapitalUtilPct?: number
+  equityCurve?: { tsUs: number; timeStr: string; pnlBps: number; pos: number }[]
+}
+
+export interface BenchmarkSummaryPayload {
+  symbol: string
+  samples: number
+  rawRankIc: number
+  excessRankIc: number
+  betaAdjRankIc: number
+  beta: number
+}
+
 export interface RegimeBreakdownRow {
   key: string
   label: string
@@ -225,6 +290,7 @@ export interface RegimeBreakdownRow {
   meanMidBps: number
   meanExecBps: number
   hitRate: number
+  inSampleWarning?: string
 }
 
 export interface SensitivityCell {
@@ -232,13 +298,19 @@ export interface SensitivityCell {
   th: number
   code: string
   rankIc: number
+  icTStat?: number
+  nonOverlapExecTStat?: number
   meanMidBps: number
   takerExecBps: number
   takerAfterFeeBps: number
   makerNetBps: number
   makerAfterFeeBps: number
+  expectedAfterFeeBps?: number
   fillRatePct: number
+  filledCount?: number
+  usedFallback?: boolean
   signalCount: number
+  nonOverlapSignals?: number
   isCurrent: boolean
 }
 
@@ -257,6 +329,16 @@ export interface Sensitivity2DPayload {
   stabilityScore: number
   verdict: 'robust' | 'moderate' | 'overfit_spike'
   verdictLabel: string
+  multipleTesting?: {
+    trials: number
+    bonferroniAlpha: number
+    bonferroniThresholdT: number
+    bestExecTStat: number
+    bestIcTStat: number
+    bonferroniPassedCount: number
+    bhPassedCount: number
+    warning: string
+  }
 }
 
 export interface QuantileBin {
@@ -290,10 +372,14 @@ export interface DiagnosticsPayload {
   focusHorizonSec: number
   latencyMs: number
   direction: number
+  warmupExcludeS?: number
   focusSummary: HorizonMetric | null
+  benchmark?: BenchmarkSummaryPayload | null
   horizons: HorizonMetric[]
   latencyCurve: LatencyPoint[]
   maker?: MakerSimPayload
+  executionAlpha?: ExecutionAlphaPayload
+  portfolio?: PortfolioSimPayload
   regimes?: RegimeBreakdownRow[]
   quantiles: QuantileBin[]
   distribution: {
@@ -361,6 +447,7 @@ export interface FactorComparePayload {
 
 export interface BatchAlphaPayload {
   name: string
+  source?: string
   grid: string
   focusHorizonSec: number
   latencyMs: number
@@ -381,8 +468,44 @@ export interface BatchAlphaPayload {
     weightedMakerAfterFeeBps?: number
     totalNonOverlapSignals?: number
     totalMakerFills?: number
+    totalMakerFilledWeight?: number
+    sessionSharpeTaker?: number
+    sessionSharpeMaker?: number
+    maxDrawdownTakerBps?: number
+    maxDrawdownMakerBps?: number
+    winSessionRatePct?: number
     cumTakerCurve: number[]
     cumMakerCurve: number[]
+  }
+  crossSectional?: {
+    available: boolean
+    groupCount: number
+    symbolCount: number
+    timestampCount: number
+    meanCsRankIc: number
+    stdCsRankIc: number
+    csIcir: number
+    csTStat: number
+    note: string
+  }
+  isOosSplit?: {
+    available: boolean
+    splitRule?: string
+    icRetentionPct?: number
+    is?: {
+      sessionCount: number
+      meanRankIc: number
+      icir: number
+      weightedTakerAfterFeeBps: number
+      weightedMakerAfterFeeBps: number
+    }
+    oos?: {
+      sessionCount: number
+      meanRankIc: number
+      icir: number
+      weightedTakerAfterFeeBps: number
+      weightedMakerAfterFeeBps: number
+    }
   }
   sessions: {
     sessionId: string
@@ -698,6 +821,7 @@ export interface LiveStockCard {
   exchange: string
   calendar?: string
   currency?: string
+  priceDecimals?: number
   datasetDate?: string
   hasRecordedFiles: boolean
   timeStr: string
@@ -716,6 +840,8 @@ export interface LiveStockCard {
   farAsk5s: number
   farBid5s: number
   sparkline: number[]
+  alphaValue?: number | null
+  alphaSignal?: number
   bids: { price: number; qty: number; orders: number }[]
   asks: { price: number; qty: number; orders: number }[]
 }
@@ -725,6 +851,7 @@ export interface LiveMonitorPayload {
   speed: number
   engine: string
   dataSource?: string
+  attachedAlpha?: { name: string; threshold: number; signalMode: string; direction: number } | null
   stocks: LiveStockCard[]
   alerts: LiveAlert[]
   newAlerts?: LiveAlert[]

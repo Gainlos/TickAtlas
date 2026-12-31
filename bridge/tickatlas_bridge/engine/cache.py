@@ -21,7 +21,7 @@ import numpy as np
 from ..adapters.schema import DataAuditReport, DataCapabilities
 from .orderbook import L3Checkpoint, MarketTape, Primitives100ms, Primitives1s, Pyramid1s, _dict_to_arrow
 
-CACHE_VERSION = "v0.8.0"
+CACHE_VERSION = "v0.9.0"
 
 
 def compute_fingerprint(files: list[str], extra: dict[str, Any]) -> str:
@@ -85,6 +85,8 @@ def save_tape_cache(tape: MarketTape, cache_root: Path, fingerprint: str) -> Pat
         "mid_tick": tape.mid_tick,
         "best_bid_tick": tape.best_bid_tick,
         "best_ask_tick": tape.best_ask_tick,
+        "best_bid_qty": tape.best_bid_qty,
+        "best_ask_qty": tape.best_ask_qty,
         "twap_area": tape.twap_area,
         "twap_covered": tape.twap_covered,
         "l2_offsets": np.array(l2_offsets, dtype=np.int32),
@@ -260,6 +262,8 @@ def load_tape_cache(cache_root: Path, fingerprint: str) -> MarketTape | None:
         mid_tick=z["mid_tick"],
         best_bid_tick=z["best_bid_tick"],
         best_ask_tick=z["best_ask_tick"],
+        best_bid_qty=z["best_bid_qty"],
+        best_ask_qty=z["best_ask_qty"],
         twap_area=z["twap_area"],
         twap_covered=z["twap_covered"],
         l2_checkpoints=l2_cps,

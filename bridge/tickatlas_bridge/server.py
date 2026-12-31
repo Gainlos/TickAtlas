@@ -25,7 +25,7 @@ from .engine.frame import compute_frame
 from .engine.rust_backend import is_rust_available
 from .live.stream import LiveMonitorHub
 
-app = FastAPI(title="TickAtlas Rust + DuckDB Research Bridge", version="0.8.0")
+app = FastAPI(title="TickAtlas Rust + DuckDB Research Bridge", version="0.9.0")
 _DEFAULT_CORS_ORIGINS = [
     "http://127.0.0.1:5186",
     "http://localhost:5186",
@@ -134,6 +134,10 @@ class LoadPathsReq(BaseModel):
     orderColMap: dict[str, str] | None = None
     tradeColMap: dict[str, str] | None = None
     priceScale: str | float = "auto"
+    targetPriceScale: int | None = None
+    prevClose: float | None = None
+    datasetDate: str | None = None
+    isSt: bool = False
     label: str | None = None
     startHour: int = 0
     endHour: int = 4
@@ -154,13 +158,17 @@ class AlphaEvalReq(BaseModel):
     direction: int = 1
     focusHorizon: int = 30
     latencyMs: int = 0
-    feeBps: float = 1.5
+    feeBps: float | None = None
     makerFeeBps: float | None = None
     takerFeeBps: float | None = None
-    stampDutyBps: float = 5.0
+    stampDutyBps: float | None = None
     maxWaitMs: int = 10_000
     cancelLatencyMs: int = 20
     chaseOnTimeout: bool = False
+    exitMode: str = "taker_sweep"
+    exitMaxWaitMs: int = 5_000
+    warmupExcludeS: int = 0
+    benchmarkSessionId: str | None = None
     simQty: int | None = None
 
 
@@ -172,13 +180,16 @@ class AlphaSensitivityReq(BaseModel):
     direction: int = 1
     focusHorizon: int = 30
     latencyMs: int = 0
-    feeBps: float = 1.5
+    feeBps: float | None = None
     makerFeeBps: float | None = None
     takerFeeBps: float | None = None
-    stampDutyBps: float = 5.0
+    stampDutyBps: float | None = None
     maxWaitMs: int = 10_000
     cancelLatencyMs: int = 20
     chaseOnTimeout: bool = False
+    exitMode: str = "taker_sweep"
+    exitMaxWaitMs: int = 5_000
+    warmupExcludeS: int = 0
     simQty: int | None = None
 
 
@@ -188,12 +199,18 @@ class AlphaPushReq(BaseModel):
     values: list[float]
     signals: list[int] | None = None
     factorId: str | None = None
+    grid: str = "1s"
     render: str = "subchart"
     threshold: float = 2.0
     signalMode: str = "symmetric"
+    signalModeExt: str = "impulse"
+    maxStalenessMs: int | None = None
     direction: int = 1
     focusHorizon: int = 30
     latencyMs: int = 0
+    exitMode: str = "taker_sweep"
+    warmupExcludeS: int = 0
+    benchmarkSessionId: str | None = None
 
 
 class AlphaSideloadPathReq(BaseModel):
@@ -202,9 +219,12 @@ class AlphaSideloadPathReq(BaseModel):
     valueCol: str | None = None
     signalCol: str | None = None
     name: str | None = None
+    grid: str = "1s"
     render: str = "subchart"
     threshold: float = 2.0
     signalMode: str = "symmetric"
+    signalModeExt: str = "impulse"
+    maxStalenessMs: int | None = None
     direction: int = 1
 
 
@@ -225,6 +245,49 @@ class BatchAlphaReq(BaseModel):
     direction: int = 1
     focusHorizon: int = 30
     latencyMs: int = 0
+    feeBps: float | None = None
+    makerFeeBps: float | None = None
+    takerFeeBps: float | None = None
+    stampDutyBps: float | None = None
+    maxWaitMs: int = 10_000
+    cancelLatencyMs: int = 20
+    chaseOnTimeout: bool = False
+    exitMode: str = "taker_sweep"
+    exitMaxWaitMs: int = 5_000
+    warmupExcludeS: int = 0
+    simQty: int | None = None
+    oosSplitRatio: float | None = None
+    oosSplitDate: str | None = None
+
+
+class OfflinePanelReq(BaseModel):
+    code: str
+    name: str = "离线缓存 Panel 批量 Alpha"
+    grid: str = "1s"
+    threshold: float = 2.0
+    signalMode: str = "upper"
+    direction: int = 1
+    focusHorizon: int = 30
+    latencyMs: int = 0
+    symbols: list[str] | None = None
+    exchange: str | None = None
+    dateFrom: str | None = None
+    dateTo: str | None = None
+    fingerprints: list[str] | None = None
+    limit: int | None = None
+    feeBps: float | None = None
+    makerFeeBps: float | None = None
+    takerFeeBps: float | None = None
+    stampDutyBps: float | None = None
+    maxWaitMs: int = 10_000
+    cancelLatencyMs: int = 20
+    chaseOnTimeout: bool = False
+    exitMode: str = "taker_sweep"
+    exitMaxWaitMs: int = 5_000
+    warmupExcludeS: int = 0
+    simQty: int | None = None
+    oosSplitRatio: float | None = None
+    oosSplitDate: str | None = None
 
 
 class FillsPushReq(BaseModel):
@@ -243,7 +306,19 @@ class LiveIngestReq(BaseModel):
     symbol: str
     exchange: str = "SZSE"
     name: str | None = None
+    prevClose: float | None = None
+    datasetDate: str = ""
+    isSt: bool = False
+    targetPriceScale: int | None = None
     events: list[dict[str, Any]]
+
+
+class LiveAttachAlphaReq(BaseModel):
+    name: str = "Live Alpha"
+    code: str
+    threshold: float = 2.0
+    signalMode: str = "symmetric"
+    direction: int = 1
 
 
 # --- Core & Ingestion Endpoints ---
@@ -251,7 +326,7 @@ class LiveIngestReq(BaseModel):
 def health() -> dict[str, Any]:
     return {
         "ok": True,
-        "version": "0.7.0",
+        "version": "0.9.0",
         "engine": "rust-l3-core" if is_rust_available() else "python-duckdb",
         "rustAccelerated": is_rust_available(),
         "defaultDataSource": "NASDAQ TotalView-ITCH (LOBSTER Real L3)",
@@ -344,7 +419,9 @@ def load_paths(req: LoadPathsReq) -> dict[str, Any]:
                 symbol=req.symbol,
                 start_min=req.startMin,
                 end_min=req.endMin,
+                dataset_date=req.datasetDate,
                 tick_size_cents=req.tickSizeCents,
+                target_price_scale=req.targetPriceScale,
                 label=req.label,
             )
         elif req.mode == "binance" or ex_u in ("BINANCE", "BINANCE_FUTURES", "TARDIS"):
@@ -352,9 +429,11 @@ def load_paths(req: LoadPathsReq) -> dict[str, Any]:
                 req.orderCsv,
                 trades_path=req.tradeCsv or None,
                 symbol=req.symbol,
+                dataset_date=req.datasetDate,
                 start_hour=req.startHour,
                 end_hour=req.endHour,
                 market=req.market,
+                target_price_scale=req.targetPriceScale,
                 label=req.label,
             )
         elif req.mode == "lobster" or ex_u in ("LOBSTER", "NASDAQ"):
@@ -362,6 +441,7 @@ def load_paths(req: LoadPathsReq) -> dict[str, Any]:
                 req.orderCsv,
                 orderbook_csv=req.tradeCsv or None,
                 symbol=req.symbol,
+                dataset_date=req.datasetDate,
                 label=req.label,
             )
         elif req.tradeCsv and req.mode != "mbp":
@@ -373,10 +453,22 @@ def load_paths(req: LoadPathsReq) -> dict[str, Any]:
                 order_col_map=req.orderColMap,
                 trade_col_map=req.tradeColMap,
                 price_scale=req.priceScale,
+                target_price_scale=req.targetPriceScale,
+                prev_close_yuan=req.prevClose,
+                dataset_date=req.datasetDate,
+                is_st=req.isSt,
                 label=req.label,
             )
         elif req.mode == "mbp" or ex_u == "MBP":
-            sess = store.load_mbp_snapshot(req.orderCsv, symbol=req.symbol, price_scale=req.priceScale, label=req.label)
+            sess = store.load_mbp_snapshot(
+                req.orderCsv,
+                symbol=req.symbol,
+                price_scale=req.priceScale,
+                target_price_scale=req.targetPriceScale,
+                prev_close_yuan=req.prevClose,
+                dataset_date=req.datasetDate,
+                label=req.label,
+            )
         else:
             info = inspect_csv_headers(req.orderCsv)
             if info["guessedExchange"] == "cme_mbo":
@@ -385,7 +477,9 @@ def load_paths(req: LoadPathsReq) -> dict[str, Any]:
                     symbol=req.symbol,
                     start_min=req.startMin,
                     end_min=req.endMin,
+                    dataset_date=req.datasetDate,
                     tick_size_cents=req.tickSizeCents,
+                    target_price_scale=req.targetPriceScale,
                     label=req.label,
                 )
             elif info["guessedExchange"] == "binance":
@@ -393,17 +487,34 @@ def load_paths(req: LoadPathsReq) -> dict[str, Any]:
                     req.orderCsv,
                     trades_path=req.tradeCsv or None,
                     symbol=req.symbol,
+                    dataset_date=req.datasetDate,
                     start_hour=req.startHour,
                     end_hour=req.endHour,
                     market=req.market,
+                    target_price_scale=req.targetPriceScale,
                     label=req.label,
                 )
             elif info["guessedExchange"] == "lobster":
-                sess = store.load_lobster_paths(req.orderCsv, symbol=req.symbol, label=req.label)
+                sess = store.load_lobster_paths(req.orderCsv, symbol=req.symbol, dataset_date=req.datasetDate, label=req.label)
             elif info["guessedExchange"] == "mbp":
-                sess = store.load_mbp_snapshot(req.orderCsv, symbol=req.symbol, price_scale=req.priceScale, label=req.label)
+                sess = store.load_mbp_snapshot(
+                    req.orderCsv,
+                    symbol=req.symbol,
+                    price_scale=req.priceScale,
+                    target_price_scale=req.targetPriceScale,
+                    prev_close_yuan=req.prevClose,
+                    dataset_date=req.datasetDate,
+                    label=req.label,
+                )
             else:
-                sess = store.load_single_mbo(req.orderCsv, symbol=req.symbol, label=req.label)
+                sess = store.load_single_mbo(
+                    req.orderCsv,
+                    symbol=req.symbol,
+                    target_price_scale=req.targetPriceScale,
+                    prev_close_yuan=req.prevClose,
+                    dataset_date=req.datasetDate,
+                    label=req.label,
+                )
         _seed_default_alpha(sess)
         return sess.summary()
     except Exception as exc:
@@ -416,34 +527,60 @@ async def load_upload(
     trade_file: UploadFile | None = File(None),
     exchange: str = Form("auto"),
     symbol: str | None = Form(None),
+    prev_close: float | None = Form(None),
+    target_price_scale: int | None = Form(None),
 ) -> dict[str, Any]:
     tmp_dir = Path(tempfile.mkdtemp(prefix="tickatlas_upload_"))
     order_path = tmp_dir / (order_file.filename or "orders.csv")
     order_path.write_bytes(await order_file.read())
-    try:
+    trade_path: Path | None = None
+    if trade_file is not None:
+        trade_path = tmp_dir / (trade_file.filename or "trades.csv")
+        trade_path.write_bytes(await trade_file.read())
+
+    def _run_upload() -> dict[str, Any]:
         ex_u = exchange.upper()
         if ex_u in ("LOBSTER", "NASDAQ"):
-            ob_path = None
-            if trade_file is not None:
-                ob_path = tmp_dir / (trade_file.filename or "orderbook.csv")
-                ob_path.write_bytes(await trade_file.read())
-            sess = store.load_lobster_paths(str(order_path), orderbook_csv=str(ob_path) if ob_path else None, symbol=symbol or None)
-        elif trade_file is not None:
-            trade_path = tmp_dir / (trade_file.filename or "trades.csv")
-            trade_path.write_bytes(await trade_file.read())
-            sess = store.load_dual_csv(str(order_path), str(trade_path), exchange=exchange, symbol=symbol or None)
+            sess = store.load_lobster_paths(str(order_path), orderbook_csv=str(trade_path) if trade_path else None, symbol=symbol or None)
+        elif trade_path is not None:
+            sess = store.load_dual_csv(
+                str(order_path),
+                str(trade_path),
+                exchange=exchange,
+                symbol=symbol or None,
+                prev_close_yuan=prev_close,
+                target_price_scale=target_price_scale,
+            )
         elif ex_u == "MBP":
-            sess = store.load_mbp_snapshot(str(order_path), symbol=symbol or None)
+            sess = store.load_mbp_snapshot(
+                str(order_path),
+                symbol=symbol or None,
+                prev_close_yuan=prev_close,
+                target_price_scale=target_price_scale,
+            )
         else:
             guessed = inspect_csv_headers(str(order_path))["guessedExchange"]
             if guessed == "lobster":
                 sess = store.load_lobster_paths(str(order_path), symbol=symbol or None)
             elif guessed == "mbp":
-                sess = store.load_mbp_snapshot(str(order_path), symbol=symbol or None)
+                sess = store.load_mbp_snapshot(
+                    str(order_path),
+                    symbol=symbol or None,
+                    prev_close_yuan=prev_close,
+                    target_price_scale=target_price_scale,
+                )
             else:
-                sess = store.load_single_mbo(str(order_path), symbol=symbol or None)
+                sess = store.load_single_mbo(
+                    str(order_path),
+                    symbol=symbol or None,
+                    prev_close_yuan=prev_close,
+                    target_price_scale=target_price_scale,
+                )
         _seed_default_alpha(sess)
         return sess.summary()
+
+    try:
+        return await asyncio.to_thread(_run_upload)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -572,6 +709,7 @@ def get_events(
             start_p = max(0, end_p - page_size)
             idxs = [int(sub[j]) for j in range(end_p - 1, start_p - 1, -1)]
 
+        px_scale = float(max(1, get_calendar(tape.calendar).price_scale))
         rows = []
         for idx in idxs:
             kd = int(tape.kind[idx])
@@ -586,7 +724,7 @@ def get_events(
                 "kindLabel": ("新增", "成交", "撤单")[kd],
                 "side": int(tape.side[idx]),
                 "aggressor": int(tape.aggressor[idx]),
-                "price": int(tape.tick[idx]) / 100.0,
+                "price": int(tape.tick[idx]) / px_scale,
                 "qty": int(tape.qty[idx]),
                 "left": int(tape.order_left[idx]),
                 "levelQty": max(0, int(tape.level_qty[idx])),
@@ -615,12 +753,15 @@ def get_alpha_templates() -> dict[str, Any]:
         "templates": ALPHA_TEMPLATES,
         "grids": list(VALID_GRIDS),
         "columns": [
-            "mid", "micro_price", "spread", "vwap", "twap",
+            "mid", "micro_price", "weighted_mid", "spread", "rel_spread_bps", "vwap", "bar_vwap", "twap",
+            "bid1_px", "ask1_px",
             "bid1_qty", "ask1_qty", "bid5_qty", "ask5_qty", "bid10_qty", "ask10_qty",
-            "buy_vol", "sell_vol", "total_vol", "cvd",
-            "cancel_bid_vol", "cancel_ask_vol", "cancel_vol",
-            "ofi_1", "ofi_5", "depth_imb_1", "depth_imb_5",
-            "absorb_ratio", "far_cancel_ask", "far_cancel_bid", "seal_cancel_bid", "seal_cancel_ask",
+            "buy_vol", "sell_vol", "total_vol", "big_buy_vol", "big_sell_vol", "cvd",
+            "add_bid_vol", "add_ask_vol", "cancel_bid_vol", "cancel_ask_vol", "cancel_vol", "cancel_to_add_ratio",
+            "ofi_1", "ofi_5", "depth_imb_1", "depth_imb_5", "depth_imb_10", "book_slope",
+            "absorb_ratio", "realized_vol",
+            "trade_count", "buy_trade_count", "sell_trade_count", "add_count", "cancel_count",
+            "far_cancel_ask", "far_cancel_bid", "seal_cancel_bid", "seal_cancel_ask",
         ],
         "ops": [
             "ops.rolling_sum(x, w)", "ops.rolling_mean(x, w)", "ops.rolling_std(x, w)",
@@ -634,7 +775,8 @@ def get_alpha_templates() -> dict[str, Any]:
 @app.post("/api/sessions/{sid}/alpha/eval")
 async def eval_alpha(sid: str, req: AlphaEvalReq) -> dict[str, Any]:
     try:
-        rec = store.eval_formula(
+        rec = await asyncio.to_thread(
+            store.eval_formula,
             sid,
             code=req.code,
             name=req.name,
@@ -653,6 +795,10 @@ async def eval_alpha(sid: str, req: AlphaEvalReq) -> dict[str, Any]:
             max_wait_ms=req.maxWaitMs,
             cancel_latency_ms=req.cancelLatencyMs,
             chase_on_timeout=req.chaseOnTimeout,
+            exit_mode=req.exitMode,
+            exit_max_wait_ms=req.exitMaxWaitMs,
+            warmup_exclude_s=req.warmupExcludeS,
+            benchmark_session_id=req.benchmarkSessionId,
             sim_qty=req.simQty,
         )
         meta = rec.to_meta()
@@ -681,6 +827,9 @@ def alpha_sensitivity(sid: str, req: AlphaSensitivityReq) -> dict[str, Any]:
             max_wait_ms=req.maxWaitMs,
             cancel_latency_ms=req.cancelLatencyMs,
             chase_on_timeout=req.chaseOnTimeout,
+            exit_mode=req.exitMode,
+            exit_max_wait_ms=req.exitMaxWaitMs,
+            warmup_exclude_s=req.warmupExcludeS,
             sim_qty=req.simQty,
         )
     except Exception as exc:
@@ -690,20 +839,27 @@ def alpha_sensitivity(sid: str, req: AlphaSensitivityReq) -> dict[str, Any]:
 @app.post("/api/sessions/{sid}/alpha/push")
 async def push_alpha(sid: str, req: AlphaPushReq) -> dict[str, Any]:
     try:
-        rec = store.register_external_factor(
+        rec = await asyncio.to_thread(
+            store.register_external_factor,
             sid,
             name=req.name,
             timestamps=req.timestamps,
             values=req.values,
             signals=req.signals,
             factor_id=req.factorId,
+            grid=req.grid,
             render=req.render,
             threshold=req.threshold,
             signal_mode=req.signalMode,
+            signal_mode_ext=req.signalModeExt,
+            max_staleness_ms=req.maxStalenessMs,
             direction=req.direction,
             provenance="python_sdk",
             focus_horizon=req.focusHorizon,
             latency_ms=req.latencyMs,
+            exit_mode=req.exitMode,
+            warmup_exclude_s=req.warmupExcludeS,
+            benchmark_session_id=req.benchmarkSessionId,
         )
         meta = rec.to_meta()
         await _broadcast(sid, {"type": "factor_updated", "factor": meta, "activeFactorId": rec.id})
@@ -715,16 +871,20 @@ async def push_alpha(sid: str, req: AlphaPushReq) -> dict[str, Any]:
 @app.post("/api/sessions/{sid}/alpha/sideload-path")
 async def sideload_alpha_path(sid: str, req: AlphaSideloadPathReq) -> dict[str, Any]:
     try:
-        rec = store.sideload_factor_file(
+        rec = await asyncio.to_thread(
+            store.sideload_factor_file,
             sid,
             file_path=req.path,
             time_col=req.timeCol,
             value_col=req.valueCol,
             signal_col=req.signalCol,
             name=req.name,
+            grid=req.grid,
             render=req.render,
             threshold=req.threshold,
             signal_mode=req.signalMode,
+            signal_mode_ext=req.signalModeExt,
+            max_staleness_ms=req.maxStalenessMs,
             direction=req.direction,
         )
         meta = rec.to_meta()
@@ -739,15 +899,29 @@ async def sideload_alpha_upload(
     sid: str,
     file: UploadFile = File(...),
     name: str | None = Form(None),
+    grid: str = Form("1s"),
     render: str = Form("subchart"),
     threshold: float = Form(2.0),
     direction: int = Form(1),
+    max_staleness_ms: int | None = Form(None),
+    signal_mode_ext: str = Form("impulse"),
 ) -> dict[str, Any]:
     tmp_dir = Path(tempfile.mkdtemp(prefix="tickatlas_factor_"))
     p = tmp_dir / (file.filename or "factor.csv")
     p.write_bytes(await file.read())
     try:
-        rec = store.sideload_factor_file(sid, file_path=str(p), name=name or None, render=render, threshold=threshold, direction=direction)
+        rec = await asyncio.to_thread(
+            store.sideload_factor_file,
+            sid,
+            file_path=str(p),
+            name=name or None,
+            grid=grid,
+            render=render,
+            threshold=threshold,
+            signal_mode_ext=signal_mode_ext,
+            max_staleness_ms=max_staleness_ms,
+            direction=direction,
+        )
         meta = rec.to_meta()
         await _broadcast(sid, {"type": "factor_updated", "factor": meta, "activeFactorId": rec.id})
         return meta
@@ -791,13 +965,17 @@ def diagnose_alpha(
     focus_horizon: int = Query(30),
     latency_ms: int = Query(0),
     direction: int | None = Query(None),
-    fee_bps: float = Query(1.5),
+    fee_bps: float | None = Query(None),
     maker_fee_bps: float | None = Query(None),
     taker_fee_bps: float | None = Query(None),
-    stamp_duty_bps: float = Query(5.0),
+    stamp_duty_bps: float | None = Query(None),
     max_wait_ms: int = Query(10_000),
     cancel_latency_ms: int = Query(20),
     chase_on_timeout: bool = Query(False),
+    exit_mode: str = Query("taker_sweep"),
+    exit_max_wait_ms: int = Query(5_000),
+    warmup_exclude_s: int = Query(0),
+    benchmark_session_id: str | None = Query(None),
     sim_qty: int | None = Query(None),
 ) -> dict[str, Any]:
     try:
@@ -806,6 +984,7 @@ def diagnose_alpha(
             raise HTTPException(status_code=404, detail="因子不存在")
         rec = sess.factors[fid]
         d = rec.direction if direction is None else direction
+        bm_tape = store.get(benchmark_session_id).tape if benchmark_session_id else None
         diag = diagnose_factor(
             sess.tape,
             rec.values,
@@ -824,6 +1003,10 @@ def diagnose_alpha(
             max_wait_ms=max_wait_ms,
             cancel_latency_ms=cancel_latency_ms,
             chase_on_timeout=chase_on_timeout,
+            exit_mode=exit_mode,
+            exit_max_wait_ms=exit_max_wait_ms,
+            warmup_exclude_s=warmup_exclude_s,
+            benchmark_tape=bm_tape,
             sim_qty=sim_qty,
         )
         rec.diagnostics = diag
@@ -858,6 +1041,60 @@ def batch_alpha_eval(req: BatchAlphaReq) -> dict[str, Any]:
             direction=req.direction,
             focus_horizon=req.focusHorizon,
             latency_ms=req.latencyMs,
+            fee_bps=req.feeBps,
+            maker_fee_bps=req.makerFeeBps,
+            taker_fee_bps=req.takerFeeBps,
+            stamp_duty_bps=req.stampDutyBps,
+            max_wait_ms=req.maxWaitMs,
+            cancel_latency_ms=req.cancelLatencyMs,
+            chase_on_timeout=req.chaseOnTimeout,
+            exit_mode=req.exitMode,
+            exit_max_wait_ms=req.exitMaxWaitMs,
+            warmup_exclude_s=req.warmupExcludeS,
+            sim_qty=req.simQty,
+            oos_split_ratio=req.oosSplitRatio,
+            oos_split_date=req.oosSplitDate,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/cache/sessions")
+def get_cached_sessions() -> dict[str, Any]:
+    return {"sessions": store.list_cached_sessions()}
+
+
+@app.post("/api/alpha/panel")
+def offline_panel_eval(req: OfflinePanelReq) -> dict[str, Any]:
+    try:
+        return store.offline_panel(
+            code=req.code,
+            name=req.name,
+            grid=req.grid,
+            threshold=req.threshold,
+            signal_mode=req.signalMode,
+            direction=req.direction,
+            focus_horizon=req.focusHorizon,
+            latency_ms=req.latencyMs,
+            symbols=req.symbols,
+            exchange=req.exchange,
+            date_from=req.dateFrom,
+            date_to=req.dateTo,
+            fingerprints=req.fingerprints,
+            limit=req.limit,
+            fee_bps=req.feeBps,
+            maker_fee_bps=req.makerFeeBps,
+            taker_fee_bps=req.takerFeeBps,
+            stamp_duty_bps=req.stampDutyBps,
+            max_wait_ms=req.maxWaitMs,
+            cancel_latency_ms=req.cancelLatencyMs,
+            chase_on_timeout=req.chaseOnTimeout,
+            exit_mode=req.exitMode,
+            exit_max_wait_ms=req.exitMaxWaitMs,
+            warmup_exclude_s=req.warmupExcludeS,
+            sim_qty=req.simQty,
+            oos_split_ratio=req.oosSplitRatio,
+            oos_split_date=req.oosSplitDate,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -866,14 +1103,14 @@ def batch_alpha_eval(req: BatchAlphaReq) -> dict[str, Any]:
 @app.post("/api/sessions/{sid}/fills/push")
 async def push_fills(sid: str, req: FillsPushReq) -> dict[str, Any]:
     try:
-        fills = store.push_fills(sid, req.fills)
+        fills = await asyncio.to_thread(store.push_fills, sid, req.fills)
         await _broadcast(sid, {"type": "fills_updated", "fills": fills[:500]})
         return {"count": len(fills), "fills": fills[:500]}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-# --- v0.6 Same-Engine Live Streaming Terminal & Alert Bus Endpoints ---
+# --- v0.9 Same-Engine Live Streaming Terminal, Live Alpha & Alert Bus Endpoints ---
 @app.get("/api/live/status")
 def live_status() -> dict[str, Any]:
     return live_hub.snapshot_all()
@@ -893,9 +1130,44 @@ async def live_stop() -> dict[str, Any]:
     return snap
 
 
+@app.post("/api/live/attach-alpha")
+async def live_attach_alpha(req: LiveAttachAlphaReq) -> dict[str, Any]:
+    try:
+        res = live_hub.attach_alpha(
+            name=req.name,
+            code=req.code,
+            threshold=req.threshold,
+            signal_mode=req.signalMode,
+            direction=req.direction,
+        )
+        snap = live_hub.snapshot_all()
+        await _broadcast_live({**snap, "type": "live_tick"})
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/live/attach-alpha")
+async def live_detach_alpha() -> dict[str, Any]:
+    res = live_hub.detach_alpha()
+    snap = live_hub.snapshot_all()
+    await _broadcast_live({**snap, "type": "live_tick"})
+    return res
+
+
 @app.post("/api/live/ingest")
 async def live_ingest(req: LiveIngestReq) -> dict[str, Any]:
-    res = live_hub.ingest_external(req.symbol, req.events, exchange=req.exchange, name=req.name)
+    res = await asyncio.to_thread(
+        live_hub.ingest_external,
+        req.symbol,
+        req.events,
+        exchange=req.exchange,
+        name=req.name,
+        prev_close_yuan=req.prevClose,
+        dataset_date=req.datasetDate,
+        is_st=req.isSt,
+        target_price_scale=req.targetPriceScale,
+    )
     snap = live_hub.snapshot_all()
     snap["type"] = "live_tick"
     snap["newAlerts"] = res["alerts"]

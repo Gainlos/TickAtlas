@@ -4,14 +4,14 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#080c14" />
-    <title>TickAtlas v0.7 · Rust L3 多市场微结构与 QR Alpha 工作台</title>
+    <title>TickAtlas v0.9 · Rust L3 多市场微结构与 QR Alpha 工作台</title>
     <link rel="icon" href="/mark.svg" />
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
     <header class="topbar">
       <div class="brand-group">
-        <div class="brand"><img src="/mark.svg" width="24" height="24" alt="" />TickAtlas <span class="ver">v0.7</span></div>
+        <div class="brand"><img src="/mark.svg" width="24" height="24" alt="" />TickAtlas <span class="ver">v0.9</span></div>
         <div class="seg mode-seg" role="group" aria-label="系统运行模式">
           <button type="button" id="btnModeResearch" class="active">盘后研究</button>
           <button type="button" id="btnModeLive"><i id="liveNavDot" class="live-dot"></i>盘中监控</button>
@@ -269,7 +269,7 @@
                   </div>
                 </div>
                 <div class="ops-ref mono">
-                  <b>cols:</b> mid, micro_price, spread, vwap, buy_vol, sell_vol, cvd, ofi_1, ofi_5, cancel_bid_vol, cancel_ask_vol, ask1_qty, bid1_qty, depth_imb_5, far_cancel_ask, far_cancel_bid, seal_cancel_bid, seal_cancel_ask
+                  <b>cols:</b> mid, micro_price, weighted_mid, spread, rel_spread_bps, vwap, bar_vwap, twap, buy_vol, sell_vol, big_buy_vol, big_sell_vol, cvd, ofi_1, ofi_5, book_slope, cancel_to_add_ratio, realized_vol, trade_count, ask1_qty, bid1_qty, depth_imb_5, far_cancel_ask, seal_cancel_bid
                   &nbsp;|&nbsp;
                   <b>ops:</b> rolling_sum / rolling_mean / rolling_max / rolling_std / diff / shift(≥0) / ema / zscore / where / log1p
                 </div>
@@ -404,9 +404,14 @@
                 <select id="execFeePreset" aria-label="费率模型">
                   <option value="us_nasdaq" selected>美股 NASDAQ (M -0.2 / T +0.3bp)</option>
                   <option value="cme_futures">CME 期货 (费0.05bp/边 · 5手)</option>
+                  <option value="binance_spot">Binance 现货 (M 1 / T 2.5bp)</option>
                   <option value="ashare">A股实盘 (印5+佣1.5bp · 100股)</option>
-                  <option value="etf">ETF/免印花 (佣1bp)</option>
+                  <option value="etf">A股 ETF (免印花 · 佣0.5bp)</option>
                   <option value="zero">理论零费率 (0bp)</option>
+                </select>
+                <select id="execExitMode" aria-label="Maker 平仓出场方式">
+                  <option value="taker_sweep" selected>Taker 扫单出</option>
+                  <option value="maker_passive">Maker 被动出</option>
                 </select>
                 <select id="execChase" aria-label="挂单超时策略">
                   <option value="0" selected>纯 Maker 排队</option>
@@ -422,6 +427,9 @@
                   <option value="20" selected>撤单竞态 20ms</option>
                   <option value="100">撤单竞态 100ms</option>
                 </select>
+                <select id="diagBenchmark" aria-label="基准收益中性化">
+                  <option value="">基准中性: 关闭</option>
+                </select>
               </div>
               <div id="alphaLabBody"></div>
             </div>
@@ -430,8 +438,11 @@
           <div role="tabpanel" id="panelBatchLab" aria-labelledby="tabBatchLab" class="right-panel-body" hidden>
             <div class="panel-inner lab-wrap">
               <div class="batch-head-bar">
-                <span class="muted">真实多股 / 跨日稳健性检验</span>
-                <button type="button" id="btnBatchRerun" class="primary-btn">重新跑批量 ICIR</button>
+                <span class="muted">多股 / 跨日 / 离线缓存 Panel 检验</span>
+                <div style="display:flex;gap:6px">
+                  <button type="button" id="btnBatchPanel" class="outline-btn" title="流式读取磁盘全部 v0.9 缓存会话（O(1) 内存）">离线 Panel</button>
+                  <button type="button" id="btnBatchRerun" class="primary-btn">批量 ICIR</button>
+                </div>
               </div>
               <div id="batchLabBody"></div>
             </div>
@@ -457,7 +468,8 @@
           </label>
         </div>
         <div class="live-bar-right">
-          <span class="mono muted">外部网关推流接口: <code>POST /api/live/ingest</code></span>
+          <button type="button" id="btnLiveAttachAlpha" class="outline-btn" title="将当前 Alpha 编辑器中的因果公式实时挂载至盘中告警总线">挂载当前 Alpha</button>
+          <span class="mono muted">外部网关: <code>POST /api/live/ingest</code></span>
           <button type="button" id="btnBackResearch" class="outline-btn">返回研究工作台</button>
         </div>
       </div>
@@ -503,13 +515,26 @@
               </select>
             </label>
             <label>股票代码过滤（可选）
-              <input id="importSymbol" type="text" placeholder="如 000725.SZ / 300059.SZ" />
+              <input id="importSymbol" type="text" placeholder="如 000725.SZ / 510300.SH" />
             </label>
-            <label>价格缩放
+            <label>原始价格缩放
               <select id="importPriceScale">
                 <option value="auto" selected>自动</option>
                 <option value="1">元 (÷1)</option>
                 <option value="10000">定点整数 (÷10000)</option>
+              </select>
+            </label>
+          </div>
+          <div class="form-row inline-2">
+            <label>昨收价 Prev Close（可选，用于精确涨跌停价）
+              <input id="importPrevClose" type="number" step="0.001" placeholder="如 10.50 或 ETF 3.850" />
+            </label>
+            <label>盘口精度刻度 (price_scale)
+              <select id="importTargetScale">
+                <option value="" selected>自动 (股票 0.01 / ETF 0.001)</option>
+                <option value="100">0.01 (普通股票/期货)</option>
+                <option value="1000">0.001 (A股 ETF/基金)</option>
+                <option value="10000">0.0001 (4位小数国债/山寨币)</option>
               </select>
             </label>
           </div>

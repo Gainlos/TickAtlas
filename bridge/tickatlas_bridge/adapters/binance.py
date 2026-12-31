@@ -30,7 +30,7 @@ import numpy as np
 from ..engine.clock import SECOND, get_calendar, make_crypto_calendar_id
 from ..engine.rust_backend import normalize_binance_l2_rust
 from .dual_csv import RawMergedStream
-from .schema import DataAuditReport, DataCapabilities
+from .schema import DataAuditReport, DataCapabilities, infer_target_price_scale
 
 TARDIS_BASE = "https://datasets.tardis.dev/v1"
 
@@ -117,11 +117,12 @@ def ensure_binance_files(
     return l2_gz, tr_gz, info
 
 
-def _ensure_typed_parquet(src: Path, kind: str, qty_scale: int) -> Path:
+def _ensure_typed_parquet(src: Path, kind: str, qty_scale: int, price_scale: int = 100) -> Path:
     """Convert large Tardis .csv.gz once into compact typed ZSTD Parquet for fast multi-slice pushdown."""
     if src.suffix.lower() == ".parquet" or src.stat().st_size < 4 * 1024 * 1024:
         return src
-    pq_path = src.with_name(f"{src.stem.replace('.csv', '')}_typed_q{qty_scale}.parquet")
+    p_suffix = f"_p{price_scale}" if price_scale != 100 else ""
+    pq_path = src.with_name(f"{src.stem.replace('.csv', '')}_typed_q{qty_scale}{p_suffix}.parquet")
     if pq_path.exists() and pq_path.stat().st_size > 10_000:
         return pq_path
     tmp_pq = pq_path.with_suffix(".parquet.part")
@@ -136,7 +137,7 @@ def _ensure_typed_parquet(src: Path, kind: str, qty_scale: int) -> Path:
                         CAST(timestamp AS BIGINT) AS ts_us,
                         CAST(is_snapshot AS BOOLEAN) AS is_snap,
                         CASE WHEN lower(side) = 'bid' THEN 1::TINYINT ELSE (-1)::TINYINT END AS side,
-                        CAST(ROUND(CAST(price AS DOUBLE) * 100.0) AS INTEGER) AS tick,
+                        CAST(ROUND(CAST(price AS DOUBLE) * {price_scale}.0) AS INTEGER) AS tick,
                         CAST(ROUND(CAST(amount AS DOUBLE) * {qty_scale}.0) AS BIGINT) AS qty
                     FROM read_csv('{src.as_posix()}', header=true)
                     WHERE price IS NOT NULL AND amount IS NOT NULL
@@ -151,7 +152,7 @@ def _ensure_typed_parquet(src: Path, kind: str, qty_scale: int) -> Path:
                         row_number() OVER () AS rn,
                         CAST(timestamp AS BIGINT) AS ts_us,
                         CASE WHEN lower(side) = 'buy' THEN 1::TINYINT ELSE (-1)::TINYINT END AS side,
-                        CAST(ROUND(CAST(price AS DOUBLE) * 100.0) AS INTEGER) AS tick,
+                        CAST(ROUND(CAST(price AS DOUBLE) * {price_scale}.0) AS INTEGER) AS tick,
                         CAST(ROUND(CAST(amount AS DOUBLE) * {qty_scale}.0) AS BIGINT) AS qty
                     FROM read_csv('{src.as_posix()}', header=true)
                     WHERE price IS NOT NULL AND amount IS NOT NULL
@@ -163,6 +164,24 @@ def _ensure_typed_parquet(src: Path, kind: str, qty_scale: int) -> Path:
     except Exception:
         tmp_pq.unlink(missing_ok=True)
         raise
+    finally:
+        con.close()
+
+
+def _detect_binance_price_scale(l2_p: Path, sym: str, requested: int | None) -> int:
+    if requested is not None and int(requested) >= 100:
+        return int(requested)
+    if l2_p.suffix.lower() == ".parquet":
+        return 100
+    con = duckdb.connect(":memory:")
+    try:
+        rows = con.execute(
+            f"SELECT CAST(price AS DOUBLE) FROM read_csv('{l2_p.as_posix()}', header=true) WHERE price IS NOT NULL LIMIT 250"
+        ).fetchall()
+        samples = [float(r[0]) for r in rows if r[0] is not None and float(r[0]) > 0]
+        return infer_target_price_scale(samples, symbol=sym, is_etf=False, requested=requested)
+    except Exception:
+        return 100
     finally:
         con.close()
 
@@ -184,6 +203,7 @@ def load_binance_tardis_slice(
     end_hour: int = 4,
     market: str = "spot",
     max_keep_levels: int = 40,
+    target_price_scale: int | None = None,
 ) -> RawMergedStream:
     """Load an exact microsecond raw-tick UTC slice from Binance Tardis L2 + trades CSV/CSV.GZ/Parquet."""
     l2_p = Path(l2_path).expanduser().resolve()
@@ -198,13 +218,14 @@ def load_binance_tardis_slice(
 
     sym = (symbol or l2_p.name.split("_")[0].split(".")[0] or "BTCUSDT").upper()
     base_asset = _infer_base_asset(sym)
-    cal_id = make_crypto_calendar_id(h0, h1, base_asset)
+    px_scale = _detect_binance_price_scale(l2_p, sym, target_price_scale)
+    cal_id = make_crypto_calendar_id(h0, h1, base_asset, price_scale=px_scale)
     cal = get_calendar(cal_id)
     qty_scale = cal.qty_scale
 
     # Stage large .csv.gz archives once as typed ZSTD Parquet for fast multi-slice queries
-    l2_src = _ensure_typed_parquet(l2_p, "l2", qty_scale)
-    tr_src = _ensure_typed_parquet(tr_p, "trades", qty_scale) if tr_p is not None else None
+    l2_src = _ensure_typed_parquet(l2_p, "l2", qty_scale, price_scale=px_scale)
+    tr_src = _ensure_typed_parquet(tr_p, "trades", qty_scale, price_scale=px_scale) if tr_p is not None else None
 
     con = duckdb.connect(":memory:")
     try:
@@ -219,7 +240,7 @@ def load_binance_tardis_slice(
                     CAST(timestamp AS BIGINT) AS ts_us,
                     CAST(is_snapshot AS BOOLEAN) AS is_snap,
                     CASE WHEN lower(side) = 'bid' THEN 1::TINYINT ELSE (-1)::TINYINT END AS side,
-                    CAST(ROUND(CAST(price AS DOUBLE) * 100.0) AS INTEGER) AS tick,
+                    CAST(ROUND(CAST(price AS DOUBLE) * {px_scale}.0) AS INTEGER) AS tick,
                     CAST(ROUND(CAST(amount AS DOUBLE) * {qty_scale}.0) AS BIGINT) AS qty
                 FROM read_csv('{l2_src.as_posix()}', header=true)
                 WHERE price IS NOT NULL AND amount IS NOT NULL
@@ -237,7 +258,7 @@ def load_binance_tardis_slice(
                         row_number() OVER () AS rn,
                         CAST(timestamp AS BIGINT) AS ts_us,
                         CASE WHEN lower(side) = 'buy' THEN 1::TINYINT ELSE (-1)::TINYINT END AS side,
-                        CAST(ROUND(CAST(price AS DOUBLE) * 100.0) AS INTEGER) AS tick,
+                        CAST(ROUND(CAST(price AS DOUBLE) * {px_scale}.0) AS INTEGER) AS tick,
                         CAST(ROUND(CAST(amount AS DOUBLE) * {qty_scale}.0) AS BIGINT) AS qty
                     FROM read_csv('{tr_src.as_posix()}', header=true)
                     WHERE price IS NOT NULL AND amount IS NOT NULL

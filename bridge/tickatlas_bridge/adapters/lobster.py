@@ -329,7 +329,8 @@ def load_lobster_csv(
         continuous_events=n_msg,
         detected_price_scale=10000,
         warnings=[
-            f"真实 NASDAQ TotalView-ITCH (LOBSTER {dt_str})：注入 {n_seed:,} 笔盘前挂单，严格维护无交叉盘口（边界清理 {n_pruned:,} 笔），保留 {n_hidden:,} 笔隐藏冰山成交 (Type 5 · 已按可见 BBO Quote Rule 因果推断主动方向)"
+            f"真实 NASDAQ TotalView-ITCH (LOBSTER {dt_str})：注入 {n_seed:,} 笔盘前挂单，严格维护无交叉盘口（边界清理 {n_pruned:,} 笔），保留 {n_hidden:,} 笔隐藏冰山成交 (Type 5 · 已按可见 BBO Quote Rule 因果推断主动方向)",
+            "LOBSTER 盘前存量拆单提示：09:30:00 开盘静态队列中单笔 OrderID 初始量通过当日后续撤单/成交反推还原（总价位深度仍严格匹配 orderbook row0），建议开盘前 3-5 分钟慎用或通过 warmupExcludeS 剔除盘前存量队列偏差",
         ],
     )
     caps = DataCapabilities(

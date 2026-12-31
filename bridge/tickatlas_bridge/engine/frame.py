@@ -134,6 +134,7 @@ def compute_frame(
     max_cols = max(64, min(960, int(max_cols)))
 
     cal = get_calendar(tape.calendar)
+    px_scale = float(max(1, int(cal.price_scale)))
     trading_end_us = cal.trading_end_s * SECOND
     cont_start_us = cal.continuous_start_s * SECOND
     day_buf_end_us = cal.day_buffer_end_s * SECOND
@@ -342,7 +343,7 @@ def compute_frame(
             kd = int(tape.kind[j])
             q = float(tape.qty[j])
             if kd == KIND_FILL and tape.tick[j] > 0:
-                px = int(tape.tick[j]) / 100.0
+                px = int(tape.tick[j]) / px_scale
                 if fo == 0.0:
                     fo = fh = fl = fc = px
                 else:
@@ -364,7 +365,7 @@ def compute_frame(
                     else:
                         f_bid += q
 
-        mid_px = (b1 + a1) / 200.0 if (b1 > 0 and a1 > 0) else (b1 / 100.0 if b1 else a1 / 100.0)
+        mid_px = (b1 + a1) / (2.0 * px_scale) if (b1 > 0 and a1 > 0) else (b1 / px_scale if b1 else a1 / px_scale)
         if fo == 0.0:
             fo = fh = fl = fc = mid_px
 
@@ -381,14 +382,14 @@ def compute_frame(
         vwap_line.append(tape.vwap_at(i1) if i1 > 0 else mid_px)
         twap_val = tape.twap_at(t_end_us)
         twap_line.append(twap_val if np.isfinite(twap_val) else mid_px)
-        best_bid_line.append(b1 / 100.0)
-        best_ask_line.append(a1 / 100.0)
+        best_bid_line.append(b1 / px_scale)
+        best_ask_line.append(a1 / px_scale)
         cvd_line.append(float(tape.cvd_cum[i1]))
         buy_vol_col.append(buy_v)
         sell_vol_col.append(sell_v)
         cancel_vol_col.append(can_v)
         ofi_col.append(float(prim.ofi_1[sec_end]) if raw_mode is False else (buy_v - sell_v))
-        spread_col.append((a1 - b1) / 100.0 if (a1 > 0 and b1 > 0) else 0.0)
+        spread_col.append((a1 - b1) / px_scale if (a1 > 0 and b1 > 0) else 0.0)
         far_ask_col.append(f_ask)
         far_bid_col.append(f_bid)
         col_meta.append({
@@ -472,8 +473,8 @@ def compute_frame(
 
                     b1_px = prim.bid1_px[end_s]
                     a1_px = prim.ask1_px[end_s]
-                    b1_tk = np.rint(b1_px * 100.0).astype(np.int32)
-                    a1_tk = np.rint(a1_px * 100.0).astype(np.int32)
+                    b1_tk = np.rint(b1_px * px_scale).astype(np.int32)
+                    a1_tk = np.rint(a1_px * px_scale).astype(np.int32)
 
                     log_cap_fast = (
                         float(np.log1p(color_scale_max_qty))
@@ -541,7 +542,7 @@ def compute_frame(
                 else:
                     for ci in range(n_c):
                         lmap, info = _merge_seconds_range(s0_list[ci], s1_list[ci])
-                        _update_tick_bounds(lmap, int(round(info["bid1"] * 100)), int(round(info["ask1"] * 100)))
+                        _update_tick_bounds(lmap, int(round(info["bid1"] * px_scale)), int(round(info["ask1"] * px_scale)))
                         cols_levels.append(lmap)
                         col_starts.append(float(grid_starts[ci]))
                         col_ends.append(float(grid_ends[ci]))
@@ -636,7 +637,7 @@ def compute_frame(
             "tsUs": int(tape.ts_us[idx]),
             "timeStr": format_session_us(int(tape.ts_us[idx]), 6, calendar=tape.calendar),
             "tick": tk,
-            "price": tk / 100.0,
+            "price": tk / px_scale,
             "qty": int(tape.qty[idx]),
             "kind": int(tape.kind[idx]),
             "side": int(tape.side[idx]),
@@ -690,7 +691,7 @@ def compute_frame(
         tex_b64, tex_w, tex_h, low_tick, high_tick, price_bin_ticks = rust_rg8_result
     else:
         if low_tick > high_tick:
-            ref_t = int(round(tape.stats["close"] * 100)) or 2500
+            ref_t = int(round(tape.stats["close"] * px_scale)) or int(round(25.0 * px_scale))
             pad_t = max(10, cal.tick_size_cents * 10)
             low_tick, high_tick = ref_t - pad_t, ref_t + pad_t
         margin = max(2 * cal.tick_size_cents, int(np.ceil((high_tick - low_tick) * 0.08)))
@@ -739,10 +740,10 @@ def compute_frame(
         "priceBounds": {
             "lowTick": low_tick,
             "highTick": high_tick,
-            "low": low_tick / 100.0,
-            "high": high_tick / 100.0,
-            "limitUp": tape.limit_up_tick / 100.0 if tape.limit_up_tick else 0.0,
-            "limitDown": tape.limit_down_tick / 100.0 if tape.limit_down_tick else 0.0,
+            "low": low_tick / px_scale,
+            "high": high_tick / px_scale,
+            "limitUp": tape.limit_up_tick / px_scale if tape.limit_up_tick else 0.0,
+            "limitDown": tape.limit_down_tick / px_scale if tape.limit_down_tick else 0.0,
         },
         "heatmap": {
             "width": tex_w,

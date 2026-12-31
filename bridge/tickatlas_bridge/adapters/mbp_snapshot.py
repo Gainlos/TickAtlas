@@ -8,11 +8,12 @@ ask_px1..10, ask_vol1..10, last_px, volume) into a canonical MarketTape with
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 import duckdb
 import numpy as np
 
-from ..engine.clock import parse_a_share_time
+from ..engine.clock import is_a_share_etf, make_ashare_calendar_id, parse_a_share_time
 from .dual_csv import RawMergedStream
 from .schema import (
     ASK,
@@ -25,6 +26,7 @@ from .schema import (
     DataAuditReport,
     DataCapabilities,
     detect_price_scale,
+    infer_target_price_scale,
 )
 
 
@@ -40,6 +42,8 @@ def load_mbp_snapshot_csv(
     snapshot_csv: str,
     symbol: str | None = None,
     price_scale: str | float = "auto",
+    target_price_scale: int | None = None,
+    dataset_date: str | None = None,
 ) -> RawMergedStream:
     """Ingest L2 MBP 10-level snapshot CSV/Parquet by computing exact level deltas per snapshot."""
     p = Path(snapshot_csv).expanduser().resolve()
@@ -100,6 +104,20 @@ def load_mbp_snapshot_csv(
         except (TypeError, ValueError):
             pass
     scale = detect_price_scale(sample_px, price_scale)
+    is_etf = is_a_share_etf(det_sym)
+    px_scale = infer_target_price_scale(
+        [v / scale for v in sample_px if v > 0],
+        symbol=det_sym,
+        is_etf=is_etf,
+        requested=target_price_scale,
+    )
+    cal_id = make_ashare_calendar_id(px_scale, is_etf=is_etf)
+    dt_m = re.search(r"(19|20)\d{2}[-_]?\d{2}[-_]?\d{2}", dataset_date or str(p))
+    dt_str = ""
+    if dt_m:
+        dg = re.sub(r"[^0-9]", "", dt_m.group(0))
+        if len(dg) == 8:
+            dt_str = f"{dg[:4]}-{dg[4:6]}-{dg[6:8]}"
 
     audit = DataAuditReport(raw_order_rows=n_rows, raw_trade_rows=0, detected_price_scale=scale)
     audit.warnings.append("数据源为 L2 MBP 十档快照（无逐笔 OrderID），L3 队列砖块已自动切换为价位汇总口径")
@@ -146,7 +164,7 @@ def load_mbp_snapshot_csv(
                     bp = float(data[bid_px_cols[k]][i]) / scale
                     bv = int(round(float(data[bid_vol_cols[k]][i])))
                     if bp > 0 and bv > 0:
-                        cur_levels[(BID, int(round(bp * 100)))] = bv
+                        cur_levels[(BID, int(round(bp * px_scale)))] = bv
                 except (TypeError, ValueError):
                     pass
             if ask_px_cols[k] and ask_vol_cols[k]:
@@ -154,7 +172,7 @@ def load_mbp_snapshot_csv(
                     ap = float(data[ask_px_cols[k]][i]) / scale
                     av = int(round(float(data[ask_vol_cols[k]][i])))
                     if ap > 0 and av > 0:
-                        cur_levels[(ASK, int(round(ap * 100)))] = av
+                        cur_levels[(ASK, int(round(ap * px_scale)))] = av
                 except (TypeError, ValueError):
                     pass
 
@@ -192,7 +210,7 @@ def load_mbp_snapshot_csv(
                 lp = float(data[last_px_col][i]) / scale
                 if prev_cum_vol is not None and cv > prev_cum_vol and lp > 0:
                     dv = cv - prev_cum_vol
-                    l_tk = int(round(lp * 100))
+                    l_tk = int(round(lp * px_scale))
                     # Lee-Ready tick rule approximation for snapshot aggressor
                     agg = BID if (prev_mid > 0 and lp >= prev_mid) else (ASK if prev_mid > 0 else UNKNOWN_SIDE)
                     emit(t_us, KIND_FILL, 0, 0, agg, l_tk, dv)
@@ -203,7 +221,7 @@ def load_mbp_snapshot_csv(
         b1_ticks = [tk for (sd, tk) in cur_levels if sd == BID]
         a1_ticks = [tk for (sd, tk) in cur_levels if sd == ASK]
         if b1_ticks and a1_ticks:
-            prev_mid = (max(b1_ticks) + min(a1_ticks)) / 200.0
+            prev_mid = (max(b1_ticks) + min(a1_ticks)) / (2.0 * px_scale)
 
     m = len(ts_list)
     if m == 0:
@@ -219,6 +237,8 @@ def load_mbp_snapshot_csv(
         max_depth=10,
         time_unit="us",
         source_files=[p.name],
+        calendar=cal_id,
+        dataset_date=dt_str,
     )
     return RawMergedStream(
         exchange="MBP",
@@ -235,4 +255,5 @@ def load_mbp_snapshot_csv(
         ord_type=np.full(m, ORD_LIMIT, dtype=np.uint8),
         capabilities=caps,
         audit=audit,
+        calendar=cal_id,
     )

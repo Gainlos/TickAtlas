@@ -119,6 +119,14 @@ pub struct L3OrderBook {
     far_adds_ask: VecDeque<(i64, i32, i64)>,
     limit_up_tick: i32,
     limit_down_tick: i32,
+    limit_pct_bps: i32,
+    pub price_scale: i32,
+    price_cage_bps: i32,
+    cage_mode: u8,
+    cage_min_ticks: i32,
+    cage_buf: HashMap<i64, (i8, i32, i64, i32)>,
+    prev_cage_b1: i32,
+    prev_cage_a1: i32,
     // Live counters & stats
     pub seq_counter: i32,
     pub open_tick: i32,
@@ -133,12 +141,26 @@ pub struct L3OrderBook {
     pub pv_sum: f64,
     pub far_cancel_ask_recent: VecDeque<(i64, i64)>,
     pub far_cancel_bid_recent: VecDeque<(i64, i64)>,
+    pub recent_vol_60s: VecDeque<(i64, i64)>,
+    pub recent_vol_60s_sum: i64,
     pub price_fill_recent: HashMap<i32, (i64, i64)>, // tick -> (last_ts, cum_vol_in_5s)
     pub last_ts_us: i64,
 }
 
 impl L3OrderBook {
     pub fn new(limit_up_tick: i32, limit_down_tick: i32) -> Self {
+        Self::new_ex(limit_up_tick, limit_down_tick, 1000, 100, 0, 0, 0)
+    }
+
+    pub fn new_ex(
+        limit_up_tick: i32,
+        limit_down_tick: i32,
+        limit_pct_bps: i32,
+        price_scale: i32,
+        price_cage_bps: i32,
+        cage_mode: u8,
+        cage_min_ticks: i32,
+    ) -> Self {
         Self {
             arena: Vec::with_capacity(4096),
             free_slots: Vec::with_capacity(1024),
@@ -149,6 +171,14 @@ impl L3OrderBook {
             far_adds_ask: VecDeque::with_capacity(64),
             limit_up_tick,
             limit_down_tick,
+            limit_pct_bps: if limit_pct_bps > 0 { limit_pct_bps } else { 1000 },
+            price_scale: if price_scale > 0 { price_scale } else { 100 },
+            price_cage_bps: price_cage_bps.max(0),
+            cage_mode,
+            cage_min_ticks: cage_min_ticks.max(0),
+            cage_buf: HashMap::new(),
+            prev_cage_b1: 0,
+            prev_cage_a1: 0,
             seq_counter: 0,
             open_tick: 0,
             close_tick: 0,
@@ -162,6 +192,8 @@ impl L3OrderBook {
             pv_sum: 0.0,
             far_cancel_ask_recent: VecDeque::with_capacity(32),
             far_cancel_bid_recent: VecDeque::with_capacity(32),
+            recent_vol_60s: VecDeque::with_capacity(128),
+            recent_vol_60s_sum: 0,
             price_fill_recent: HashMap::with_capacity(32),
             last_ts_us: 0,
         }
@@ -516,6 +548,43 @@ fn compute_multi_level_ofi5(
     ofi
 }
 
+#[inline]
+fn compute_weighted_mid5(top_b: &[(i32, i64); 5], top_a: &[(i32, i64); 5], px_scale: f64, fallback_mid: f64) -> f64 {
+    let (b1p, _) = top_b[0];
+    let (a1p, _) = top_a[0];
+    if b1p <= 0 || a1p <= 0 || a1p <= b1p {
+        return fallback_mid;
+    }
+    // Inverse-level weighted microprice across top 5 levels: weight_k = 1 / (k + 1)
+    let mut wb_sum = 0.0f64;
+    let mut wa_sum = 0.0f64;
+    let mut b_px_num = 0.0f64;
+    let mut a_px_num = 0.0f64;
+    for k in 0..5 {
+        let decay = 1.0 / ((k + 1) as f64);
+        let (bp, bq) = top_b[k];
+        if bp > 0 && bq > 0 {
+            let w = (bq as f64) * decay;
+            wb_sum += w;
+            b_px_num += (bp as f64) * w;
+        }
+        let (ap, aq) = top_a[k];
+        if ap > 0 && aq > 0 {
+            let w = (aq as f64) * decay;
+            wa_sum += w;
+            a_px_num += (ap as f64) * w;
+        }
+    }
+    if wb_sum > 0.0 && wa_sum > 0.0 {
+        let b_eff = b_px_num / wb_sum;
+        let a_eff = a_px_num / wa_sum;
+        // Imbalance-tilted 5-level fair price
+        ((b_eff * wa_sum + a_eff * wb_sum) / (wb_sum + wa_sum)) / px_scale
+    } else {
+        fallback_mid
+    }
+}
+
 #[repr(C)]
 pub struct BatchInputs {
     pub n: usize,
@@ -524,7 +593,9 @@ pub struct BatchInputs {
     pub limit_down_tick: i32,
     pub limit_pct_bps: i32,
     pub price_cage_bps: i32,
-    pub cage_mode: u8, // 0=none, 1=park (SZSE ChiNext), 2=reject (SSE STAR)
+    pub cage_mode: u8, // 0=none, 1=park (SZSE ChiNext/Mainboard), 2=reject (SSE STAR/Mainboard)
+    pub cage_min_ticks: i32, // 10 for post-2023-04-10 rules; 0 for legacy pre-2023 ChiNext/STAR
+    pub price_scale: i32, // 100 = 0.01, 1000 = 0.001 ETF, 10000 = 0.0001
     pub day_buffer_end_s: usize,
     pub continuous_start_us: i64,
     pub close_auction_start_us: i64,
@@ -562,6 +633,8 @@ pub struct BatchEventOutputs {
     pub mid_tick: *mut f64,
     pub best_bid_tick: *mut i32,
     pub best_ask_tick: *mut i32,
+    pub best_bid_qty: *mut i64,
+    pub best_ask_qty: *mut i64,
     pub twap_area: *mut f64,
     pub twap_covered: *mut f64,
 }
@@ -575,8 +648,10 @@ pub struct Prim1sOutputs {
     pub m4_close: *mut f64,
     pub mid: *mut f64,
     pub micro_price: *mut f64,
+    pub weighted_mid: *mut f64,
     pub spread: *mut f64,
     pub vwap: *mut f64,
+    pub bar_vwap: *mut f64,
     pub twap: *mut f64,
     pub bid1_px: *mut f64,
     pub ask1_px: *mut f64,
@@ -590,18 +665,28 @@ pub struct Prim1sOutputs {
     pub sell_vol: *mut f64,
     pub auction_vol: *mut f64,
     pub total_vol: *mut f64,
+    pub big_buy_vol: *mut f64,
+    pub big_sell_vol: *mut f64,
     pub cvd: *mut f64,
     pub add_bid_vol: *mut f64,
     pub add_ask_vol: *mut f64,
     pub cancel_bid_vol: *mut f64,
     pub cancel_ask_vol: *mut f64,
     pub cancel_vol: *mut f64,
+    pub cancel_to_add_ratio: *mut f64,
     pub ofi_1: *mut f64,
     pub ofi_5: *mut f64,
     pub depth_imb_1: *mut f64,
     pub depth_imb_5: *mut f64,
     pub depth_imb_10: *mut f64,
+    pub book_slope: *mut f64,
     pub absorb_ratio: *mut f64,
+    pub realized_vol: *mut f64,
+    pub trade_count: *mut f64,
+    pub buy_trade_count: *mut f64,
+    pub sell_trade_count: *mut f64,
+    pub add_count: *mut f64,
+    pub cancel_count: *mut f64,
     pub far_cancel_ask: *mut f64,
     pub far_cancel_bid: *mut f64,
     pub seal_cancel_bid: *mut f64,
@@ -614,8 +699,10 @@ pub struct Prim1sOutputs {
 pub struct Prim100msOutputs {
     pub mid: *mut f64,
     pub micro_price: *mut f64,
+    pub weighted_mid: *mut f64,
     pub spread: *mut f64,
     pub vwap: *mut f64,
+    pub bar_vwap: *mut f64,
     pub twap: *mut f64,
     pub bid1_px: *mut f64,
     pub ask1_px: *mut f64,
@@ -628,18 +715,28 @@ pub struct Prim100msOutputs {
     pub buy_vol: *mut f64,
     pub sell_vol: *mut f64,
     pub total_vol: *mut f64,
+    pub big_buy_vol: *mut f64,
+    pub big_sell_vol: *mut f64,
     pub cvd: *mut f64,
     pub add_bid_vol: *mut f64,
     pub add_ask_vol: *mut f64,
     pub cancel_bid_vol: *mut f64,
     pub cancel_ask_vol: *mut f64,
     pub cancel_vol: *mut f64,
+    pub cancel_to_add_ratio: *mut f64,
     pub ofi_1: *mut f64,
     pub ofi_5: *mut f64,
     pub depth_imb_1: *mut f64,
     pub depth_imb_5: *mut f64,
     pub depth_imb_10: *mut f64,
+    pub book_slope: *mut f64,
     pub absorb_ratio: *mut f64,
+    pub realized_vol: *mut f64,
+    pub trade_count: *mut f64,
+    pub buy_trade_count: *mut f64,
+    pub sell_trade_count: *mut f64,
+    pub add_count: *mut f64,
+    pub cancel_count: *mut f64,
     pub far_cancel_ask: *mut f64,
     pub far_cancel_bid: *mut f64,
     pub seal_cancel_bid: *mut f64,
@@ -689,8 +786,15 @@ pub unsafe extern "C" fn ta_replay_batch(
     let o_mid = slice::from_raw_parts_mut(ev.mid_tick, n);
     let o_b1 = slice::from_raw_parts_mut(ev.best_bid_tick, n);
     let o_a1 = slice::from_raw_parts_mut(ev.best_ask_tick, n);
+    let o_b1q = slice::from_raw_parts_mut(ev.best_bid_qty, n);
+    let o_a1q = slice::from_raw_parts_mut(ev.best_ask_qty, n);
     let o_twa = slice::from_raw_parts_mut(ev.twap_area, n);
     let o_twc = slice::from_raw_parts_mut(ev.twap_covered, n);
+
+    let px_scale = if inp.price_scale > 0 { inp.price_scale as f64 } else { 100.0 };
+    let two_px_scale = 2.0 * px_scale;
+    let cage_min_tk = inp.cage_min_ticks.max(0) as i64;
+    let big_fill_thresh = (inp.big_qty / 5).max(1);
 
     let ns = if inp.day_buffer_end_s > 0 {
         inp.day_buffer_end_s
@@ -710,8 +814,10 @@ pub unsafe extern "C" fn ta_replay_batch(
     let p_m4c = slice::from_raw_parts_mut(p1.m4_close, ns);
     let p_mid = slice::from_raw_parts_mut(p1.mid, ns);
     let p_micro = slice::from_raw_parts_mut(p1.micro_price, ns);
+    let p_wmid = slice::from_raw_parts_mut(p1.weighted_mid, ns);
     let p_spread = slice::from_raw_parts_mut(p1.spread, ns);
     let p_vwap = slice::from_raw_parts_mut(p1.vwap, ns);
+    let p_bvwap = slice::from_raw_parts_mut(p1.bar_vwap, ns);
     let p_twap = slice::from_raw_parts_mut(p1.twap, ns);
     let p_b1p = slice::from_raw_parts_mut(p1.bid1_px, ns);
     let p_a1p = slice::from_raw_parts_mut(p1.ask1_px, ns);
@@ -725,18 +831,28 @@ pub unsafe extern "C" fn ta_replay_batch(
     let p_sv = slice::from_raw_parts_mut(p1.sell_vol, ns);
     let p_av = slice::from_raw_parts_mut(p1.auction_vol, ns);
     let p_tv = slice::from_raw_parts_mut(p1.total_vol, ns);
+    let p_bbv = slice::from_raw_parts_mut(p1.big_buy_vol, ns);
+    let p_bsv = slice::from_raw_parts_mut(p1.big_sell_vol, ns);
     let p_cvd = slice::from_raw_parts_mut(p1.cvd, ns);
     let p_ab = slice::from_raw_parts_mut(p1.add_bid_vol, ns);
     let p_aa = slice::from_raw_parts_mut(p1.add_ask_vol, ns);
     let p_cb = slice::from_raw_parts_mut(p1.cancel_bid_vol, ns);
     let p_ca = slice::from_raw_parts_mut(p1.cancel_ask_vol, ns);
     let p_ct = slice::from_raw_parts_mut(p1.cancel_vol, ns);
+    let p_car = slice::from_raw_parts_mut(p1.cancel_to_add_ratio, ns);
     let p_ofi1 = slice::from_raw_parts_mut(p1.ofi_1, ns);
     let p_ofi5 = slice::from_raw_parts_mut(p1.ofi_5, ns);
     let p_i1 = slice::from_raw_parts_mut(p1.depth_imb_1, ns);
     let p_i5 = slice::from_raw_parts_mut(p1.depth_imb_5, ns);
     let p_i10 = slice::from_raw_parts_mut(p1.depth_imb_10, ns);
+    let p_slope = slice::from_raw_parts_mut(p1.book_slope, ns);
     let p_abs = slice::from_raw_parts_mut(p1.absorb_ratio, ns);
+    let p_rvol = slice::from_raw_parts_mut(p1.realized_vol, ns);
+    let p_tc = slice::from_raw_parts_mut(p1.trade_count, ns);
+    let p_btc = slice::from_raw_parts_mut(p1.buy_trade_count, ns);
+    let p_stc = slice::from_raw_parts_mut(p1.sell_trade_count, ns);
+    let p_ac = slice::from_raw_parts_mut(p1.add_count, ns);
+    let p_cc = slice::from_raw_parts_mut(p1.cancel_count, ns);
     let p_fa = slice::from_raw_parts_mut(p1.far_cancel_ask, ns);
     let p_fb = slice::from_raw_parts_mut(p1.far_cancel_bid, ns);
     let p_sb = slice::from_raw_parts_mut(p1.seal_cancel_bid, ns);
@@ -747,8 +863,10 @@ pub unsafe extern "C" fn ta_replay_batch(
     let n100 = ns * 10;
     let q_mid = slice::from_raw_parts_mut(p100.mid, n100);
     let q_micro = slice::from_raw_parts_mut(p100.micro_price, n100);
+    let q_wmid = slice::from_raw_parts_mut(p100.weighted_mid, n100);
     let q_sp = slice::from_raw_parts_mut(p100.spread, n100);
     let q_vwap = slice::from_raw_parts_mut(p100.vwap, n100);
+    let q_bvwap = slice::from_raw_parts_mut(p100.bar_vwap, n100);
     let q_twap = slice::from_raw_parts_mut(p100.twap, n100);
     let q_b1p = slice::from_raw_parts_mut(p100.bid1_px, n100);
     let q_a1p = slice::from_raw_parts_mut(p100.ask1_px, n100);
@@ -761,18 +879,28 @@ pub unsafe extern "C" fn ta_replay_batch(
     let q_bv = slice::from_raw_parts_mut(p100.buy_vol, n100);
     let q_sv = slice::from_raw_parts_mut(p100.sell_vol, n100);
     let q_tv = slice::from_raw_parts_mut(p100.total_vol, n100);
+    let q_bbv = slice::from_raw_parts_mut(p100.big_buy_vol, n100);
+    let q_bsv = slice::from_raw_parts_mut(p100.big_sell_vol, n100);
     let q_cvd = slice::from_raw_parts_mut(p100.cvd, n100);
     let q_ab = slice::from_raw_parts_mut(p100.add_bid_vol, n100);
     let q_aa = slice::from_raw_parts_mut(p100.add_ask_vol, n100);
     let q_cb = slice::from_raw_parts_mut(p100.cancel_bid_vol, n100);
     let q_ca = slice::from_raw_parts_mut(p100.cancel_ask_vol, n100);
     let q_ct = slice::from_raw_parts_mut(p100.cancel_vol, n100);
+    let q_car = slice::from_raw_parts_mut(p100.cancel_to_add_ratio, n100);
     let q_ofi1 = slice::from_raw_parts_mut(p100.ofi_1, n100);
     let q_ofi5 = slice::from_raw_parts_mut(p100.ofi_5, n100);
     let q_i1 = slice::from_raw_parts_mut(p100.depth_imb_1, n100);
     let q_i5 = slice::from_raw_parts_mut(p100.depth_imb_5, n100);
     let q_i10 = slice::from_raw_parts_mut(p100.depth_imb_10, n100);
+    let q_slope = slice::from_raw_parts_mut(p100.book_slope, n100);
     let q_abs = slice::from_raw_parts_mut(p100.absorb_ratio, n100);
+    let q_rvol = slice::from_raw_parts_mut(p100.realized_vol, n100);
+    let q_tc = slice::from_raw_parts_mut(p100.trade_count, n100);
+    let q_btc = slice::from_raw_parts_mut(p100.buy_trade_count, n100);
+    let q_stc = slice::from_raw_parts_mut(p100.sell_trade_count, n100);
+    let q_ac = slice::from_raw_parts_mut(p100.add_count, n100);
+    let q_cc = slice::from_raw_parts_mut(p100.cancel_count, n100);
     let q_fa = slice::from_raw_parts_mut(p100.far_cancel_ask, n100);
     let q_fb = slice::from_raw_parts_mut(p100.far_cancel_bid, n100);
     let q_sb = slice::from_raw_parts_mut(p100.seal_cancel_bid, n100);
@@ -856,6 +984,13 @@ pub unsafe extern "C" fn ta_replay_batch(
     let mut prev_b5_100: [(i32, i64); 5] = [(0, 0); 5];
     let mut prev_a5_100: [(i32, i64); 5] = [(0, 0); 5];
 
+    let mut cur_sec_pv: f64 = 0.0;
+    let mut cur_sec_rv: f64 = 0.0;
+    let mut cur_100_pv: f64 = 0.0;
+    let mut cur_100_rv: f64 = 0.0;
+    let mut prev_ev_mid: f64 = 0.0;
+    let mut prev_ev_seg: u8 = 0;
+
     let touch_cell = |cells: &mut HashMap<(i8, i32), SecCell>,
                       c_sec: usize,
                       sd: i8,
@@ -913,8 +1048,8 @@ pub unsafe extern "C" fn ta_replay_batch(
                 let a5q: i64 = top_a5.iter().map(|x| x.1).sum();
                 let b10q = book.sum_top_k(BID, 10);
                 let a10q = book.sum_top_k(ASK, 10);
-                q_b1p[cur_100] = (b1p as f64) / 100.0;
-                q_a1p[cur_100] = (a1p as f64) / 100.0;
+                q_b1p[cur_100] = (b1p as f64) / px_scale;
+                q_a1p[cur_100] = (a1p as f64) / px_scale;
                 q_b1q[cur_100] = b1q as f64;
                 q_a1q[cur_100] = a1q as f64;
                 q_b5q[cur_100] = b5q as f64;
@@ -922,26 +1057,31 @@ pub unsafe extern "C" fn ta_replay_batch(
                 q_b10q[cur_100] = b10q as f64;
                 q_a10q[cur_100] = a10q as f64;
                 if b1p > 0 && a1p > 0 && a1p > b1p {
-                    let m = ((b1p + a1p) as f64) / 200.0;
+                    let m = ((b1p + a1p) as f64) / two_px_scale;
                     q_mid[cur_100] = m;
-                    q_sp[cur_100] = ((a1p - b1p) as f64) / 100.0;
+                    q_sp[cur_100] = ((a1p - b1p) as f64) / px_scale;
                     let t1 = b1q + a1q;
                     q_micro[cur_100] = if t1 > 0 {
-                        (((b1p as f64) * (a1q as f64) + (a1p as f64) * (b1q as f64)) / (t1 as f64)) / 100.0
+                        (((b1p as f64) * (a1q as f64) + (a1p as f64) * (b1q as f64)) / (t1 as f64)) / px_scale
                     } else {
                         m
                     };
+                    q_wmid[cur_100] = compute_weighted_mid5(&top_b5, &top_a5, px_scale, m);
                 } else if b1p > 0 && a1p > 0 {
-                    q_mid[cur_100] = ((b1p + a1p) as f64) / 200.0;
+                    // Crossed call-auction book: do NOT fabricate a fake midpoint
+                    q_mid[cur_100] = f64::NAN;
                     q_sp[cur_100] = f64::NAN;
                     q_micro[cur_100] = f64::NAN;
+                    q_wmid[cur_100] = f64::NAN;
                 } else if b1p > 0 {
-                    q_mid[cur_100] = (b1p as f64) / 100.0;
+                    q_mid[cur_100] = (b1p as f64) / px_scale;
                     q_micro[cur_100] = q_mid[cur_100];
+                    q_wmid[cur_100] = q_mid[cur_100];
                     q_sp[cur_100] = f64::NAN;
                 } else if a1p > 0 {
-                    q_mid[cur_100] = (a1p as f64) / 100.0;
+                    q_mid[cur_100] = (a1p as f64) / px_scale;
                     q_micro[cur_100] = q_mid[cur_100];
+                    q_wmid[cur_100] = q_mid[cur_100];
                     q_sp[cur_100] = f64::NAN;
                 }
 
@@ -979,18 +1119,28 @@ pub unsafe extern "C" fn ta_replay_batch(
                 q_i1[cur_100] = if b1q + a1q > 0 { ((b1q - a1q) as f64) / ((b1q + a1q) as f64) } else { 0.0 };
                 q_i5[cur_100] = if b5q + a5q > 0 { ((b5q - a5q) as f64) / ((b5q + a5q) as f64) } else { 0.0 };
                 q_i10[cur_100] = if b10q + a10q > 0 { ((b10q - a10q) as f64) / ((b10q + a10q) as f64) } else { 0.0 };
+                q_slope[cur_100] = ((b5q - b1q) as f64) / ((b1q as f64) + 1.0) - ((a5q - a1q) as f64) / ((a1q as f64) + 1.0);
+                q_car[cur_100] = q_ct[cur_100] / (q_ab[cur_100] + q_aa[cur_100] + 1.0);
                 q_cvd[cur_100] = book.cvd as f64;
                 q_vwap[cur_100] = if book.total_vol > 0 {
-                    (book.pv_sum / (book.total_vol as f64)) / 100.0
+                    (book.pv_sum / (book.total_vol as f64)) / px_scale
                 } else {
                     q_mid[cur_100]
                 };
+                q_bvwap[cur_100] = if q_tv[cur_100] > 0.0 && cur_100_pv > 0.0 {
+                    (cur_100_pv / q_tv[cur_100]) / px_scale
+                } else {
+                    q_mid[cur_100]
+                };
+                q_rvol[cur_100] = cur_100_rv.sqrt();
+                cur_100_pv = 0.0;
+                cur_100_rv = 0.0;
                 if $ev_idx > 0 {
                     let lm = o_mid[$ev_idx - 1];
                     let dt = if lm > 0.0 { (bar_end_us - r_ts[$ev_idx - 1]).max(0) as f64 } else { 0.0 };
                     let cov = o_twc[$ev_idx - 1] + dt;
                     q_twap[cur_100] = if cov > 0.0 {
-                        ((o_twa[$ev_idx - 1] + lm * dt) / cov) / 100.0
+                        ((o_twa[$ev_idx - 1] + lm * dt) / cov) / px_scale
                     } else {
                         q_mid[cur_100]
                     };
@@ -1068,8 +1218,8 @@ pub unsafe extern "C" fn ta_replay_batch(
                 let b10q = book.sum_top_k(BID, 10);
                 let a10q = book.sum_top_k(ASK, 10);
 
-                p_b1p[cur_sec] = (b1p as f64) / 100.0;
-                p_a1p[cur_sec] = (a1p as f64) / 100.0;
+                p_b1p[cur_sec] = (b1p as f64) / px_scale;
+                p_a1p[cur_sec] = (a1p as f64) / px_scale;
                 p_b1q[cur_sec] = b1q as f64;
                 p_a1q[cur_sec] = a1q as f64;
                 p_b5q[cur_sec] = b5q as f64;
@@ -1078,31 +1228,41 @@ pub unsafe extern "C" fn ta_replay_batch(
                 p_a10q[cur_sec] = a10q as f64;
 
                 if b1p > 0 && a1p > 0 && a1p > b1p {
-                    let m = ((b1p + a1p) as f64) / 200.0;
+                    let m = ((b1p + a1p) as f64) / two_px_scale;
                     p_mid[cur_sec] = m;
-                    p_spread[cur_sec] = ((a1p - b1p) as f64) / 100.0;
+                    p_spread[cur_sec] = ((a1p - b1p) as f64) / px_scale;
                     let t1 = b1q + a1q;
                     p_micro[cur_sec] = if t1 > 0 {
-                        (((b1p as f64) * (a1q as f64) + (a1p as f64) * (b1q as f64)) / (t1 as f64)) / 100.0
+                        (((b1p as f64) * (a1q as f64) + (a1p as f64) * (b1q as f64)) / (t1 as f64)) / px_scale
                     } else {
                         m
                     };
+                    p_wmid[cur_sec] = compute_weighted_mid5(&top_b5, &top_a5, px_scale, m);
                 } else if b1p > 0 && a1p > 0 {
-                    p_mid[cur_sec] = ((b1p + a1p) as f64) / 200.0;
+                    p_mid[cur_sec] = f64::NAN;
                     p_spread[cur_sec] = f64::NAN;
                     p_micro[cur_sec] = f64::NAN;
+                    p_wmid[cur_sec] = f64::NAN;
                 } else if b1p > 0 {
-                    p_mid[cur_sec] = (b1p as f64) / 100.0;
+                    p_mid[cur_sec] = (b1p as f64) / px_scale;
                     p_micro[cur_sec] = p_mid[cur_sec];
+                    p_wmid[cur_sec] = p_mid[cur_sec];
                     p_spread[cur_sec] = f64::NAN;
                 } else if a1p > 0 {
-                    p_mid[cur_sec] = (a1p as f64) / 100.0;
+                    p_mid[cur_sec] = (a1p as f64) / px_scale;
                     p_micro[cur_sec] = p_mid[cur_sec];
+                    p_wmid[cur_sec] = p_mid[cur_sec];
                     p_spread[cur_sec] = f64::NAN;
                 }
 
                 if p_ht[cur_sec] == 0 {
-                    let ref_px = if last_close_px > 0.0 { last_close_px } else { p_mid[cur_sec] };
+                    let ref_px = if last_close_px > 0.0 {
+                        last_close_px
+                    } else if p_mid[cur_sec].is_finite() {
+                        p_mid[cur_sec]
+                    } else {
+                        0.0
+                    };
                     p_m4o[cur_sec] = ref_px;
                     p_m4h[cur_sec] = ref_px;
                     p_m4l[cur_sec] = ref_px;
@@ -1143,19 +1303,29 @@ pub unsafe extern "C" fn ta_replay_batch(
                 p_i1[cur_sec] = if b1q + a1q > 0 { ((b1q - a1q) as f64) / ((b1q + a1q) as f64) } else { 0.0 };
                 p_i5[cur_sec] = if b5q + a5q > 0 { ((b5q - a5q) as f64) / ((b5q + a5q) as f64) } else { 0.0 };
                 p_i10[cur_sec] = if b10q + a10q > 0 { ((b10q - a10q) as f64) / ((b10q + a10q) as f64) } else { 0.0 };
+                p_slope[cur_sec] = ((b5q - b1q) as f64) / ((b1q as f64) + 1.0) - ((a5q - a1q) as f64) / ((a1q as f64) + 1.0);
+                p_car[cur_sec] = p_ct[cur_sec] / (p_ab[cur_sec] + p_aa[cur_sec] + 1.0);
                 p_cvd[cur_sec] = book.cvd as f64;
                 p_vwap[cur_sec] = if book.total_vol > 0 {
-                    (book.pv_sum / (book.total_vol as f64)) / 100.0
+                    (book.pv_sum / (book.total_vol as f64)) / px_scale
                 } else {
                     p_mid[cur_sec]
                 };
+                p_bvwap[cur_sec] = if p_tv[cur_sec] > 0.0 && cur_sec_pv > 0.0 {
+                    (cur_sec_pv / p_tv[cur_sec]) / px_scale
+                } else {
+                    p_mid[cur_sec]
+                };
+                p_rvol[cur_sec] = cur_sec_rv.sqrt();
+                cur_sec_pv = 0.0;
+                cur_sec_rv = 0.0;
 
                 if $ev_idx > 0 {
                     let lm = o_mid[$ev_idx - 1];
                     let dt = if lm > 0.0 { (sec_end - r_ts[$ev_idx - 1]).max(0) as f64 } else { 0.0 };
                     let cov = o_twc[$ev_idx - 1] + dt;
                     p_twap[cur_sec] = if cov > 0.0 {
-                        ((o_twa[$ev_idx - 1] + lm * dt) / cov) / 100.0
+                        ((o_twa[$ev_idx - 1] + lm * dt) / cov) / px_scale
                     } else {
                         p_mid[cur_sec]
                     };
@@ -1259,7 +1429,8 @@ pub unsafe extern "C" fn ta_replay_batch(
                 if sd == BID {
                     let bench = if a1_pre > 0 { a1_pre } else if b1_pre > 0 { b1_pre } else if book.close_tick > 0 { book.close_tick } else { book.open_tick };
                     if bench > 0 {
-                        let ceil_tk = (((bench as i64) * (10_000 + cage_bps) + 5_000) / 10_000).max((bench as i64) + 10) as i32;
+                        let pct_ceil = ((bench as i64) * (10_000 + cage_bps) + 5_000) / 10_000;
+                        let ceil_tk = (if cage_min_tk > 0 { pct_ceil.max((bench as i64) + cage_min_tk) } else { pct_ceil }) as i32;
                         if tk > ceil_tk {
                             out_of_cage = true;
                         }
@@ -1267,7 +1438,8 @@ pub unsafe extern "C" fn ta_replay_batch(
                 } else if sd == ASK {
                     let bench = if b1_pre > 0 { b1_pre } else if a1_pre > 0 { a1_pre } else if book.close_tick > 0 { book.close_tick } else { book.open_tick };
                     if bench > 0 {
-                        let floor_tk = (((bench as i64) * (10_000 - cage_bps) + 5_000) / 10_000).min((bench as i64) - 10) as i32;
+                        let pct_floor = ((bench as i64) * (10_000 - cage_bps) + 5_000) / 10_000;
+                        let floor_tk = (if cage_min_tk > 0 { pct_floor.min((bench as i64) - cage_min_tk) } else { pct_floor }) as i32;
                         if tk < floor_tk {
                             out_of_cage = true;
                         }
@@ -1324,6 +1496,8 @@ pub unsafe extern "C" fn ta_replay_batch(
                         p_aa[cur_sec] += q as f64;
                         q_aa[cur_100] += q as f64;
                     }
+                    p_ac[cur_sec] += 1.0;
+                    q_ac[cur_100] += 1.0;
                     if q >= inp.big_qty {
                         res.big_adds.push(i as i32);
                     }
@@ -1382,6 +1556,8 @@ pub unsafe extern "C" fn ta_replay_batch(
                         }
                         p_ct[cur_sec] += aq_f;
                         q_ct[cur_100] += aq_f;
+                        p_cc[cur_sec] += 1.0;
+                        q_cc[cur_100] += 1.0;
                         if actual_q >= inp.big_qty {
                             res.big_cancels.push(i as i32);
                         }
@@ -1482,10 +1658,10 @@ pub unsafe extern "C" fn ta_replay_batch(
             }
 
             if tk > 0 {
-                let px_y = (tk as f64) / 100.0;
+                let px_y = (tk as f64) / px_scale;
                 if book.open_tick == 0 {
                     book.open_tick = tk;
-                    // Auto-infer limits using actual board limit_pct_bps (10/20/30%) if prev_close not supplied
+                    // Auto-infer limits using actual board limit_pct_bps (5/10/20/30%) if prev_close not supplied
                     if !disable_limits && book.limit_up_tick == 0 {
                         let ratio = (limit_pct_bps as f64) / 10_000.0;
                         book.limit_up_tick = ((tk as f64) * (1.0 + ratio)).round() as i32;
@@ -1499,9 +1675,12 @@ pub unsafe extern "C" fn ta_replay_batch(
                 if book.low_tick == 0 || tk < book.low_tick {
                     book.low_tick = tk;
                 }
+                let pv_inc = (tk as f64) * (q as f64);
                 book.total_vol += q;
                 book.fills += 1;
-                book.pv_sum += (tk as f64) * (q as f64);
+                book.pv_sum += pv_inc;
+                cur_sec_pv += pv_inc;
+                cur_100_pv += pv_inc;
                 last_close_px = px_y;
 
                 if p_ht[cur_sec] == 0 {
@@ -1522,21 +1701,35 @@ pub unsafe extern "C" fn ta_replay_batch(
 
                 p_tv[cur_sec] += q as f64;
                 q_tv[cur_100] += q as f64;
+                p_tc[cur_sec] += 1.0;
+                q_tc[cur_100] += 1.0;
                 if ev_agg == BID {
                     book.buy_vol += q;
                     book.cvd += q;
                     p_bv[cur_sec] += q as f64;
                     q_bv[cur_100] += q as f64;
+                    p_btc[cur_sec] += 1.0;
+                    q_btc[cur_100] += 1.0;
+                    if q >= big_fill_thresh {
+                        p_bbv[cur_sec] += q as f64;
+                        q_bbv[cur_100] += q as f64;
+                    }
                 } else if ev_agg == ASK {
                     book.sell_vol += q;
                     book.cvd -= q;
                     p_sv[cur_sec] += q as f64;
                     q_sv[cur_100] += q as f64;
+                    p_stc[cur_sec] += 1.0;
+                    q_stc[cur_100] += 1.0;
+                    if q >= big_fill_thresh {
+                        p_bsv[cur_sec] += q as f64;
+                        q_bsv[cur_100] += q as f64;
+                    }
                 } else {
                     p_av[cur_sec] += q as f64;
                 }
 
-                if q >= (inp.big_qty / 5).max(1) {
+                if q >= big_fill_thresh {
                     res.big_fills.push(i as i32);
                 }
             }
@@ -1561,17 +1754,27 @@ pub unsafe extern "C" fn ta_replay_batch(
         o_cvd[i + 1] = book.cvd;
         o_pv[i + 1] = book.pv_sum;
 
-        let mut b1 = book.best_bid().0;
-        let mut a1 = book.best_ask().0;
-        // Release parked SZSE ChiNext ±2% price-cage orders when BBO shifts into range or close auction starts
+        let (mut b1, mut b1_qty) = book.best_bid();
+        let (mut a1, mut a1_qty) = book.best_ask();
+        // Release parked SZSE ±2% price-cage orders when BBO shifts into range or close auction starts
         if cage_mode == 1 && cage_bps > 0 && !cage_buf.is_empty() && (ph == PHASE_CLOSE_AUCTION || b1 != prev_cage_b1 || a1 != prev_cage_a1) {
             prev_cage_b1 = b1;
             prev_cage_a1 = a1;
             let release_all = ph == PHASE_CLOSE_AUCTION;
             let bench_b = if a1 > 0 { a1 } else if b1 > 0 { b1 } else if book.close_tick > 0 { book.close_tick } else { book.open_tick };
             let bench_s = if b1 > 0 { b1 } else if a1 > 0 { a1 } else if book.close_tick > 0 { book.close_tick } else { book.open_tick };
-            let ceil_b = if bench_b > 0 { (((bench_b as i64) * (10_000 + cage_bps) + 5_000) / 10_000).max((bench_b as i64) + 10) as i32 } else { i32::MAX };
-            let floor_s = if bench_s > 0 { (((bench_s as i64) * (10_000 - cage_bps) + 5_000) / 10_000).min((bench_s as i64) - 10) as i32 } else { 0 };
+            let ceil_b = if bench_b > 0 {
+                let pc = ((bench_b as i64) * (10_000 + cage_bps) + 5_000) / 10_000;
+                (if cage_min_tk > 0 { pc.max((bench_b as i64) + cage_min_tk) } else { pc }) as i32
+            } else {
+                i32::MAX
+            };
+            let floor_s = if bench_s > 0 {
+                let pf = ((bench_s as i64) * (10_000 - cage_bps) + 5_000) / 10_000;
+                (if cage_min_tk > 0 { pf.min((bench_s as i64) - cage_min_tk) } else { pf }) as i32
+            } else {
+                0
+            };
             let mut promoted: Vec<(i64, i8, i32, i64, i32)> = Vec::new();
             for (&c_oid, &(c_sd, c_tk, c_q, c_seq)) in cage_buf.iter() {
                 let ok = release_all
@@ -1595,19 +1798,44 @@ pub unsafe extern "C" fn ta_replay_batch(
                     res.cage_rel_qty.push(c_q);
                     res.cage_rel_enter_seq.push(c_seq);
                 }
-                b1 = book.best_bid().0;
-                a1 = book.best_ask().0;
+                let bb = book.best_bid();
+                let ba = book.best_ask();
+                b1 = bb.0;
+                b1_qty = bb.1;
+                a1 = ba.0;
+                a1_qty = ba.1;
                 prev_cage_b1 = b1;
                 prev_cage_a1 = a1;
             }
         }
         o_b1[i] = b1;
         o_a1[i] = a1;
-        o_mid[i] = if b1 > 0 && a1 > 0 && a1 > b1 {
+        o_b1q[i] = b1_qty;
+        o_a1q[i] = a1_qty;
+        let cur_mid = if b1 > 0 && a1 > 0 && a1 > b1 {
             ((b1 + a1) as f64) * 0.5
         } else {
             0.0
         };
+        o_mid[i] = cur_mid;
+        // Realized volatility accumulation (squared tick-to-tick mid return in bps, segment-isolated)
+        let ev_seg: u8 = if ph != PHASE_CONTINUOUS {
+            0
+        } else if inp.lunch_fold_us > 0 && t > inp.lunch_fold_us {
+            2
+        } else {
+            1
+        };
+        if cur_mid > 0.0 {
+            if prev_ev_mid > 0.0 && ev_seg == prev_ev_seg && ev_seg > 0 && (cur_mid - prev_ev_mid).abs() > 1e-9 {
+                let r_bps = ((cur_mid - prev_ev_mid) / prev_ev_mid) * 10_000.0;
+                let r2 = r_bps * r_bps;
+                cur_sec_rv += r2;
+                cur_100_rv += r2;
+            }
+            prev_ev_mid = cur_mid;
+            prev_ev_seg = ev_seg;
+        }
         if i > 0 {
             let pm = o_mid[i - 1];
             let dt = if pm > 0.0 { (t - r_ts[i - 1]) as f64 } else { 0.0 };
@@ -1800,6 +2028,27 @@ pub extern "C" fn ta_live_new(limit_up_tick: i32, limit_down_tick: i32) -> *mut 
 }
 
 #[no_mangle]
+pub extern "C" fn ta_live_new_ex(
+    limit_up_tick: i32,
+    limit_down_tick: i32,
+    limit_pct_bps: i32,
+    price_scale: i32,
+    price_cage_bps: i32,
+    cage_mode: u8,
+    cage_min_ticks: i32,
+) -> *mut L3OrderBook {
+    Box::into_raw(Box::new(L3OrderBook::new_ex(
+        limit_up_tick,
+        limit_down_tick,
+        limit_pct_bps,
+        price_scale,
+        price_cage_bps,
+        cage_mode,
+        cage_min_ticks,
+    )))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ta_live_free(ptr: *mut L3OrderBook) {
     if !ptr.is_null() {
         drop(Box::from_raw(ptr));
@@ -1807,6 +2056,7 @@ pub unsafe extern "C" fn ta_live_free(ptr: *mut L3OrderBook) {
 }
 
 /// Apply one live tick event to the same Rust L3OrderBook; returns alert bitflags.
+/// Shares identical price-cage (park/reject/release) & limit_pct_bps logic with `ta_replay_batch`.
 #[no_mangle]
 pub unsafe extern "C" fn ta_live_apply(
     ptr: *mut L3OrderBook,
@@ -1825,17 +2075,80 @@ pub unsafe extern "C" fn ta_live_apply(
     book.seq_counter += 1;
     book.last_ts_us = ts_us;
 
+    let is_us = book.limit_up_tick < 0;
+    let ph = if is_us { PHASE_CONTINUOUS } else { session_phase(ts_us) };
+    let cage_bps = if book.cage_mode > 0 { book.price_cage_bps.max(0) as i64 } else { 0 };
+    let cage_min_tk = book.cage_min_ticks.max(0) as i64;
+
+    // Liquidity-adaptive alert thresholds based on rolling 60s traded volume
+    let vol_cut = ts_us - 60 * SECOND;
+    while let Some(&(vt, vq)) = book.recent_vol_60s.front() {
+        if vt < vol_cut {
+            book.recent_vol_60s_sum = (book.recent_vol_60s_sum - vq).max(0);
+            book.recent_vol_60s.pop_front();
+        } else {
+            break;
+        }
+    }
+    let adaptive_spoof = if is_us {
+        (book.recent_vol_60s_sum / 6).clamp(1_000, 15_000)
+    } else {
+        (book.recent_vol_60s_sum / 8).clamp(5_000, 80_000)
+    };
+    let adaptive_far = if is_us {
+        (book.recent_vol_60s_sum / 10).clamp(600, 10_000)
+    } else {
+        (book.recent_vol_60s_sum / 12).clamp(3_000, 50_000)
+    };
+
     if raw_kind == KIND_ADD {
         if ord_type == ORD_BEST_OWN {
             tick = if side == BID { book.best_bid().0 } else { book.best_ask().0 };
         }
-        if ord_type != ORD_MARKET && tick > 0 && side != UNKNOWN_SIDE {
+        let b1_pre = book.best_bid().0;
+        let a1_pre = book.best_ask().0;
+        let mut out_of_cage = false;
+        if cage_bps > 0 && ph == PHASE_CONTINUOUS && ord_type == ORD_LIMIT && tick > 0 && side != UNKNOWN_SIDE {
+            if side == BID {
+                let bench = if a1_pre > 0 { a1_pre } else if b1_pre > 0 { b1_pre } else if book.close_tick > 0 { book.close_tick } else { book.open_tick };
+                if bench > 0 {
+                    let pc = ((bench as i64) * (10_000 + cage_bps) + 5_000) / 10_000;
+                    let ceil_tk = (if cage_min_tk > 0 { pc.max((bench as i64) + cage_min_tk) } else { pc }) as i32;
+                    if tick > ceil_tk {
+                        out_of_cage = true;
+                    }
+                }
+            } else if side == ASK {
+                let bench = if b1_pre > 0 { b1_pre } else if a1_pre > 0 { a1_pre } else if book.close_tick > 0 { book.close_tick } else { book.open_tick };
+                if bench > 0 {
+                    let pf = ((bench as i64) * (10_000 - cage_bps) + 5_000) / 10_000;
+                    let floor_tk = (if cage_min_tk > 0 { pf.min((bench as i64) - cage_min_tk) } else { pf }) as i32;
+                    if tick < floor_tk {
+                        out_of_cage = true;
+                    }
+                }
+            }
+        }
+        if out_of_cage {
+            if book.cage_mode == 1 && pid > 0 {
+                book.cage_buf.insert(pid, (side, tick, qty, seq_i));
+            }
+        } else if ord_type != ORD_MARKET && tick > 0 && side != UNKNOWN_SIDE {
             book.insert_order(pid, side, tick, qty, seq_i);
             if book.rank_0based(side, tick) >= DEPTH {
                 book.record_far_add(side, tick, ts_us, qty);
             }
         }
     } else if raw_kind == KIND_CANCEL {
+        if let Some(&(_, _, c_q, _)) = book.cage_buf.get(&pid) {
+            let rem = c_q - qty.min(c_q);
+            if rem <= 0 {
+                book.cage_buf.remove(&pid);
+            } else if let Some(ent) = book.cage_buf.get_mut(&pid) {
+                ent.2 = rem;
+            }
+            return 0;
+        }
         let pre = book.oid_map.get(&pid).map(|&sl| {
             let nd = &book.arena[sl as usize];
             (nd.side, nd.tick, book.rank_0based(nd.side, nd.tick))
@@ -1845,10 +2158,7 @@ pub unsafe extern "C" fn ta_live_apply(
                 if ord_type == ORD_SYNTH_PRUNE {
                     return 0;
                 }
-                let is_us = book.limit_up_tick < 0;
-                let spoof_thresh = if is_us { 1_500 } else { 8_000 };
-                let far_thresh = if is_us { 1_000 } else { 4_000 };
-                if actual_q >= spoof_thresh {
+                if actual_q >= adaptive_spoof {
                     alerts |= ALERT_SPOOF;
                 }
                 if (e_sd == BID && book.limit_up_tick > 0 && e_tk == book.limit_up_tick && actual_q >= 2_000)
@@ -1875,7 +2185,7 @@ pub unsafe extern "C" fn ta_live_apply(
                         }
                         let ask_sum: i64 = book.far_cancel_ask_recent.iter().map(|x| x.1).sum();
                         let bid_sum: i64 = book.far_cancel_bid_recent.iter().map(|x| x.1).sum();
-                        if ask_sum >= far_thresh && bid_sum >= far_thresh {
+                        if ask_sum >= adaptive_far && bid_sum >= adaptive_far {
                             alerts |= ALERT_FAR_PULL;
                         }
                     }
@@ -1883,8 +2193,6 @@ pub unsafe extern "C" fn ta_live_apply(
             }
         }
     } else if raw_kind == KIND_FILL {
-        let is_us = book.limit_up_tick < 0;
-        let ph = if is_us { PHASE_CONTINUOUS } else { session_phase(ts_us) };
         let agg = if ph != PHASE_CONTINUOUS {
             UNKNOWN_SIDE
         } else if side == BID || side == ASK {
@@ -1897,15 +2205,25 @@ pub unsafe extern "C" fn ta_live_apply(
 
         for oid_k in [pid, sid] {
             if oid_k > 0 {
-                let _ = book.reduce_order(oid_k, qty);
+                if book.reduce_order(oid_k, qty).is_none() {
+                    if let Some(&(_, _, c_q, _)) = book.cage_buf.get(&oid_k) {
+                        let rem = c_q - qty.min(c_q);
+                        if rem <= 0 {
+                            book.cage_buf.remove(&oid_k);
+                        } else if let Some(ent) = book.cage_buf.get_mut(&oid_k) {
+                            ent.2 = rem;
+                        }
+                    }
+                }
             }
         }
         if tick > 0 {
             if book.open_tick == 0 {
                 book.open_tick = tick;
-                if book.limit_up_tick == 0 {
-                    book.limit_up_tick = ((tick as f64) * 1.10).round() as i32;
-                    book.limit_down_tick = ((tick as f64) * 0.90).round() as i32;
+                if !is_us && book.limit_up_tick == 0 {
+                    let ratio = (book.limit_pct_bps as f64) / 10_000.0;
+                    book.limit_up_tick = ((tick as f64) * (1.0 + ratio)).round() as i32;
+                    book.limit_down_tick = ((tick as f64) * (1.0 - ratio)).round() as i32;
                 }
             }
             book.close_tick = tick;
@@ -1914,6 +2232,8 @@ pub unsafe extern "C" fn ta_live_apply(
             book.total_vol += qty;
             book.fills += 1;
             book.pv_sum += (tick as f64) * (qty as f64);
+            book.recent_vol_60s.push_back((ts_us, qty));
+            book.recent_vol_60s_sum += qty;
             if agg == BID {
                 book.buy_vol += qty;
                 book.cvd += qty;
@@ -1942,6 +2262,47 @@ pub unsafe extern "C" fn ta_live_apply(
                 alerts |= ALERT_ICEBERG;
                 entry.1 = 0; // cooldown until next burst
             }
+        }
+    }
+
+    // Release parked price-cage orders on BBO shift or close auction (exact parity with ta_replay_batch)
+    let b1 = book.best_bid().0;
+    let a1 = book.best_ask().0;
+    if book.cage_mode == 1 && cage_bps > 0 && !book.cage_buf.is_empty() && (ph == PHASE_CLOSE_AUCTION || b1 != book.prev_cage_b1 || a1 != book.prev_cage_a1) {
+        book.prev_cage_b1 = b1;
+        book.prev_cage_a1 = a1;
+        let release_all = ph == PHASE_CLOSE_AUCTION;
+        let bench_b = if a1 > 0 { a1 } else if b1 > 0 { b1 } else if book.close_tick > 0 { book.close_tick } else { book.open_tick };
+        let bench_s = if b1 > 0 { b1 } else if a1 > 0 { a1 } else if book.close_tick > 0 { book.close_tick } else { book.open_tick };
+        let ceil_b = if bench_b > 0 {
+            let pc = ((bench_b as i64) * (10_000 + cage_bps) + 5_000) / 10_000;
+            (if cage_min_tk > 0 { pc.max((bench_b as i64) + cage_min_tk) } else { pc }) as i32
+        } else {
+            i32::MAX
+        };
+        let floor_s = if bench_s > 0 {
+            let pf = ((bench_s as i64) * (10_000 - cage_bps) + 5_000) / 10_000;
+            (if cage_min_tk > 0 { pf.min((bench_s as i64) - cage_min_tk) } else { pf }) as i32
+        } else {
+            0
+        };
+        let mut promoted: Vec<(i64, i8, i32, i64, i32)> = Vec::new();
+        for (&c_oid, &(c_sd, c_tk, c_q, c_seq)) in book.cage_buf.iter() {
+            let ok = release_all
+                || (c_sd == BID && c_tk <= ceil_b && (a1 <= 0 || c_tk < a1))
+                || (c_sd == ASK && c_tk >= floor_s && (b1 <= 0 || c_tk > b1));
+            if ok {
+                promoted.push((c_oid, c_sd, c_tk, c_q, c_seq));
+            }
+        }
+        if !promoted.is_empty() {
+            promoted.sort_unstable_by_key(|x| x.4);
+            for (c_oid, c_sd, c_tk, c_q, c_seq) in promoted {
+                book.cage_buf.remove(&c_oid);
+                book.insert_order(c_oid, c_sd, c_tk, c_q, c_seq);
+            }
+            book.prev_cage_b1 = book.best_bid().0;
+            book.prev_cage_a1 = book.best_ask().0;
         }
     }
     alerts
@@ -2015,6 +2376,7 @@ pub unsafe extern "C" fn ta_live_snapshot(ptr: *const L3OrderBook, out: *mut Liv
 #[repr(C)]
 pub struct TapeQueryView {
     pub n: usize,
+    pub price_scale: i32,
     pub ts_us: *const i64,
     pub kind: *const u8,
     pub side: *const i8,
@@ -2683,27 +3045,36 @@ pub struct MakerSimConfig {
     pub max_wait_ms: i64,
     pub cancel_latency_ms: i64,
     pub chase_on_timeout: u8,
-    pub maker_fee_bps: f64, // May be negative (e.g. -0.20bp NASDAQ rebate)
+    pub exit_mode: u8,              // 0=taker_sweep, 1=maker_passive (with timeout sweep fallback)
+    pub allow_anon_queue_decay: u8, // 0=L3 ITCH (Type 5 pid==0 hidden fills do NOT drain visible q_ahead); 1=allow
+    pub exit_max_wait_ms: i64,      // Passive exit queue timeout for exit_mode==1
+    pub maker_fee_bps: f64,         // May be negative (e.g. -0.20bp NASDAQ rebate)
     pub taker_fee_bps: f64,
     pub stamp_duty_bps: f64,
-    pub lunch_fold_us: i64, // > 0 for CN_ASHARE lunch break isolation
+    pub lunch_fold_us: i64,         // > 0 for CN_ASHARE lunch break isolation
 }
 
 #[repr(C)]
 #[derive(Default)]
 pub struct MakerSimOut {
     pub simulated_signals: u32,
+    pub executed_signals: u32,
     pub filled_passive: u32,
     pub filled_cancel_race: u32,
-    pub filled_partial: u32,
-    pub filled_chase: u32,
+    pub filled_partial_only: u32,
+    pub filled_partial_chase: u32,
+    pub filled_chase_only: u32,
     pub unfilled: u32,
+    pub maker_exit_passive_count: u32,
     pub avg_wait_ms: f64,
     pub avg_queue_ahead: f64,
     pub avg_fill_ratio: f64,
+    pub total_filled_weight: f64,
+    pub total_hybrid_weight: f64,
     pub maker_mid_bps: f64,
     pub maker_gross_bps: f64,
     pub maker_after_fee_bps: f64,
+    pub expected_maker_after_fee_bps: f64,
     pub hybrid_after_fee_bps: f64,
     pub adverse_sel_1s_bps: f64,
     pub adverse_sel_5s_bps: f64,
@@ -2718,16 +3089,23 @@ fn upper_bound_i64(arr: &[i64], val: i64) -> usize {
 }
 
 #[inline]
-fn quote_at_us(ts_all: &[i64], b1_arr: &[i32], a1_arr: &[i32], mid_arr: &[f64], t_us: i64) -> (f64, f64, f64) {
+fn quote_at_us(
+    ts_all: &[i64],
+    b1_arr: &[i32],
+    a1_arr: &[i32],
+    mid_arr: &[f64],
+    t_us: i64,
+    px_scale: f64,
+) -> (f64, f64, f64) {
     let pos = upper_bound_i64(ts_all, t_us);
     if pos == 0 {
         return (0.0, 0.0, 0.0);
     }
     let i = (pos - 1).min(ts_all.len() - 1);
-    let b1 = (b1_arr[i] as f64) / 100.0;
-    let a1 = (a1_arr[i] as f64) / 100.0;
+    let b1 = (b1_arr[i] as f64) / px_scale;
+    let a1 = (a1_arr[i] as f64) / px_scale;
     let m = if mid_arr[i] > 0.0 {
-        mid_arr[i] / 100.0
+        mid_arr[i] / px_scale
     } else if b1 > 0.0 && a1 > 0.0 && a1 > b1 {
         (b1 + a1) * 0.5
     } else {
@@ -2745,6 +3123,7 @@ fn sweep_book_price_at(
     t_us: i64,
     book_side: i8,
     qty_needed: i64,
+    px_scale: f64,
     scratch_active: &mut HashMap<i64, (i8, i32, i64, i32)>,
     dummy_b: &mut HashMap<i32, i64>,
     dummy_a: &mut HashMap<i32, i64>,
@@ -2785,8 +3164,8 @@ fn sweep_book_price_at(
             }
         }
         if rem > 0 {
-            // Exhausted visible book: penalize residual by 1 tick beyond worst resting bid
-            let pen_tk = (last_tk - 1).max(1);
+            // Exhausted visible book: penalize residual by 2 ticks beyond worst resting bid
+            let pen_tk = (last_tk - 2).max(1);
             notional += (pen_tk as f64) * (rem as f64);
         }
     } else {
@@ -2803,12 +3182,12 @@ fn sweep_book_price_at(
             }
         }
         if rem > 0 {
-            let pen_tk = last_tk + 1;
+            let pen_tk = last_tk + 2;
             notional += (pen_tk as f64) * (rem as f64);
         }
     }
-    let vw_px = (notional / (qty_needed as f64)) / 100.0;
-    let bbo_px = (bbo_tk as f64) / 100.0;
+    let vw_px = (notional / (qty_needed as f64)) / px_scale;
+    let bbo_px = (bbo_tk as f64) / px_scale;
     let slip_bps = if bbo_px > 0.0 {
         let adverse = if book_side == BID {
             (bbo_px - vw_px) / bbo_px
@@ -2822,12 +3201,129 @@ fn sweep_book_price_at(
     (vw_px, bbo_px, slip_bps)
 }
 
-/// Native Rust L3 FIFO Maker v2 Simulator:
-/// - Exact per-market order sizing (`sim_qty >= 1`, no hardcoded 100-share clamp)
-/// - Separate Maker fee (supports negative rebates) vs Taker fee + Stamp duty
-/// - Lunch-break boundary isolation (`lunch_fold_us`)
-/// - Partial-fill retention (weighted by filled ratio; never drops adverse partial fills)
-/// - Multi-level order-book sweep exit slippage (Maker Entry + Taker Sweep Exit)
+/// Simulate a single passive FIFO limit order resting at BBO from `t_arr` until `t_cancel_done`.
+/// Returns (filled_qty, vw_fill_ts, is_cancel_race, limit_tk, q_ahead_initial).
+#[allow(clippy::too_many_arguments)]
+fn run_passive_fifo_order(
+    view: &TapeQueryView,
+    ts_all: &[i64],
+    kinds: &[u8],
+    ticks: &[i32],
+    qtys: &[i64],
+    oids: &[i64],
+    buy_ids: &[i64],
+    sell_ids: &[i64],
+    b1_arr: &[i32],
+    a1_arr: &[i32],
+    t_arr: i64,
+    t_deadline: i64,
+    t_cancel_done: i64,
+    my_side: i8,
+    order_qty: i64,
+    allow_anon_decay: bool,
+    active: &mut HashMap<i64, (i8, i32, i64, i32)>,
+    ahead: &mut HashMap<i64, i64>,
+    dummy_b: &mut HashMap<i32, i64>,
+    dummy_a: &mut HashMap<i32, i64>,
+) -> Option<(i64, i64, bool, i32, i64)> {
+    let pos = upper_bound_i64(ts_all, t_arr);
+    if pos == 0 || pos >= view.n {
+        return None;
+    }
+    let arr_idx = pos - 1;
+    let b1_now = b1_arr[arr_idx];
+    let a1_now = a1_arr[arr_idx];
+    if b1_now <= 0 || a1_now <= 0 || a1_now <= b1_now {
+        return None;
+    }
+    let limit_tk = if my_side == BID { b1_now } else { a1_now };
+    reconstruct_l3_into(view, arr_idx, active, None, dummy_b, dummy_a);
+    ahead.clear();
+    let mut q_ahead: i64 = 0;
+    for (&a_oid, &(sd, tk, rem_q, _)) in active.iter() {
+        if sd == my_side && tk == limit_tk && rem_q > 0 {
+            ahead.insert(a_oid, rem_q);
+            q_ahead += rem_q;
+        }
+    }
+    let q_ahead_init = q_ahead;
+    let end_idx = upper_bound_i64(ts_all, t_cancel_done).min(view.n);
+    let mut rem_me = order_qty;
+    let mut filled_qty: i64 = 0;
+    let mut vw_fill_ts_acc = 0.0f64;
+    let mut is_cancel_race = false;
+
+    for j in (arr_idx + 1)..end_idx {
+        let kd = kinds[j];
+        let tk = ticks[j];
+        let q = qtys[j];
+        if kd == KIND_CANCEL {
+            let oid = oids[j];
+            if let Some(prev_q) = ahead.get_mut(&oid) {
+                let actual = q.min(*prev_q);
+                q_ahead -= actual;
+                *prev_q -= actual;
+                if *prev_q <= 0 {
+                    ahead.remove(&oid);
+                }
+            }
+        } else if kd == KIND_FILL {
+            if tk > 0 && ((my_side == BID && tk < limit_tk) || (my_side == ASK && tk > limit_tk)) {
+                let take = rem_me;
+                filled_qty += take;
+                vw_fill_ts_acc += (ts_all[j] as f64) * (take as f64);
+                is_cancel_race = ts_all[j] > t_deadline;
+                break;
+            }
+            if tk == limit_tk {
+                let p_oid = if my_side == BID { buy_ids[j] } else { sell_ids[j] };
+                if let Some(prev_q) = ahead.get_mut(&p_oid) {
+                    let actual = q.min(*prev_q);
+                    q_ahead -= actual;
+                    *prev_q -= actual;
+                    if *prev_q <= 0 {
+                        ahead.remove(&p_oid);
+                    }
+                } else if q_ahead <= 0 && (p_oid > 0 || allow_anon_decay) {
+                    let take = q.min(rem_me);
+                    filled_qty += take;
+                    vw_fill_ts_acc += (ts_all[j] as f64) * (take as f64);
+                    rem_me -= take;
+                    if rem_me <= 0 {
+                        is_cancel_race = ts_all[j] > t_deadline;
+                        break;
+                    }
+                } else if p_oid == 0 && allow_anon_decay {
+                    let take_a = q.min(q_ahead);
+                    q_ahead -= take_a;
+                    let overflow = q - take_a;
+                    if overflow > 0 {
+                        let take = overflow.min(rem_me);
+                        filled_qty += take;
+                        vw_fill_ts_acc += (ts_all[j] as f64) * (take as f64);
+                        rem_me -= take;
+                        if rem_me <= 0 {
+                            is_cancel_race = ts_all[j] > t_deadline;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let vw_ts = if filled_qty > 0 {
+        (vw_fill_ts_acc / (filled_qty as f64)).round() as i64
+    } else {
+        t_cancel_done
+    };
+    Some((filled_qty, vw_ts, is_cancel_race, limit_tk, q_ahead_init))
+}
+
+/// Native Rust L3 FIFO Maker v2 Simulator (v0.9):
+/// - Full price_scale support (100, 1000 ETF, 10000 altcoins)
+/// - Strict Type 5 hidden fill separation (`allow_anon_queue_decay == 0` on NASDAQ ITCH)
+/// - Supports BOTH `taker_sweep` (0) AND `maker_passive` (1, Maker-to-Maker with timeout fallback)
+/// - Exact mutually exclusive outcome breakdown + total filled notional weight + expected value per signal
 #[no_mangle]
 pub unsafe extern "C" fn ta_simulate_maker_v2(
     view_ptr: *const TapeQueryView,
@@ -2840,9 +3336,11 @@ pub unsafe extern "C" fn ta_simulate_maker_v2(
     let view = &*view_ptr;
     let cfg = &*cfg_ptr;
     let mut out = MakerSimOut::default();
-    let maker_rt_cost = cfg.maker_fee_bps + cfg.taker_fee_bps.max(0.0) + cfg.stamp_duty_bps.max(0.0);
+    let px_scale = if view.price_scale > 0 { view.price_scale as f64 } else { 100.0 };
+    let maker_taker_rt = cfg.maker_fee_bps + cfg.taker_fee_bps.max(0.0) + cfg.stamp_duty_bps.max(0.0);
+    let maker_maker_rt = 2.0 * cfg.maker_fee_bps + cfg.stamp_duty_bps.max(0.0);
     let taker_rt_cost = 2.0 * cfg.taker_fee_bps.max(0.0) + cfg.stamp_duty_bps.max(0.0);
-    out.round_trip_cost_bps = maker_rt_cost;
+    out.round_trip_cost_bps = if cfg.exit_mode == 1 { maker_maker_rt } else { maker_taker_rt };
     out.taker_rt_cost_bps = taker_rt_cost;
 
     if view.n == 0 || n_sigs == 0 {
@@ -2867,6 +3365,7 @@ pub unsafe extern "C" fn ta_simulate_maker_v2(
     let mut active: HashMap<i64, (i8, i32, i64, i32)> = HashMap::with_capacity(2048);
     let mut exit_active: HashMap<i64, (i8, i32, i64, i32)> = HashMap::with_capacity(2048);
     let mut ahead: HashMap<i64, i64> = HashMap::with_capacity(64);
+    let mut exit_ahead: HashMap<i64, i64> = HashMap::with_capacity(64);
     let mut dummy_b: HashMap<i32, i64> = HashMap::new();
     let mut dummy_a: HashMap<i32, i64> = HashMap::new();
 
@@ -2878,6 +3377,7 @@ pub unsafe extern "C" fn ta_simulate_maker_v2(
 
     let mut sum_maker_mid = 0.0f64;
     let mut sum_maker_gross = 0.0f64;
+    let mut sum_maker_after = 0.0f64;
     let mut sum_maker_w = 0.0f64;
     let mut sum_exit_slip = 0.0f64;
 
@@ -2894,7 +3394,13 @@ pub unsafe extern "C" fn ta_simulate_maker_v2(
     let max_wait_us = cfg.max_wait_ms.max(100) * 1_000;
     let cancel_lat_us = cfg.cancel_latency_ms.max(0) * 1_000;
     let hor_us = (cfg.horizon_s.max(1) as i64) * SECOND;
+    let exit_wait_us = if cfg.exit_mode == 1 {
+        cfg.exit_max_wait_ms.max(500) * 1_000
+    } else {
+        0
+    };
     let lunch_u = cfg.lunch_fold_us.max(0);
+    let allow_anon = cfg.allow_anon_queue_decay != 0;
 
     let crosses_lunch = |t0: i64, t1: i64| -> bool { lunch_u > 0 && t0 <= lunch_u && t1 >= lunch_u };
 
@@ -2907,148 +3413,127 @@ pub unsafe extern "C" fn ta_simulate_maker_v2(
         let t_arr = t_sig + lat_us;
         let t_deadline = t_arr + max_wait_us;
         let t_cancel_done = t_deadline + cancel_lat_us;
-        // Never allow order arrival, waiting queue, or post-fill holding horizon to span the lunch break
-        if crosses_lunch(t_sig, t_cancel_done + hor_us) {
+        if crosses_lunch(t_sig, t_cancel_done + hor_us + exit_wait_us + cancel_lat_us) {
             continue;
         }
 
-        let pos = upper_bound_i64(ts_all, t_arr);
-        if pos == 0 || pos >= view.n {
-            continue;
-        }
-        let arr_idx = pos - 1;
         let my_side = if s_dir > 0.0 { BID } else { ASK };
-        let b1_now = b1_arr[arr_idx];
-        let a1_now = a1_arr[arr_idx];
-        if b1_now <= 0 || a1_now <= 0 || a1_now <= b1_now {
+        let Some((filled_qty, vw_fill_ts, is_cancel_race, limit_tk, q_ahead_init)) = run_passive_fifo_order(
+            view,
+            ts_all,
+            kinds,
+            ticks,
+            qtys,
+            oids,
+            buy_ids,
+            sell_ids,
+            b1_arr,
+            a1_arr,
+            t_arr,
+            t_deadline,
+            t_cancel_done,
+            my_side,
+            sim_qty,
+            allow_anon,
+            &mut active,
+            &mut ahead,
+            &mut dummy_b,
+            &mut dummy_a,
+        ) else {
             continue;
-        }
-        let limit_tk = if my_side == BID { b1_now } else { a1_now };
+        };
 
         out.simulated_signals += 1;
-
-        reconstruct_l3_into(view, arr_idx, &mut active, None, &mut dummy_b, &mut dummy_a);
-        ahead.clear();
-        let mut q_ahead: i64 = 0;
-        for (&a_oid, &(sd, tk, rem_q, _)) in active.iter() {
-            if sd == my_side && tk == limit_tk && rem_q > 0 {
-                ahead.insert(a_oid, rem_q);
-                q_ahead += rem_q;
-            }
-        }
-        sum_q_ahead += q_ahead as f64;
+        sum_q_ahead += q_ahead_init as f64;
         cnt_q_ahead += 1;
 
-        let end_idx = upper_bound_i64(ts_all, t_cancel_done).min(view.n);
-
-        let mut rem_me = sim_qty;
-        let mut filled_qty: i64 = 0;
-        let mut vw_fill_ts_acc = 0.0f64;
-        let mut is_cancel_race = false;
-
-        for j in (arr_idx + 1)..end_idx {
-            let kd = kinds[j];
-            let tk = ticks[j];
-            let q = qtys[j];
-            if kd == KIND_CANCEL {
-                let oid = oids[j];
-                if let Some(prev_q) = ahead.get_mut(&oid) {
-                    let actual = q.min(*prev_q);
-                    q_ahead -= actual;
-                    *prev_q -= actual;
-                    if *prev_q <= 0 {
-                        ahead.remove(&oid);
-                    }
-                }
-            } else if kd == KIND_FILL {
-                if tk > 0 && ((my_side == BID && tk < limit_tk) || (my_side == ASK && tk > limit_tk)) {
-                    // Price traded strictly through our limit price -> remaining qty filled
-                    let take = rem_me;
-                    filled_qty += take;
-                    vw_fill_ts_acc += (ts_all[j] as f64) * (take as f64);
-                    rem_me = 0;
-                    is_cancel_race = ts_all[j] > t_deadline;
-                    break;
-                }
-                if tk == limit_tk {
-                    let p_oid = if my_side == BID { buy_ids[j] } else { sell_ids[j] };
-                    if let Some(prev_q) = ahead.get_mut(&p_oid) {
-                        let actual = q.min(*prev_q);
-                        q_ahead -= actual;
-                        *prev_q -= actual;
-                        if *prev_q <= 0 {
-                            ahead.remove(&p_oid);
-                        }
-                    } else if q_ahead <= 0 {
-                        let take = q.min(rem_me);
-                        filled_qty += take;
-                        vw_fill_ts_acc += (ts_all[j] as f64) * (take as f64);
-                        rem_me -= take;
-                        if rem_me <= 0 {
-                            is_cancel_race = ts_all[j] > t_deadline;
-                            break;
-                        }
-                    } else if p_oid == 0 {
-                        let take_a = q.min(q_ahead);
-                        q_ahead -= take_a;
-                        let overflow = q - take_a;
-                        if overflow > 0 {
-                            let take = overflow.min(rem_me);
-                            filled_qty += take;
-                            vw_fill_ts_acc += (ts_all[j] as f64) * (take as f64);
-                            rem_me -= take;
-                            if rem_me <= 0 {
-                                is_cancel_race = ts_all[j] > t_deadline;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        let rem_me = (sim_qty - filled_qty).max(0);
         let exit_book_side = if s_dir > 0.0 { BID } else { ASK };
+        let exit_passive_side = if s_dir > 0.0 { ASK } else { BID };
         let entry_book_side = if s_dir > 0.0 { ASK } else { BID };
 
         if filled_qty > 0 {
-            let vw_fill_ts = (vw_fill_ts_acc / (filled_qty as f64)).round() as i64;
             let fill_ratio = (filled_qty as f64) / (sim_qty as f64);
-            if rem_me <= 0 {
-                if is_cancel_race {
-                    out.filled_cancel_race += 1;
-                } else {
-                    out.filled_passive += 1;
-                }
-            } else {
-                out.filled_partial += 1;
-            }
             cnt_any_maker += 1;
             sum_fill_ratio += fill_ratio;
             sum_wait_ms += ((vw_fill_ts - t_arr).max(0) as f64) / 1_000.0;
 
-            let limit_px = (limit_tk as f64) / 100.0;
-            let (_, _, mid_ex) = quote_at_us(ts_all, b1_arr, a1_arr, mid_arr, vw_fill_ts + hor_us);
-            let (_, _, mid_1s) = quote_at_us(ts_all, b1_arr, a1_arr, mid_arr, vw_fill_ts + SECOND);
-            let (_, _, mid_5s) = quote_at_us(ts_all, b1_arr, a1_arr, mid_arr, vw_fill_ts + 5 * SECOND);
+            let limit_px = (limit_tk as f64) / px_scale;
+            let t_exit_start = vw_fill_ts + hor_us;
+            let (_, _, mid_ex) = quote_at_us(ts_all, b1_arr, a1_arr, mid_arr, t_exit_start, px_scale);
+            let (_, _, mid_1s) = quote_at_us(ts_all, b1_arr, a1_arr, mid_arr, vw_fill_ts + SECOND, px_scale);
+            let (_, _, mid_5s) = quote_at_us(ts_all, b1_arr, a1_arr, mid_arr, vw_fill_ts + 5 * SECOND, px_scale);
 
-            let (exit_px, _, exit_slip) = sweep_book_price_at(
-                view,
-                ts_all,
-                vw_fill_ts + hor_us,
-                exit_book_side,
-                filled_qty,
-                &mut exit_active,
-                &mut dummy_b,
-                &mut dummy_a,
-            );
-            if mid_ex > 0.0 && exit_px > 0.0 {
-                let gross = ((exit_px - limit_px) / limit_px) * 10_000.0 * s_dir;
+            // Exit pricing: either taker_sweep (0) or maker_passive with timeout fallback (1)
+            let mut exit_px_eff = 0.0f64;
+            let mut exit_slip = 0.0f64;
+            let mut eff_rt_cost = maker_taker_rt;
+            if cfg.exit_mode == 1 {
+                let ex_dl = t_exit_start + exit_wait_us;
+                let ex_cd = ex_dl + cancel_lat_us;
+                if let Some((ex_pf, _, _, ex_lim_tk, _)) = run_passive_fifo_order(
+                    view,
+                    ts_all,
+                    kinds,
+                    ticks,
+                    qtys,
+                    oids,
+                    buy_ids,
+                    sell_ids,
+                    b1_arr,
+                    a1_arr,
+                    t_exit_start,
+                    ex_dl,
+                    ex_cd,
+                    exit_passive_side,
+                    filled_qty,
+                    allow_anon,
+                    &mut exit_active,
+                    &mut exit_ahead,
+                    &mut dummy_b,
+                    &mut dummy_a,
+                ) {
+                    let ex_rem = (filled_qty - ex_pf).max(0);
+                    if ex_pf > 0 {
+                        out.maker_exit_passive_count += 1;
+                    }
+                    let pass_px = (ex_lim_tk as f64) / px_scale;
+                    if ex_rem == 0 {
+                        exit_px_eff = pass_px;
+                        eff_rt_cost = maker_maker_rt;
+                    } else {
+                        let (sw_px, _, sw_sl) = sweep_book_price_at(
+                            view, ts_all, ex_cd, exit_book_side, ex_rem, px_scale, &mut exit_active, &mut dummy_b, &mut dummy_a,
+                        );
+                        if sw_px > 0.0 {
+                            let pf_w = (ex_pf as f64) / (filled_qty as f64);
+                            let sw_w = (ex_rem as f64) / (filled_qty as f64);
+                            exit_px_eff = pf_w * pass_px + sw_w * sw_px;
+                            exit_slip = sw_w * sw_sl;
+                            eff_rt_cost = pf_w * maker_maker_rt + sw_w * maker_taker_rt;
+                        }
+                    }
+                }
+            }
+            if exit_px_eff <= 0.0 {
+                let (sw_px, _, sw_sl) = sweep_book_price_at(
+                    view, ts_all, t_exit_start, exit_book_side, filled_qty, px_scale, &mut exit_active, &mut dummy_b, &mut dummy_a,
+                );
+                exit_px_eff = sw_px;
+                exit_slip = sw_sl;
+                eff_rt_cost = maker_taker_rt;
+            }
+
+            if mid_ex > 0.0 && exit_px_eff > 0.0 {
+                let gross = ((exit_px_eff - limit_px) / limit_px) * 10_000.0 * s_dir;
                 let mid_ret = ((mid_ex - limit_px) / limit_px) * 10_000.0 * s_dir;
+                let net_after = gross - eff_rt_cost;
                 sum_maker_mid += mid_ret * fill_ratio;
                 sum_maker_gross += gross * fill_ratio;
+                sum_maker_after += net_after * fill_ratio;
                 sum_exit_slip += exit_slip * fill_ratio;
                 sum_maker_w += fill_ratio;
-                sum_hybrid_after += (gross - maker_rt_cost) * fill_ratio;
+                sum_hybrid_after += net_after * fill_ratio;
                 sum_hybrid_w += fill_ratio;
             }
             if mid_1s > 0.0 && !crosses_lunch(vw_fill_ts, vw_fill_ts + SECOND) {
@@ -3060,31 +3545,43 @@ pub unsafe extern "C" fn ta_simulate_maker_v2(
                 sum_adv5_w += fill_ratio;
             }
 
-            // If partially filled and chase_on_timeout enabled, chase ONLY the remaining unfilled quantity
-            if rem_me > 0 && cfg.chase_on_timeout != 0 {
+            // Classify mutually exclusive outcome bucket
+            if rem_me <= 0 {
+                if is_cancel_race {
+                    out.filled_cancel_race += 1;
+                } else {
+                    out.filled_passive += 1;
+                }
+            } else if cfg.chase_on_timeout != 0 {
                 let rem_ratio = (rem_me as f64) / (sim_qty as f64);
                 let (entry_px, _, _) = sweep_book_price_at(
-                    view, ts_all, t_cancel_done, entry_book_side, rem_me, &mut exit_active, &mut dummy_b, &mut dummy_a,
+                    view, ts_all, t_cancel_done, entry_book_side, rem_me, px_scale, &mut exit_active, &mut dummy_b, &mut dummy_a,
                 );
                 let (ch_exit_px, _, _) = sweep_book_price_at(
-                    view, ts_all, t_cancel_done + hor_us, exit_book_side, rem_me, &mut exit_active, &mut dummy_b, &mut dummy_a,
+                    view, ts_all, t_cancel_done + hor_us, exit_book_side, rem_me, px_scale, &mut exit_active, &mut dummy_b, &mut dummy_a,
                 );
                 if entry_px > 0.0 && ch_exit_px > 0.0 {
-                    out.filled_chase += 1;
+                    out.filled_partial_chase += 1;
                     let gross = ((ch_exit_px - entry_px) / entry_px) * 10_000.0 * s_dir;
                     sum_hybrid_after += (gross - taker_rt_cost) * rem_ratio;
                     sum_hybrid_w += rem_ratio;
+                } else {
+                    out.filled_partial_only += 1;
                 }
+            } else {
+                out.filled_partial_only += 1;
             }
+            out.executed_signals += 1;
         } else if cfg.chase_on_timeout != 0 {
             let (entry_px, _, _) = sweep_book_price_at(
-                view, ts_all, t_cancel_done, entry_book_side, sim_qty, &mut exit_active, &mut dummy_b, &mut dummy_a,
+                view, ts_all, t_cancel_done, entry_book_side, sim_qty, px_scale, &mut exit_active, &mut dummy_b, &mut dummy_a,
             );
             let (exit_px, _, _) = sweep_book_price_at(
-                view, ts_all, t_cancel_done + hor_us, exit_book_side, sim_qty, &mut exit_active, &mut dummy_b, &mut dummy_a,
+                view, ts_all, t_cancel_done + hor_us, exit_book_side, sim_qty, px_scale, &mut exit_active, &mut dummy_b, &mut dummy_a,
             );
             if entry_px > 0.0 && exit_px > 0.0 {
-                out.filled_chase += 1;
+                out.filled_chase_only += 1;
+                out.executed_signals += 1;
                 let gross = ((exit_px - entry_px) / entry_px) * 10_000.0 * s_dir;
                 sum_hybrid_after += gross - taker_rt_cost;
                 sum_hybrid_w += 1.0;
@@ -3103,11 +3600,16 @@ pub unsafe extern "C" fn ta_simulate_maker_v2(
     if cnt_q_ahead > 0 {
         out.avg_queue_ahead = sum_q_ahead / (cnt_q_ahead as f64);
     }
+    out.total_filled_weight = sum_maker_w;
+    out.total_hybrid_weight = sum_hybrid_w;
     if sum_maker_w > 0.0 {
         out.maker_mid_bps = sum_maker_mid / sum_maker_w;
         out.maker_gross_bps = sum_maker_gross / sum_maker_w;
-        out.maker_after_fee_bps = out.maker_gross_bps - maker_rt_cost;
+        out.maker_after_fee_bps = sum_maker_after / sum_maker_w;
         out.avg_exit_slip_bps = sum_exit_slip / sum_maker_w;
+        if out.simulated_signals > 0 {
+            out.expected_maker_after_fee_bps = sum_maker_after / (out.simulated_signals as f64);
+        }
     }
     if sum_hybrid_w > 0.0 {
         out.hybrid_after_fee_bps = sum_hybrid_after / sum_hybrid_w;
@@ -3862,14 +4364,14 @@ pub unsafe extern "C" fn ta_normalize_cme_mbo(
     ev_ts_ns: *const i64,
     ev_action: *const u8, // 0=A, 1=M, 2=C, 3=F, 4=T, 5=R
     ev_side: *const i8,   // +1=B, -1=A, 0=N
-    ev_tick: *const i32,  // cents (price / 1e7)
+    ev_tick: *const i32,  // fixed-point ticks (price * price_scale)
     ev_qty: *const i64,
     ev_oid: *const i64,
     slice_start_ns: i64,
     slice_end_ns: i64,
     max_rel_us: i64,
-    band_lo_tick: i32,
-    band_hi_tick: i32,
+    band_radius_ticks: i32, // Strictly causal radius around live mid (<=0 disables band filtering)
+    _reserved_band: i32,
     emit_t_as_fill: u8, // 0=use 'F' rows (CME standard, zero double-count); 1=use 'T' rows
 ) -> *mut LobsterNormResult {
     let ts_ns = if n_ev > 0 { slice::from_raw_parts(ev_ts_ns, n_ev) } else { &[] };
@@ -3906,12 +4408,15 @@ pub unsafe extern "C" fn ta_normalize_cme_mbo(
         };
     }
 
-    let in_band = |p: i32| -> bool {
+    // Strictly causal live reference price (NEVER peeks at future slice trade min/max!)
+    let mut live_ref_tick: i32 = 0;
+
+    let in_causal_band = |p: i32, ref_tk: i32| -> bool {
         if p <= 0 {
             return false;
         }
-        if band_lo_tick > 0 && band_hi_tick >= band_lo_tick {
-            p >= band_lo_tick && p <= band_hi_tick
+        if band_radius_ticks > 0 && ref_tk > 0 {
+            (p - ref_tk).abs() <= band_radius_ticks
         } else {
             true
         }
@@ -3929,7 +4434,7 @@ pub unsafe extern "C" fn ta_normalize_cme_mbo(
                 let mut best_b: i32 = 0;
                 let mut best_a: i32 = i32::MAX;
                 for (&_, &(s_o, p_o, q_o, _, _)) in orders.iter() {
-                    if q_o > 0 && in_band(p_o) {
+                    if q_o > 0 && p_o > 0 {
                         if s_o == BID && p_o > best_b {
                             best_b = p_o;
                         } else if s_o == ASK && p_o < best_a {
@@ -3937,10 +4442,19 @@ pub unsafe extern "C" fn ta_normalize_cme_mbo(
                         }
                     }
                 }
+                if live_ref_tick <= 0 {
+                    if best_b > 0 && best_a < i32::MAX {
+                        live_ref_tick = ((best_b as i64 + best_a as i64) / 2) as i32;
+                    } else if best_b > 0 {
+                        live_ref_tick = best_b;
+                    } else if best_a < i32::MAX {
+                        live_ref_tick = best_a;
+                    }
+                }
                 let mut seed_list: Vec<(u64, i64, i8, i32, i64)> = Vec::with_capacity(orders.len().min(32_768));
                 for (&o_id, ent) in orders.iter_mut() {
                     let (s_o, p_o, q_o, e_seq, ref mut flag_in) = *ent;
-                    if q_o <= 0 || !in_band(p_o) || (s_o != BID && s_o != ASK) {
+                    if q_o <= 0 || !in_causal_band(p_o, live_ref_tick) || (s_o != BID && s_o != ASK) {
                         *flag_in = false;
                         continue;
                     }
@@ -3973,6 +4487,11 @@ pub unsafe extern "C" fn ta_normalize_cme_mbo(
         let p = tk[i];
         let z = qy[i];
         let o = oid[i];
+
+        // Causally track latest observed trade price as anchor (works identically in warmup & live slice)
+        if (a == 3 || a == 4) && p > 0 && z > 0 {
+            live_ref_tick = p;
+        }
 
         if t_ns < slice_start_ns {
             match a {
@@ -4042,7 +4561,7 @@ pub unsafe extern "C" fn ta_normalize_cme_mbo(
                         res.n_pruned += 1;
                     }
                 }
-                let ok_band = in_band(p);
+                let ok_band = in_causal_band(p, live_ref_tick);
                 if ok_band {
                     push_ev!(t_rel, KIND_ADD, o, 0, s, p, z, ORD_LIMIT);
                 }
@@ -4053,7 +4572,7 @@ pub unsafe extern "C" fn ta_normalize_cme_mbo(
                 if o <= 0 {
                     continue;
                 }
-                let ok_new = z > 0 && (s == BID || s == ASK) && in_band(p);
+                let ok_new = z > 0 && (s == BID || s == ASK) && in_causal_band(p, live_ref_tick);
                 if let Some((os, op, oq, oseq, was_in)) = orders.remove(&o) {
                     if was_in && ok_new && os == s && op == p && z < oq {
                         push_ev!(t_rel, KIND_CANCEL, o, 0, os, op, oq - z, ORD_LIMIT);
@@ -4114,6 +4633,7 @@ pub unsafe extern "C" fn ta_normalize_cme_mbo(
                         let agg = -resting_sd;
                         let bid_id = if resting_sd == BID { o } else { 0 };
                         let ask_id = if resting_sd == ASK { o } else { 0 };
+                        live_ref_tick = ent.1;
                         push_ev!(t_rel, KIND_FILL, bid_id, ask_id, agg, ent.1, take, ORD_LIMIT);
                     }
                     if ent.2 <= 0 {
@@ -4125,7 +4645,7 @@ pub unsafe extern "C" fn ta_normalize_cme_mbo(
                 }
             }
             4 => {
-                if emit_t_as_fill != 0 && z > 0 && in_band(p) {
+                if emit_t_as_fill != 0 && z > 0 && in_causal_band(p, live_ref_tick) {
                     push_ev!(t_rel, KIND_FILL, 0, 0, s, p, z, ORD_LIMIT);
                 }
             }
@@ -4138,4 +4658,427 @@ pub unsafe extern "C" fn ta_normalize_cme_mbo(
     }
     let _ = seeded;
     Box::into_raw(res)
+}
+
+// =========================================================================
+// 4. Native Rust Exact Event-Bar / Volume-Bar Microstructure Feature Builder
+//
+// Replays L2 full-depth deltas (`level_qty` / `opp_level_qty` + `cage_releases`)
+// in a single linear O(N) pass so every `event_bar` / `volume_bar` gets
+// 100% exact bar-close Top-1/Top-5/Top-10 depth, exact bar-to-bar OFI-1 & OFI-5,
+// weighted_mid, book_slope, bar_vwap, realized_vol, and flow counts with ZERO
+// 100ms lag or sub-100ms burst freeze!
+// =========================================================================
+
+#[repr(C)]
+pub struct EventBarView {
+    pub n: usize,
+    pub price_scale: i32,
+    pub big_fill_qty: i64,
+    pub limit_up_tick: i32,
+    pub limit_down_tick: i32,
+    pub kind: *const u8,
+    pub side: *const i8,
+    pub aggressor: *const i8,
+    pub tick: *const i32,
+    pub qty: *const i64,
+    pub level_qty: *const i64,
+    pub opp_tick: *const i32,
+    pub opp_level_qty: *const i64,
+    pub is_far_cancel: *const u8,
+    pub mid_tick: *const f64,
+    pub cage_rel_len: usize,
+    pub cage_rel_ev_idx: *const i32,
+    pub cage_rel_side: *const i8,
+    pub cage_rel_tick: *const i32,
+    pub cage_rel_qty: *const i64,
+}
+
+#[repr(C)]
+pub struct EventBarOutputs {
+    pub bid1_px: *mut f64,
+    pub ask1_px: *mut f64,
+    pub bid1_qty: *mut f64,
+    pub ask1_qty: *mut f64,
+    pub bid5_qty: *mut f64,
+    pub ask5_qty: *mut f64,
+    pub bid10_qty: *mut f64,
+    pub ask10_qty: *mut f64,
+    pub mid: *mut f64,
+    pub micro_price: *mut f64,
+    pub weighted_mid: *mut f64,
+    pub spread: *mut f64,
+    pub bar_vwap: *mut f64,
+    pub m4_high: *mut f64,
+    pub m4_low: *mut f64,
+    pub ofi_1: *mut f64,
+    pub ofi_5: *mut f64,
+    pub depth_imb_1: *mut f64,
+    pub depth_imb_5: *mut f64,
+    pub depth_imb_10: *mut f64,
+    pub book_slope: *mut f64,
+    pub buy_vol: *mut f64,
+    pub sell_vol: *mut f64,
+    pub big_buy_vol: *mut f64,
+    pub big_sell_vol: *mut f64,
+    pub add_bid_vol: *mut f64,
+    pub add_ask_vol: *mut f64,
+    pub cancel_bid_vol: *mut f64,
+    pub cancel_ask_vol: *mut f64,
+    pub cancel_to_add_ratio: *mut f64,
+    pub absorb_ratio: *mut f64,
+    pub far_cancel_ask: *mut f64,
+    pub far_cancel_bid: *mut f64,
+    pub seal_cancel_bid: *mut f64,
+    pub seal_cancel_ask: *mut f64,
+    pub realized_vol: *mut f64,
+    pub trade_count: *mut f64,
+    pub buy_trade_count: *mut f64,
+    pub sell_trade_count: *mut f64,
+    pub add_count: *mut f64,
+    pub cancel_count: *mut f64,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ta_build_event_bars(
+    view_ptr: *const EventBarView,
+    n_bars: usize,
+    stops_ptr: *const i64,
+    seg_ids_ptr: *const i8,
+    out_ptr: *const EventBarOutputs,
+) {
+    let v = &*view_ptr;
+    let o = &*out_ptr;
+    if v.n == 0 || n_bars == 0 {
+        return;
+    }
+
+    let px_scale = if v.price_scale > 0 { v.price_scale as f64 } else { 100.0 };
+    let two_px_scale = 2.0 * px_scale;
+    let big_th = v.big_fill_qty.max(1);
+
+    let kind = slice::from_raw_parts(v.kind, v.n);
+    let side = slice::from_raw_parts(v.side, v.n);
+    let agg = slice::from_raw_parts(v.aggressor, v.n);
+    let tick = slice::from_raw_parts(v.tick, v.n);
+    let qty = slice::from_raw_parts(v.qty, v.n);
+    let lvl_q = slice::from_raw_parts(v.level_qty, v.n);
+    let opp_tk = slice::from_raw_parts(v.opp_tick, v.n);
+    let opp_q = slice::from_raw_parts(v.opp_level_qty, v.n);
+    let far = slice::from_raw_parts(v.is_far_cancel, v.n);
+    let mid_tk = slice::from_raw_parts(v.mid_tick, v.n);
+
+    let has_cr = v.cage_rel_len > 0 && !v.cage_rel_ev_idx.is_null();
+    let cr_ev = if has_cr { slice::from_raw_parts(v.cage_rel_ev_idx, v.cage_rel_len) } else { &[] };
+    let cr_sd = if has_cr { slice::from_raw_parts(v.cage_rel_side, v.cage_rel_len) } else { &[] };
+    let cr_tk = if has_cr { slice::from_raw_parts(v.cage_rel_tick, v.cage_rel_len) } else { &[] };
+    let cr_qy = if has_cr { slice::from_raw_parts(v.cage_rel_qty, v.cage_rel_len) } else { &[] };
+    let mut cr_ptr = 0usize;
+
+    let stops = slice::from_raw_parts(stops_ptr, n_bars);
+    let segs = slice::from_raw_parts(seg_ids_ptr, n_bars);
+
+    let o_b1p = slice::from_raw_parts_mut(o.bid1_px, n_bars);
+    let o_a1p = slice::from_raw_parts_mut(o.ask1_px, n_bars);
+    let o_b1q = slice::from_raw_parts_mut(o.bid1_qty, n_bars);
+    let o_a1q = slice::from_raw_parts_mut(o.ask1_qty, n_bars);
+    let o_b5q = slice::from_raw_parts_mut(o.bid5_qty, n_bars);
+    let o_a5q = slice::from_raw_parts_mut(o.ask5_qty, n_bars);
+    let o_b10q = slice::from_raw_parts_mut(o.bid10_qty, n_bars);
+    let o_a10q = slice::from_raw_parts_mut(o.ask10_qty, n_bars);
+    let o_mid = slice::from_raw_parts_mut(o.mid, n_bars);
+    let o_micro = slice::from_raw_parts_mut(o.micro_price, n_bars);
+    let o_wmid = slice::from_raw_parts_mut(o.weighted_mid, n_bars);
+    let o_sp = slice::from_raw_parts_mut(o.spread, n_bars);
+    let o_bvwap = slice::from_raw_parts_mut(o.bar_vwap, n_bars);
+    let o_hi = slice::from_raw_parts_mut(o.m4_high, n_bars);
+    let o_lo = slice::from_raw_parts_mut(o.m4_low, n_bars);
+    let o_ofi1 = slice::from_raw_parts_mut(o.ofi_1, n_bars);
+    let o_ofi5 = slice::from_raw_parts_mut(o.ofi_5, n_bars);
+    let o_i1 = slice::from_raw_parts_mut(o.depth_imb_1, n_bars);
+    let o_i5 = slice::from_raw_parts_mut(o.depth_imb_5, n_bars);
+    let o_i10 = slice::from_raw_parts_mut(o.depth_imb_10, n_bars);
+    let o_slope = slice::from_raw_parts_mut(o.book_slope, n_bars);
+    let o_bv = slice::from_raw_parts_mut(o.buy_vol, n_bars);
+    let o_sv = slice::from_raw_parts_mut(o.sell_vol, n_bars);
+    let o_bbv = slice::from_raw_parts_mut(o.big_buy_vol, n_bars);
+    let o_bsv = slice::from_raw_parts_mut(o.big_sell_vol, n_bars);
+    let o_ab = slice::from_raw_parts_mut(o.add_bid_vol, n_bars);
+    let o_aa = slice::from_raw_parts_mut(o.add_ask_vol, n_bars);
+    let o_cb = slice::from_raw_parts_mut(o.cancel_bid_vol, n_bars);
+    let o_ca = slice::from_raw_parts_mut(o.cancel_ask_vol, n_bars);
+    let o_car = slice::from_raw_parts_mut(o.cancel_to_add_ratio, n_bars);
+    let o_abs = slice::from_raw_parts_mut(o.absorb_ratio, n_bars);
+    let o_fa = slice::from_raw_parts_mut(o.far_cancel_ask, n_bars);
+    let o_fb = slice::from_raw_parts_mut(o.far_cancel_bid, n_bars);
+    let o_sb = slice::from_raw_parts_mut(o.seal_cancel_bid, n_bars);
+    let o_sa = slice::from_raw_parts_mut(o.seal_cancel_ask, n_bars);
+    let o_rv = slice::from_raw_parts_mut(o.realized_vol, n_bars);
+    let o_tc = slice::from_raw_parts_mut(o.trade_count, n_bars);
+    let o_btc = slice::from_raw_parts_mut(o.buy_trade_count, n_bars);
+    let o_stc = slice::from_raw_parts_mut(o.sell_trade_count, n_bars);
+    let o_ac = slice::from_raw_parts_mut(o.add_count, n_bars);
+    let o_cc = slice::from_raw_parts_mut(o.cancel_count, n_bars);
+
+    let mut bids: BTreeMap<i32, i64> = BTreeMap::new();
+    let mut asks: BTreeMap<i32, i64> = BTreeMap::new();
+    let mut prev_b5: [(i32, i64); 5] = [(0, 0); 5];
+    let mut prev_a5: [(i32, i64); 5] = [(0, 0); 5];
+    let mut prev_seg: i8 = -1;
+    let mut ev_cursor: usize = 0;
+
+    for b in 0..n_bars {
+        let stop = (stops[b].max(0) as usize).min(v.n);
+        let seg = segs[b];
+        if seg != prev_seg {
+            prev_b5 = [(0, 0); 5];
+            prev_a5 = [(0, 0); 5];
+            prev_seg = seg;
+        }
+
+        let mut bv = 0.0f64;
+        let mut sv = 0.0f64;
+        let mut bbv = 0.0f64;
+        let mut bsv = 0.0f64;
+        let mut ab = 0.0f64;
+        let mut aa = 0.0f64;
+        let mut cb = 0.0f64;
+        let mut ca = 0.0f64;
+        let mut fa = 0.0f64;
+        let mut fb = 0.0f64;
+        let mut sb = 0.0f64;
+        let mut sa = 0.0f64;
+        let mut pv_sum = 0.0f64;
+        let mut vol_sum = 0.0f64;
+        let mut hi_px = 0.0f64;
+        let mut lo_px = f64::INFINITY;
+        let mut tc = 0.0f64;
+        let mut btc = 0.0f64;
+        let mut stc = 0.0f64;
+        let mut ac = 0.0f64;
+        let mut cc = 0.0f64;
+        let mut rv_acc = 0.0f64;
+        let mut last_m = 0.0f64;
+
+        while ev_cursor < stop {
+            let j = ev_cursor;
+            let kd = kind[j];
+            let sd = side[j];
+            let tk = tick[j];
+            let q = qty[j];
+
+            // Maintain exact L2 full depth directly from verified tape delta log
+            let lq = lvl_q[j];
+            if lq >= 0 && tk > 0 {
+                let target = if sd == BID { &mut bids } else { &mut asks };
+                if lq > 0 {
+                    target.insert(tk, lq);
+                } else {
+                    target.remove(&tk);
+                }
+            }
+            let olq = opp_q[j];
+            if olq >= 0 {
+                let otk = opp_tk[j];
+                if otk > 0 {
+                    let opp = if sd == BID { &mut asks } else { &mut bids };
+                    if olq > 0 {
+                        opp.insert(otk, olq);
+                    } else {
+                        opp.remove(&otk);
+                    }
+                }
+            }
+            while cr_ptr < cr_ev.len() && (cr_ev[cr_ptr] as usize) == j {
+                let cq = cr_qy[cr_ptr];
+                let ctk = cr_tk[cr_ptr];
+                if cq > 0 && ctk > 0 {
+                    let target = if cr_sd[cr_ptr] == BID { &mut bids } else { &mut asks };
+                    *target.entry(ctk).or_insert(0) += cq;
+                }
+                cr_ptr += 1;
+            }
+
+            // Accumulate exact flow & realized vol inside bar
+            if kd == KIND_ADD && lq >= 0 {
+                if sd == BID {
+                    ab += q as f64;
+                } else if sd == ASK {
+                    aa += q as f64;
+                }
+                ac += 1.0;
+            } else if kd == KIND_CANCEL && lq >= 0 {
+                let qf = q as f64;
+                if sd == BID {
+                    cb += qf;
+                    if v.limit_up_tick > 0 && tk == v.limit_up_tick {
+                        sb += qf;
+                    }
+                    if far[j] == 1 {
+                        fb += qf;
+                    }
+                } else if sd == ASK {
+                    ca += qf;
+                    if v.limit_down_tick > 0 && tk == v.limit_down_tick {
+                        sa += qf;
+                    }
+                    if far[j] == 1 {
+                        fa += qf;
+                    }
+                }
+                cc += 1.0;
+            } else if kd == KIND_FILL && tk > 0 {
+                let qf = q as f64;
+                let px = (tk as f64) / px_scale;
+                pv_sum += (tk as f64) * qf;
+                vol_sum += qf;
+                if px > hi_px {
+                    hi_px = px;
+                }
+                if px < lo_px {
+                    lo_px = px;
+                }
+                tc += 1.0;
+                let ag = agg[j];
+                if ag == BID {
+                    bv += qf;
+                    btc += 1.0;
+                    if q >= big_th {
+                        bbv += qf;
+                    }
+                } else if ag == ASK {
+                    sv += qf;
+                    stc += 1.0;
+                    if q >= big_th {
+                        bsv += qf;
+                    }
+                }
+            }
+
+            let m_cur = mid_tk[j];
+            if m_cur > 0.0 {
+                if last_m > 0.0 && (m_cur - last_m).abs() > 1e-9 {
+                    let rb = ((m_cur - last_m) / last_m) * 10_000.0;
+                    rv_acc += rb * rb;
+                }
+                last_m = m_cur;
+            }
+            ev_cursor += 1;
+        }
+
+        // Extract exact bar-close Top-5 / Top-10 depth
+        let mut top_b5 = [(0i32, 0i64); 5];
+        let mut b5q: i64 = 0;
+        let mut b10q: i64 = 0;
+        for (idx, (&p, &q)) in bids.iter().rev().take(10).enumerate() {
+            if idx < 5 {
+                top_b5[idx] = (p, q);
+                b5q += q;
+            }
+            b10q += q;
+        }
+        let mut top_a5 = [(0i32, 0i64); 5];
+        let mut a5q: i64 = 0;
+        let mut a10q: i64 = 0;
+        for (idx, (&p, &q)) in asks.iter().take(10).enumerate() {
+            if idx < 5 {
+                top_a5[idx] = (p, q);
+                a5q += q;
+            }
+            a10q += q;
+        }
+
+        let (b1p, b1q) = top_b5[0];
+        let (a1p, a1q) = top_a5[0];
+        o_b1p[b] = (b1p as f64) / px_scale;
+        o_a1p[b] = (a1p as f64) / px_scale;
+        o_b1q[b] = b1q as f64;
+        o_a1q[b] = a1q as f64;
+        o_b5q[b] = b5q as f64;
+        o_a5q[b] = a5q as f64;
+        o_b10q[b] = b10q as f64;
+        o_a10q[b] = a10q as f64;
+
+        let mid_v = if b1p > 0 && a1p > 0 && a1p > b1p {
+            let m = ((b1p + a1p) as f64) / two_px_scale;
+            o_mid[b] = m;
+            o_sp[b] = ((a1p - b1p) as f64) / px_scale;
+            let t1 = b1q + a1q;
+            o_micro[b] = if t1 > 0 {
+                (((b1p as f64) * (a1q as f64) + (a1p as f64) * (b1q as f64)) / (t1 as f64)) / px_scale
+            } else {
+                m
+            };
+            o_wmid[b] = compute_weighted_mid5(&top_b5, &top_a5, px_scale, m);
+            m
+        } else {
+            o_mid[b] = f64::NAN;
+            o_sp[b] = f64::NAN;
+            o_micro[b] = f64::NAN;
+            o_wmid[b] = f64::NAN;
+            f64::NAN
+        };
+
+        o_bvwap[b] = if vol_sum > 0.0 && pv_sum > 0.0 {
+            (pv_sum / vol_sum) / px_scale
+        } else {
+            mid_v
+        };
+        o_hi[b] = if hi_px > 0.0 { hi_px } else { mid_v };
+        o_lo[b] = if lo_px.is_finite() { lo_px } else { mid_v };
+
+        // Exact bar-to-bar Level-1 & Level-5 CKS OFI
+        let mut ofi1 = 0.0f64;
+        let (pb_p, pb_q) = prev_b5[0];
+        let (pa_p, pa_q) = prev_a5[0];
+        if pb_p > 0 && b1p > 0 {
+            if b1p > pb_p {
+                ofi1 += b1q as f64;
+            } else if b1p == pb_p {
+                ofi1 += (b1q - pb_q) as f64;
+            } else {
+                ofi1 -= pb_q as f64;
+            }
+        }
+        if pa_p > 0 && a1p > 0 {
+            if a1p < pa_p {
+                ofi1 -= a1q as f64;
+            } else if a1p == pa_p {
+                ofi1 -= (a1q - pa_q) as f64;
+            } else {
+                ofi1 += pa_q as f64;
+            }
+        }
+        o_ofi1[b] = ofi1;
+        o_ofi5[b] = compute_multi_level_ofi5(&prev_b5, &top_b5, &prev_a5, &top_a5);
+        prev_b5 = top_b5;
+        prev_a5 = top_a5;
+
+        o_i1[b] = if b1q + a1q > 0 { ((b1q - a1q) as f64) / ((b1q + a1q) as f64) } else { 0.0 };
+        o_i5[b] = if b5q + a5q > 0 { ((b5q - a5q) as f64) / ((b5q + a5q) as f64) } else { 0.0 };
+        o_i10[b] = if b10q + a10q > 0 { ((b10q - a10q) as f64) / ((b10q + a10q) as f64) } else { 0.0 };
+        o_slope[b] = ((b5q - b1q) as f64) / ((b1q as f64) + 1.0) - ((a5q - a1q) as f64) / ((a1q as f64) + 1.0);
+        o_bv[b] = bv;
+        o_sv[b] = sv;
+        o_bbv[b] = bbv;
+        o_bsv[b] = bsv;
+        o_ab[b] = ab;
+        o_aa[b] = aa;
+        o_cb[b] = cb;
+        o_ca[b] = ca;
+        o_car[b] = (cb + ca) / (ab + aa + 1.0);
+        let buy_abs = if bv > 0.0 { bv / ((a1q as f64) + 1.0) } else { 0.0 };
+        let sell_abs = if sv > 0.0 { sv / ((b1q as f64) + 1.0) } else { 0.0 };
+        o_abs[b] = buy_abs - sell_abs;
+        o_fa[b] = fa;
+        o_fb[b] = fb;
+        o_sb[b] = sb;
+        o_sa[b] = sa;
+        o_rv[b] = rv_acc.sqrt();
+        o_tc[b] = tc;
+        o_btc[b] = btc;
+        o_stc[b] = stc;
+        o_ac[b] = ac;
+        o_cc[b] = cc;
+    }
 }

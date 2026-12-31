@@ -34,7 +34,7 @@ import numpy as np
 from ..engine.clock import SECOND, get_calendar, make_cme_calendar_id
 from ..engine.rust_backend import normalize_cme_mbo_rust
 from .dual_csv import RawMergedStream
-from .schema import DataAuditReport, DataCapabilities
+from .schema import DataAuditReport, DataCapabilities, infer_target_price_scale
 
 NY_TZ = ZoneInfo("America/New_York")
 
@@ -159,9 +159,9 @@ def _infer_root_symbol(contract: str) -> str:
     return s
 
 
-def _detect_tick_size_cents(ticks: np.ndarray, root_symbol: str) -> int:
+def _detect_tick_size_ticks(ticks: np.ndarray, root_symbol: str, price_scale: int = 100) -> int:
     if root_symbol in _ROOT_TICK_CENTS:
-        return _ROOT_TICK_CENTS[root_symbol]
+        return max(1, _ROOT_TICK_CENTS[root_symbol] * max(1, price_scale // 100))
     uniq = np.unique(ticks[ticks > 0])
     if len(uniq) < 2:
         return 1
@@ -170,7 +170,7 @@ def _detect_tick_size_cents(ticks: np.ndarray, root_symbol: str) -> int:
     if len(diffs) == 0:
         return 1
     g = int(np.gcd.reduce(diffs[:256]))
-    if g in (1, 2, 5, 10, 20, 25, 50, 100):
+    if g in (1, 2, 5, 10, 20, 25, 50, 100, 156, 250, 500, 1000):
         return g
     return 1
 
@@ -183,6 +183,7 @@ def load_cme_mbo_slice(
     dataset_date: str | None = None,
     tick_size_cents: int | None = None,
     band_ticks_each_side: int = 120,
+    target_price_scale: int | None = None,
 ) -> RawMergedStream:
     """Load an exact microsecond L3 slice from a CME Globex / Databento MBO Parquet or CSV file."""
     p = Path(mbo_path).expanduser().resolve()
@@ -302,43 +303,44 @@ def load_cme_mbo_slice(
             slice_start_ns = int(dt_start_ny.timestamp() * 1_000_000_000)
             slice_end_ns = int(dt_end_ny.timestamp() * 1_000_000_000)
 
-        # 3. Detect price encoding (Databento int64 * 1e9 vs float dollars)
-        med_px_row = con.execute(
+        # 3. Causally detect price encoding (Databento int64 * 1e9 vs float dollars) & decimal precision
+        sample_px_rows = con.execute(
             f"""
-            SELECT MEDIAN(CAST("{px_col}" AS DOUBLE))
+            SELECT CAST("{px_col}" AS DOUBLE)
             FROM raw_mbo
             WHERE {sym_where}
               AND CAST("{px_col}" AS DOUBLE) > 0
               AND CAST("{px_col}" AS DOUBLE) < 9e18
               AND "{act_col}" IN ('A', 'F', 'T')
+            LIMIT 400
             """
-        ).fetchone()
-        med_px = float(med_px_row[0]) if (med_px_row and med_px_row[0] is not None) else 0.0
-        px_div_to_cents = 10_000_000.0 if med_px > 1e8 else 0.01  # (int*1e9)/1e7 = cents; dollars/0.01 = cents
-
-        # 4. Compute slice active trade range & detect native tick size + whether 'F' fills exist
-        safe_tick_expr = (
-            f'CASE WHEN CAST("{px_col}" AS DOUBLE) > 0 AND CAST("{px_col}" AS DOUBLE) < 9e18 '
-            f'THEN CAST(ROUND(CAST("{px_col}" AS DOUBLE) / {px_div_to_cents}) AS INTEGER) ELSE NULL END'
+        ).fetchall()
+        raw_samples = [float(r[0]) for r in sample_px_rows if r[0] is not None and float(r[0]) > 0]
+        med_px = float(np.median(raw_samples)) if raw_samples else 0.0
+        is_int64_1e9 = med_px > 1e8
+        unit_samples = [p / 1e9 for p in raw_samples] if is_int64_1e9 else raw_samples
+        px_scale = infer_target_price_scale(
+            unit_samples, symbol=root_sym, is_etf=False, requested=target_price_scale
         )
-        trade_stats = con.execute(
+        px_div_to_tick = (1e9 / px_scale) if is_int64_1e9 else (1.0 / px_scale)
+
+        # 4. Detect feed protocol ('F' fill messages vs 'T'-only) strictly WITHOUT future price MIN/MAX!
+        proto_row = con.execute(
             f"""
             SELECT
                 COUNT(*) FILTER (WHERE "{act_col}" = 'F') AS n_f,
-                COUNT(*) FILTER (WHERE "{act_col}" = 'T') AS n_t,
-                MIN({safe_tick_expr}) FILTER (WHERE "{act_col}" IN ('F','T')) AS min_tk,
-                MAX({safe_tick_expr}) FILTER (WHERE "{act_col}" IN ('F','T')) AS max_tk
-            FROM raw_mbo
-            WHERE {sym_where}
-              AND ({ts_ns_expr} * {ts_mul}) >= {slice_start_ns}
-              AND ({ts_ns_expr} * {ts_mul}) < {slice_end_ns}
+                COUNT(*) FILTER (WHERE "{act_col}" = 'T') AS n_t
+            FROM (
+                SELECT "{act_col}"
+                FROM raw_mbo
+                WHERE {sym_where} AND "{act_col}" IN ('F', 'T')
+                LIMIT 2000
+            )
             """
         ).fetchone()
-        n_f = int(trade_stats[0] or 0)
-        n_t = int(trade_stats[1] or 0)
-        min_trade_tk = int(trade_stats[2] or 0)
-        max_trade_tk = int(trade_stats[3] or 0)
-        emit_t_as_fill = n_f == 0 and n_t > 0
+        n_f_sample = int(proto_row[0] or 0) if proto_row else 0
+        n_t_sample = int(proto_row[1] or 0) if proto_row else 0
+        emit_t_as_fill = n_f_sample == 0 and n_t_sample > 0
 
         # Extract all relevant MBO rows from start of file up to slice_end_ns in STRICT chronological order!
         # (DuckDB parallel Parquet scans can reorder row groups without explicit ORDER BY.)
@@ -365,7 +367,7 @@ def load_cme_mbo_slice(
                 END AS side,
                 CASE
                     WHEN CAST("{px_col}" AS DOUBLE) > 0 AND CAST("{px_col}" AS DOUBLE) < 9e18
-                    THEN CAST(ROUND(CAST("{px_col}" AS DOUBLE) / {px_div_to_cents}) AS INTEGER)
+                    THEN CAST(ROUND(CAST("{px_col}" AS DOUBLE) / {px_div_to_tick}) AS INTEGER)
                     ELSE 0::INTEGER
                 END AS tick,
                 COALESCE(CAST("{sz_col}" AS BIGINT), 0::BIGINT) AS qty,
@@ -391,24 +393,19 @@ def load_cme_mbo_slice(
     if len(ev_ts_ns) == 0:
         raise ValueError(f"切片 {s_min // 60:02d}:{s_min % 60:02d}–{e_min // 60:02d}:{e_min % 60:02d} NY 内无有效 MBO 数据")
 
-    # Resolve native exchange tick size (e.g. 25 cents = $0.25 for ES/NQ, 10 cents = $0.10 for GC)
+    # Resolve native exchange tick size causally from contract root or early fills
+    early_fill_ticks = ev_tick[(ev_act == 3) | (ev_act == 4)][:512]
     inferred_tick = (
         int(tick_size_cents)
         if tick_size_cents is not None and tick_size_cents > 0
-        else _detect_tick_size_cents(ev_tick[(ev_act == 3) | (ev_act == 4)], root_sym)
+        else _detect_tick_size_ticks(early_fill_ticks, root_sym, price_scale=px_scale)
     )
-    cal_id = make_cme_calendar_id(s_min, e_min, tick_size_cents=inferred_tick)
+    cal_id = make_cme_calendar_id(s_min, e_min, tick_size_cents=inferred_tick, price_scale=px_scale)
     cal = get_calendar(cal_id)
     max_rel_us = cal.day_buffer_end_s * SECOND - 1
 
-    # Active price band (±120 native exchange ticks around slice trade range -> keeps >40 levels & >10-level far cancels)
-    if min_trade_tk > 0 and max_trade_tk >= min_trade_tk:
-        pad = max(100, int(band_ticks_each_side) * inferred_tick)
-        band_lo = max(1, min_trade_tk - pad)
-        band_hi = max_trade_tk + pad
-    else:
-        band_lo = 0
-        band_hi = 0
+    # Strictly causal dynamic rolling band radius around live BBO/last-trade (ZERO future min/max lookahead!)
+    band_radius_ticks = max(px_scale, int(band_ticks_each_side) * inferred_tick) if band_ticks_each_side > 0 else 0
 
     norm = normalize_cme_mbo_rust(
         ev_ts_ns,
@@ -420,8 +417,7 @@ def load_cme_mbo_slice(
         slice_start_ns=slice_start_ns,
         slice_end_ns=slice_end_ns,
         max_rel_us=max_rel_us,
-        band_lo_tick=band_lo,
-        band_hi_tick=band_hi,
+        band_radius_ticks=band_radius_ticks,
         emit_t_as_fill=emit_t_as_fill,
     )
 
@@ -447,8 +443,8 @@ def load_cme_mbo_slice(
         detected_price_scale=1,
         warnings=[
             f"真实 CME Globex L3 MBO 逐笔委托流 ({disp_sym} · {dt_label} {s_lbl})："
-            f"开盘前完整回放至切片起点还原 {norm['n_seed']:,} 笔存量委托（保留真实 FIFO 队序），"
-            f"原生最小跳动 ${inferred_tick / 100:.2f}（热力图 1:1 对齐交易所跳动无黑缝），含完整 OrderID 与被动成交明细。"
+            f"开盘前严格因果回放至切片起点还原 {norm['n_seed']:,} 笔存量委托（保留真实 FIFO 队序，无未来价格带泄露），"
+            f"原生最小跳动 ${inferred_tick / px_scale:.{cal.price_decimals}f}（热力图 1:1 对齐交易所跳动无黑缝），含完整 OrderID 与被动成交明细。"
         ],
     )
     caps = DataCapabilities(

@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 from collections import deque
 import math
+import sys
 import time
 from typing import Any
 
@@ -285,13 +286,14 @@ ALPHA_TEMPLATES: dict[str, dict[str, Any]] = {
         "threshold": 3.5,
         "signalMode": "upper",
         "direction": -1,
-        "description": "捕捉卖一可见挂单很薄，但过去 15 桶主动买单持续大额撞击且价格滞涨的冰山压盘区（逆向看跌信号）。",
-        "code": """# 隐藏流动性吸收比: 15桶主动买量 / 峰值卖一可见挂单 (要求价格未上涨)
+        "description": "无量纲跨市场冰山压盘指标：捕捉卖一可见挂单薄、15 桶主动买单相对均量持续撞击且价格滞涨（<=2bp）的吸收区。",
+        "code": """# 隐藏流动性吸收比 (跨市场无量纲): 15桶主动买量 / (峰值卖一挂单 + 动态基线)
 cum_buy = ops.rolling_sum(cols.buy_vol, 15)
 max_ask1 = ops.rolling_max(cols.ask1_qty, 15)
-d_mid = ops.diff(cols.mid, 15)
-ratio = cum_buy / (max_ask1 + 50.0)
-alpha = ops.where((d_mid <= 0.01) & (cum_buy > 300), ratio, 0.0)
+avg_vol_60 = ops.rolling_mean(cols.total_vol, 60)
+d_mid_bps = ops.diff(cols.mid, 15) / (cols.mid + 1e-9) * 10000.0
+ratio = cum_buy / (max_ask1 + avg_vol_60 * 0.25 + 1e-6)
+alpha = ops.where((d_mid_bps <= 2.0) & (cum_buy > avg_vol_60 * 0.5), ratio, 0.0)
 """,
     },
     "ofi_slope": {
@@ -317,11 +319,12 @@ alpha = ops.zscore(ofi_smooth, 120) * 0.7 + ops.zscore(imb_slope, 120) * 0.3
         "threshold": 8.0,
         "signalMode": "upper",
         "direction": -1,
-        "description": "检测 5 桶内买盘大额撤单量远超过去 30 桶市场平均成交量，捕捉虚假买单墙瞬间蒸发后的击穿风险。",
-        "code": """# 买盘撤单脉冲 / 过去 30 桶平均总成交量
+        "description": "检测 5 桶内买盘大额撤单量远超过去 30 桶市场平均成交量与盘口基线，捕捉虚假买单墙瞬间蒸发后的击穿风险。",
+        "code": """# 买盘撤单脉冲 / (过去 30 桶平均成交量 + 动态一档基线)
 can_bid_5 = ops.rolling_sum(cols.cancel_bid_vol, 5)
 avg_vol_30 = ops.rolling_mean(cols.total_vol, 30)
-alpha = can_bid_5 / (avg_vol_30 + 120.0)
+base_depth = ops.rolling_mean(cols.bid1_qty + cols.ask1_qty, 60)
+alpha = can_bid_5 / (avg_vol_30 + base_depth * 0.1 + 1e-6)
 """,
     },
     "far_pull": {
@@ -329,15 +332,16 @@ alpha = can_bid_5 / (avg_vol_30 + 120.0)
         "name": "远端流动性同步撤离预警 (>10档)",
         "grid": "1s",
         "render": "subchart",
-        "threshold": 3.0,
+        "threshold": 2.0,
         "signalMode": "upper",
         "direction": -1,
-        "description": "监控 >卖10 与 <买10 经过去报价平移过滤后的双侧同步净撤单脉冲，提前预警做市商撤离引发的流动性真空。",
-        "code": """# 取双侧远端净撤单的几何平均（要求买卖两侧同步撤离才放大）
+        "description": "监控 >卖10 与 <买10 经过去报价平移过滤后的双侧同步净撤单脉冲，相对十档深度自适应归一化。",
+        "code": """# 取双侧远端净撤单的几何平均，按十档存量基线归一化（跨 A股/美股/期货/加密通用）
 ask_pull = ops.rolling_sum(cols.far_cancel_ask, 10)
 bid_pull = ops.rolling_sum(cols.far_cancel_bid, 10)
 sync_pull = np.sqrt(ask_pull * bid_pull)
-alpha = ops.log1p(sync_pull / 500.0)
+base_10 = ops.rolling_mean(cols.bid10_qty + cols.ask10_qty, 60)
+alpha = ops.log1p(sync_pull / (base_10 * 0.1 + 1e-6))
 """,
     },
     "seal_pull": {
@@ -352,7 +356,8 @@ alpha = ops.log1p(sync_pull / 500.0)
         "code": """# 涨停封单撤单加速度 (正值预警炸板) - 跌停封单撤单加速度 (负值预警翘板)
 bid_seal_rate = ops.rolling_sum(cols.seal_cancel_bid, 6)
 ask_seal_rate = ops.rolling_sum(cols.seal_cancel_ask, 6)
-alpha = ops.diff(ops.log1p(bid_seal_rate / 100.0), 3) - ops.diff(ops.log1p(ask_seal_rate / 100.0), 3)
+ref_qty = ops.rolling_mean(cols.bid1_qty + cols.ask1_qty, 60) * 0.05 + 1e-6
+alpha = ops.diff(ops.log1p(bid_seal_rate / ref_qty), 3) - ops.diff(ops.log1p(ask_seal_rate / ref_qty), 3)
 """,
     },
 }
@@ -393,7 +398,11 @@ _FORBIDDEN_AST_NODES = (
     ast.AsyncWith,
     ast.Try,
     ast.Raise,
+    ast.While,
 )
+
+_MAX_SANDBOX_STEPS = 250_000
+_MAX_SANDBOX_SECONDS = 5.0
 
 _FORBIDDEN_NAMES = {
     "__builtins__", "__import__", "__loader__", "__spec__", "__name__", "__file__",
@@ -430,7 +439,26 @@ def _execute_code(
         "np": _SafeNumpyProxy(),
     }
     compiled = compile(tree, "<alpha_formula>", "exec")
-    exec(compiled, global_env, local_env)
+    steps = 0
+    deadline = time.perf_counter() + _MAX_SANDBOX_SECONDS
+
+    def _trace_guard(frame: Any, event: str, arg: Any) -> Any:
+        nonlocal steps
+        if frame.f_code.co_filename == "<alpha_formula>":
+            steps += 1
+            if steps > _MAX_SANDBOX_STEPS or (steps & 255 == 0 and time.perf_counter() > deadline):
+                raise TimeoutError("公式执行超出安全步数/超时上限，请使用向量化 ops/np 算子避免大循环")
+            return _trace_guard
+        return None
+
+    prev_trace = sys.gettrace()
+    try:
+        sys.settrace(_trace_guard)
+        exec(compiled, global_env, local_env)
+    except TimeoutError as exc:
+        raise ValueError(str(exc)) from exc
+    finally:
+        sys.settrace(prev_trace)
 
     raw_val = local_env.get("alpha", local_env.get("out", local_env.get("result")))
     if raw_val is None:
@@ -713,7 +741,7 @@ def export_factor_module(
     """Export a validated sandbox Alpha formula as a self-contained Python/Polars backtest module."""
     indented = "\n".join(f"    {line}" for line in code.strip().splitlines())
     if fmt == "polars":
-        return f'''"""Auto-exported from TickAtlas v0.8 Alpha Lab (Self-Contained Polars Module)
+        return f'''"""Auto-exported from TickAtlas v0.9 Alpha Lab (Self-Contained Polars Module)
 Factor: {name}
 Grid:   {grid} | Threshold: {threshold} | SignalMode: {signal_mode} | Direction: {direction}
 """
@@ -745,7 +773,7 @@ def compute_alpha_polars(df: pl.DataFrame, segment_col: str | None = None) -> pl
         pl.Series("signal", sig),
     ])
 '''
-    return f'''"""Auto-exported from TickAtlas v0.8 Alpha Lab (Self-Contained NumPy Module)
+    return f'''"""Auto-exported from TickAtlas v0.9 Alpha Lab (Self-Contained NumPy Module)
 Factor: {name}
 Grid:   {grid} | Threshold: {threshold} | SignalMode: {signal_mode} | Direction: {direction}
 """
