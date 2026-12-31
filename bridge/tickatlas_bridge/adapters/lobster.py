@@ -287,9 +287,9 @@ def load_lobster_csv(
     ob_ticks = np.array([x[1] for x in ob_items], dtype=np.int32)
     ob_qtys = np.array([x[2] for x in ob_items], dtype=np.int64)
 
-    # Detect LOBSTER truncation depth from filename (_message_10.csv -> keep 14 levels; _50 -> 54)
+    # Detect LOBSTER truncation depth from filename (_message_10.csv -> keep 30 levels to reduce FIFO queue eviction)
     m_lvl = re.search(r"_message_(\d+)\.csv$", msg_p.name, re.IGNORECASE)
-    max_keep = (int(m_lvl.group(1)) + 4) if m_lvl else 14
+    max_keep = max(30, int(m_lvl.group(1)) + 20) if m_lvl else 30
 
     norm = normalize_lobster_rust(
         ob_sides,
@@ -329,7 +329,7 @@ def load_lobster_csv(
         continuous_events=n_msg,
         detected_price_scale=10000,
         warnings=[
-            f"真实 NASDAQ TotalView-ITCH (LOBSTER {dt_str})：注入 {n_seed:,} 笔盘前挂单，严格维护无交叉盘口（边界清理 {n_pruned:,} 笔），保留 {n_hidden:,} 笔隐藏冰山成交 (Type 5)"
+            f"真实 NASDAQ TotalView-ITCH (LOBSTER {dt_str})：注入 {n_seed:,} 笔盘前挂单，严格维护无交叉盘口（边界清理 {n_pruned:,} 笔），保留 {n_hidden:,} 笔隐藏冰山成交 (Type 5 · 已按可见 BBO Quote Rule 因果推断主动方向)"
         ],
     )
     caps = DataCapabilities(

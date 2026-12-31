@@ -50,6 +50,21 @@ def infer_a_share_limit_pct(symbol: str) -> float:
     return 0.10
 
 
+def infer_a_share_cage_mode(symbol: str, exchange: str) -> tuple[int, int]:
+    """Return (price_cage_bps, cage_mode):
+    - SZSE ChiNext (300/301): (200, 1) -> ±2% holding buffer (暂存队列)
+    - SSE STAR (688/689):     (200, 2) -> ±2% exchange immediate rejection (废单)
+    - Others:                 (0, 0)
+    """
+    s = symbol.strip().upper().split(".")[0]
+    ex = exchange.strip().upper()
+    if s.startswith(("300", "301")):
+        return 200, 1
+    if s.startswith(("688", "689")) or (ex == "SSE" and s.startswith("68")):
+        return 200, 2
+    return 0, 0
+
+
 @dataclass
 class Pyramid1s:
     """Compact CSR-indexed per-second mergeable (side, tick) statistics."""
@@ -187,21 +202,31 @@ class Primitives100ms:
     mid: np.ndarray
     micro_price: np.ndarray
     spread: np.ndarray
+    vwap: np.ndarray
+    twap: np.ndarray
     bid1_px: np.ndarray
     ask1_px: np.ndarray
     bid1_qty: np.ndarray
     ask1_qty: np.ndarray
     bid5_qty: np.ndarray
     ask5_qty: np.ndarray
+    bid10_qty: np.ndarray
+    ask10_qty: np.ndarray
     buy_vol: np.ndarray
     sell_vol: np.ndarray
     total_vol: np.ndarray
     cvd: np.ndarray
+    add_bid_vol: np.ndarray
+    add_ask_vol: np.ndarray
     cancel_bid_vol: np.ndarray
     cancel_ask_vol: np.ndarray
     cancel_vol: np.ndarray
     ofi_1: np.ndarray
+    ofi_5: np.ndarray
+    depth_imb_1: np.ndarray
     depth_imb_5: np.ndarray
+    depth_imb_10: np.ndarray
+    absorb_ratio: np.ndarray
     far_cancel_ask: np.ndarray
     far_cancel_bid: np.ndarray
     seal_cancel_bid: np.ndarray
@@ -214,12 +239,12 @@ class Primitives100ms:
     @classmethod
     def from_prefixed(cls, store: Any, prefix: str) -> Primitives100ms:
         fields = [
-            "ts_us", "is_continuous", "mid", "micro_price", "spread",
-            "bid1_px", "ask1_px", "bid1_qty", "ask1_qty", "bid5_qty", "ask5_qty",
+            "ts_us", "is_continuous", "mid", "micro_price", "spread", "vwap", "twap",
+            "bid1_px", "ask1_px", "bid1_qty", "ask1_qty", "bid5_qty", "ask5_qty", "bid10_qty", "ask10_qty",
             "buy_vol", "sell_vol", "total_vol", "cvd",
-            "cancel_bid_vol", "cancel_ask_vol", "cancel_vol",
-            "ofi_1", "depth_imb_5", "far_cancel_ask", "far_cancel_bid",
-            "seal_cancel_bid", "seal_cancel_ask", "event_end_idx",
+            "add_bid_vol", "add_ask_vol", "cancel_bid_vol", "cancel_ask_vol", "cancel_vol",
+            "ofi_1", "ofi_5", "depth_imb_1", "depth_imb_5", "depth_imb_10", "absorb_ratio",
+            "far_cancel_ask", "far_cancel_bid", "seal_cancel_bid", "seal_cancel_ask", "event_end_idx",
         ]
         kw = {f: store[f"{prefix}{f}"] for f in fields}
         return cls(n_bars=len(kw["ts_us"]), **kw)
@@ -285,6 +310,9 @@ class MarketTape:
     calendar: str = "CN_ASHARE"
     duck: duckdb.DuckDBPyConnection | None = field(default=None, repr=False)
     l3_csr: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = field(
+        default=None, repr=False
+    )
+    cage_releases: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = field(
         default=None, repr=False
     )
 
@@ -411,16 +439,24 @@ class MarketTape:
         e_sell = self.sell_id
         e_oid = self.order_id
 
-        for j in range(k * L3_STRIDE, idx + 1):
+        start_j = k * L3_STRIDE
+        cr = self.cage_releases
+        cr_ptr = 0
+        cr_len = 0
+        if cr is not None and len(cr[0]) > 0:
+            cr_ev, cr_oid, cr_sd, cr_tk, cr_qy, cr_sq = cr
+            cr_len = len(cr_ev)
+            cr_ptr = int(np.searchsorted(cr_ev, start_j, side="left"))
+
+        for j in range(start_j, idx + 1):
             kd = int(kinds[j])
             tk = int(e_ticks[j])
             q = int(e_qtys[j])
             if kd == KIND_ADD:
-                if tk <= 0:
-                    continue
-                oid = int(e_oid[j])
-                if oid > 0:
-                    active[oid] = [int(e_sides[j]), tk, q, j]
+                if tk > 0:
+                    oid = int(e_oid[j])
+                    if oid > 0:
+                        active[oid] = [int(e_sides[j]), tk, q, j]
             elif kd == KIND_CANCEL:
                 oid = int(e_oid[j])
                 ent = active.get(oid)
@@ -436,6 +472,12 @@ class MarketTape:
                             ent[2] -= q
                             if ent[2] <= 0:
                                 del active[oid_k]
+            while cr_ptr < cr_len and int(cr_ev[cr_ptr]) == j:
+                c_q = int(cr_qy[cr_ptr])
+                c_tk = int(cr_tk[cr_ptr])
+                if c_q > 0 and c_tk > 0:
+                    active[int(cr_oid[cr_ptr])] = [int(cr_sd[cr_ptr]), c_tk, c_q, int(cr_sq[cr_ptr])]
+                cr_ptr += 1
         return active
 
     def book_l3_at(
@@ -862,18 +904,21 @@ def build_market_tape(
 
     if cal.has_price_limits:
         limit_pct = infer_a_share_limit_pct(stream.symbol)
+        limit_pct_bps = int(round(limit_pct * 10_000))
         if prev_close_yuan and prev_close_yuan > 0:
             lu_tk = int(round(prev_close_yuan * (1.0 + limit_pct) * 100))
             ld_tk = int(round(prev_close_yuan * (1.0 - limit_pct) * 100))
         else:
             lu_tk = 0
             ld_tk = 0
+        price_cage_bps, cage_mode = infer_a_share_cage_mode(stream.symbol, stream.exchange)
     else:
         limit_pct = 0.0
+        limit_pct_bps = 0
         lu_tk = -1
         ld_tk = -1
-
-    price_cage_bps = 200 if (cal.has_price_limits and limit_pct >= 0.19) else 0
+        price_cage_bps = 0
+        cage_mode = 0
 
     out = replay_batch_rust(
         stream.ts_us,
@@ -888,7 +933,9 @@ def build_market_tape(
         big_qty=eff_big_qty,
         limit_up_tick=lu_tk,
         limit_down_tick=ld_tk,
+        limit_pct_bps=limit_pct_bps,
         price_cage_bps=price_cage_bps,
+        cage_mode=cage_mode,
         calendar=cal.id,
     )
 
@@ -1042,6 +1089,14 @@ def build_market_tape(
         calendar=cal.id,
         duck=duck_con,
         l3_csr=(dyn["l3_offsets"], dyn["l3_oids"], dyn["l3_sides"], dyn["l3_ticks"], dyn["l3_qtys"], dyn["l3_seqs"]),
+        cage_releases=(
+            dyn["cage_rel_ev_idx"],
+            dyn["cage_rel_oid"],
+            dyn["cage_rel_side"],
+            dyn["cage_rel_tick"],
+            dyn["cage_rel_qty"],
+            dyn["cage_rel_enter_seq"],
+        ),
     )
 
 

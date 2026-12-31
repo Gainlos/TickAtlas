@@ -245,7 +245,8 @@ def load_cme_mbo_slice(
                 if cand:
                     target_sym = str(cand[0])
 
-        sym_where = f"\"{sym_col}\" = '{target_sym}'" if (sym_col and target_sym) else "1=1"
+        esc_sym = target_sym.replace("'", "''") if target_sym else ""
+        sym_where = f"\"{sym_col}\" = '{esc_sym}'" if (sym_col and target_sym) else "1=1"
         root_sym = _infer_root_symbol(target_sym or (symbol or p.stem.split("-")[0]))
 
         # 2. Detect timestamp unit (ns vs us vs timestamp type) and primary NY trading date

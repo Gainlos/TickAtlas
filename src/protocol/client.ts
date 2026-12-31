@@ -253,6 +253,8 @@ export class BridgeClient {
       focusHorizon: number
       latencyMs: number
       feeBps?: number
+      makerFeeBps?: number
+      takerFeeBps?: number
       stampDutyBps?: number
       maxWaitMs?: number
       cancelLatencyMs?: number
@@ -278,10 +280,13 @@ export class BridgeClient {
       focusHorizon: number
       latencyMs: number
       feeBps?: number
+      makerFeeBps?: number
+      takerFeeBps?: number
       stampDutyBps?: number
       maxWaitMs?: number
       cancelLatencyMs?: number
       chaseOnTimeout?: boolean
+      simQty?: number
     },
   ): Promise<Sensitivity2DPayload> {
     return reqJson(`/api/sessions/${sid}/alpha/sensitivity`, {
@@ -369,6 +374,8 @@ export class BridgeClient {
     if (direction !== undefined) q.set('direction', String(direction))
     if (exec) {
       q.set('fee_bps', String(exec.feeBps))
+      if (exec.makerFeeBps !== undefined) q.set('maker_fee_bps', String(exec.makerFeeBps))
+      if (exec.takerFeeBps !== undefined) q.set('taker_fee_bps', String(exec.takerFeeBps))
       q.set('stamp_duty_bps', String(exec.stampDutyBps))
       q.set('max_wait_ms', String(exec.maxWaitMs))
       q.set('cancel_latency_ms', String(exec.cancelLatencyMs))

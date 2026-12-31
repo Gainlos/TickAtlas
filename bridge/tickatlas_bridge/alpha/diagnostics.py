@@ -1,10 +1,10 @@
-"""QR Alpha factor diagnostic suite (v0.4):
-- Multi-grid support (1s, 100ms, 500ms, event_bar, volume_bar)
-- Multi-horizon MidPrice & Taker spread-adjusted Executable returns
-- Real L3 FIFO Queue Maker Fill Simulation (Taker vs Maker + Adverse Selection)
-- Sub-second exact execution latency decay (+0ms -> +3s)
-- Factor A/B Comparison (correlation + orthogonalized residual IC)
-- Deduplicated Hit / Miss / Extreme episode navigator
+"""QR Alpha factor diagnostic suite (v0.8):
+- Multi-grid support (1s, 100ms, 500ms, event_bar, volume_bar) with zero silent striding
+- Lunch-break boundary isolation (never mixes 90-min lunch jump returns into forward horizons)
+- Non-overlapping event-triggered signal metrics + Newey-West HAC autocorrelation-adjusted t-stat
+- Real L3 FIFO Queue Maker v2 Simulation (separate Maker/Taker fees, partial fills, sweep exit)
+- Causal Expanding-Window OLS Factor A/B Orthogonalization on highest common grid
+- Multi-window proportional scaling & after-fee 5×5 Parameter Sensitivity Heatmap
 """
 
 from __future__ import annotations
@@ -26,18 +26,25 @@ LATENCY_GRID_MS = (0, 20, 100, 500, 1000, 3000)
 
 
 def _rankdata(x: np.ndarray) -> np.ndarray:
+    """Fast O(N log N) vectorized average-tie rank (runs 150k points in ~8ms without striding)."""
     n = len(x)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
     order = np.argsort(x, kind="mergesort")
-    ranks = np.empty(n, dtype=np.float64)
     sorted_x = x[order]
-    i = 0
-    while i < n:
-        j = i + 1
-        while j < n and sorted_x[j] == sorted_x[i]:
-            j += 1
-        avg_r = 0.5 * (i + j - 1) + 1.0
-        ranks[order[i:j]] = avg_r
-        i = j
+    # Identify run boundaries of tied values
+    is_new = np.empty(n, dtype=bool)
+    is_new[0] = True
+    is_new[1:] = sorted_x[1:] != sorted_x[:-1]
+    starts = np.nonzero(is_new)[0]
+    ends = np.empty_like(starts)
+    ends[:-1] = starts[1:]
+    ends[-1] = n
+    # Average 1-based rank for each run: 0.5 * (start + end - 1) + 1.0
+    run_avg = 0.5 * (starts + ends - 1) + 1.0
+    run_ids = np.cumsum(is_new) - 1
+    ranks = np.empty(n, dtype=np.float64)
+    ranks[order] = run_avg[run_ids]
     return ranks
 
 
@@ -58,13 +65,37 @@ def _spearman(a: np.ndarray, b: np.ndarray) -> float:
     return _pearson(_rankdata(a), _rankdata(b))
 
 
+def _newey_west_tstat(series: np.ndarray, max_lag: int) -> tuple[float, float]:
+    """Newey-West HAC t-statistic (Bartlett kernel) and effective sample size for overlapping series."""
+    n = len(series)
+    if n < 5:
+        return 0.0, float(n)
+    mu = float(np.mean(series))
+    e = series - mu
+    gamma0 = float(np.dot(e, e)) / n
+    if gamma0 <= 1e-15:
+        return 0.0, float(n)
+    lag_lim = min(max(1, int(max_lag)), max(1, n // 4))
+    lrv = gamma0
+    for k in range(1, lag_lim + 1):
+        w = 1.0 - (k / (lag_lim + 1.0))
+        gk = float(np.dot(e[k:], e[:-k])) / n
+        lrv += 2.0 * w * gk
+    lrv = max(gamma0 * 0.25, lrv)
+    se = math.sqrt(lrv / n)
+    t_stat = mu / se if se > 1e-12 else 0.0
+    ess = max(1.0, n * (gamma0 / lrv))
+    return t_stat, ess
+
+
 def _lookup_quotes_at(tape: MarketTape, target_us: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     idxs = np.searchsorted(tape.ts_us, target_us, side="right") - 1
     valid = (idxs >= 0) & (idxs < tape.n)
     safe_idx = np.clip(idxs, 0, max(0, tape.n - 1))
     b1 = np.where(valid, tape.best_bid_tick[safe_idx] / 100.0, np.nan)
     a1 = np.where(valid, tape.best_ask_tick[safe_idx] / 100.0, np.nan)
-    mid = np.where(valid & (b1 > 0) & (a1 > 0), (b1 + a1) * 0.5, np.nan)
+    valid_book = valid & (b1 > 0) & (a1 > 0) & (a1 > b1)
+    mid = np.where(valid_book, (b1 + a1) * 0.5, np.nan)
     return b1, a1, mid
 
 
@@ -77,12 +108,22 @@ def _compute_horizon_metrics(
     horizon_s: int,
     latency_ms: int,
     direction: int,
+    bar_sec_approx: float = 1.0,
 ) -> dict[str, Any]:
+    cal = get_calendar(tape.calendar)
+    lunch_u = cal.lunch_fold_s * SECOND
+
     entry_us = bar_ts + int(latency_ms) * 1000
     exit_us = entry_us + int(horizon_s) * SECOND
 
     last_cont_ts = int(bar_ts[cont_mask][-1]) if np.any(cont_mask) else 0
-    valid_window = cont_mask & (exit_us <= last_cont_ts)
+    # Strictly isolate morning vs afternoon continuous segments across A-share lunch break!
+    if lunch_u > 0:
+        crosses_lunch = (bar_ts <= lunch_u) & (exit_us >= lunch_u)
+    else:
+        crosses_lunch = np.zeros(len(bar_ts), dtype=bool)
+
+    valid_window = cont_mask & (exit_us <= last_cont_ts) & (~crosses_lunch)
     b1_in, a1_in, mid_in = _lookup_quotes_at(tape, entry_us)
     b1_out, a1_out, mid_out = _lookup_quotes_at(tape, exit_us)
 
@@ -102,11 +143,17 @@ def _compute_horizon_metrics(
             "horizonSec": horizon_s,
             "latencyMs": latency_ms,
             "samples": 0,
+            "effectiveSamples": 0,
             "ic": 0.0,
             "rankIc": 0.0,
+            "icTStat": 0.0,
             "signalCount": 0,
+            "nonOverlapSignals": 0,
             "meanMidBps": 0.0,
             "meanExecBps": 0.0,
+            "nonOverlapMidBps": 0.0,
+            "nonOverlapExecBps": 0.0,
+            "execTStat": 0.0,
             "hitRate": 0.0,
             "execHitRate": 0.0,
             "avgSpreadBps": 0.0,
@@ -119,36 +166,68 @@ def _compute_horizon_metrics(
     exec_short_bps = ((b1_in - a1_out) / mid_in) * 10_000.0
     spread_bps = ((a1_in - b1_in) / mid_in) * 10_000.0
 
-    # For very large sub-second grids (153k bars), stride rank correlation slightly if > 35k points for instant UI
+    # Exact full-sample Pearson & Spearman IC (no silent striding!)
     ok_idx = np.nonzero(ok)[0]
-    corr_idx = ok_idx[:: max(1, len(ok_idx) // 25_000)]
-    ic = _pearson(values[corr_idx] * dir_mult, mid_ret_bps[corr_idx])
-    rank_ic = _spearman(values[corr_idx] * dir_mult, mid_ret_bps[corr_idx])
+    v_ok = values[ok_idx] * dir_mult
+    r_ok = mid_ret_bps[ok_idx]
+    ic = _pearson(v_ok, r_ok)
+    rank_ic = _spearman(v_ok, r_ok)
+
+    # Newey-West HAC t-stat on rank-product IC contributions (accounts for overlapping horizon autocorrelation)
+    overlap_lags = max(1, int(math.ceil(horizon_s / max(0.05, bar_sec_approx))))
+    rv = _rankdata(v_ok)
+    rr = _rankdata(r_ok)
+    rv_z = (rv - np.mean(rv)) / (float(np.std(rv)) + 1e-12)
+    rr_z = (rr - np.mean(rr)) / (float(np.std(rr)) + 1e-12)
+    ic_tstat, eff_n = _newey_west_tstat(rv_z * rr_z, max_lag=overlap_lags)
 
     sig_ok = ok & (signals != 0)
-    sig_cnt = int(np.count_nonzero(sig_ok))
+    sig_idxs = np.nonzero(sig_ok)[0]
+    sig_cnt = int(len(sig_idxs))
     if sig_cnt > 0:
-        s_dir = signals[sig_ok].astype(np.float64)
-        s_mid = mid_ret_bps[sig_ok] * s_dir
-        s_exec = np.where(s_dir > 0, exec_long_bps[sig_ok], exec_short_bps[sig_ok])
+        s_dir = signals[sig_idxs].astype(np.float64)
+        s_mid = mid_ret_bps[sig_idxs] * s_dir
+        s_exec = np.where(s_dir > 0, exec_long_bps[sig_idxs], exec_short_bps[sig_idxs])
         mean_mid = float(np.mean(s_mid))
         mean_exec = float(np.mean(s_exec))
         hit_rate = float(np.mean(s_mid > 0))
         exec_hit_rate = float(np.mean(s_exec > 0))
-        avg_sp = float(np.mean(spread_bps[sig_ok]))
+        avg_sp = float(np.mean(spread_bps[sig_idxs]))
+        exec_tstat, _ = _newey_west_tstat(s_exec, max_lag=min(overlap_lags, max(1, sig_cnt // 4)))
+
+        # Non-overlapping event-triggered signals (cooldown = horizon_s)
+        cooldown_us = int(horizon_s) * SECOND
+        no_idxs: list[int] = []
+        last_t = -10**18
+        for k_i, idx in enumerate(sig_idxs):
+            t_cur = int(bar_ts[idx])
+            if t_cur - last_t >= cooldown_us:
+                no_idxs.append(k_i)
+                last_t = t_cur
+        no_cnt = len(no_idxs)
+        no_mid = float(np.mean(s_mid[no_idxs])) if no_cnt > 0 else 0.0
+        no_exec = float(np.mean(s_exec[no_idxs])) if no_cnt > 0 else 0.0
     else:
         mean_mid = mean_exec = hit_rate = exec_hit_rate = 0.0
+        no_cnt = 0
+        no_mid = no_exec = exec_tstat = 0.0
         avg_sp = float(np.mean(spread_bps[ok]))
 
     return {
         "horizonSec": horizon_s,
         "latencyMs": latency_ms,
         "samples": int(len(ok_idx)),
+        "effectiveSamples": int(round(eff_n)),
         "ic": round(ic, 4),
         "rankIc": round(rank_ic, 4),
+        "icTStat": round(ic_tstat, 2),
         "signalCount": sig_cnt,
+        "nonOverlapSignals": no_cnt,
         "meanMidBps": round(mean_mid, 2),
         "meanExecBps": round(mean_exec, 2),
+        "nonOverlapMidBps": round(no_mid, 2),
+        "nonOverlapExecBps": round(no_exec, 2),
+        "execTStat": round(exec_tstat, 2),
         "hitRate": round(hit_rate * 100.0, 1),
         "execHitRate": round(exec_hit_rate * 100.0, 1),
         "avgSpreadBps": round(avg_sp, 2),
@@ -222,7 +301,7 @@ def _compute_regime_breakdown(
     focus_raw: dict[str, Any] | None,
     direction: int,
 ) -> list[dict[str, Any]]:
-    """Decompose Alpha IC and returns across A-share intraday sessions & volatility regimes (v0.7)."""
+    """Decompose Alpha IC and returns across intraday sessions & return-volatility regimes."""
     if focus_raw is None:
         return []
     ok = focus_raw["ok"]
@@ -259,7 +338,6 @@ def _compute_regime_breakdown(
             "hitRate": round(hit, 1),
         }
 
-    # 4 canonical intraday time sessions adapted to market calendar
     cal = get_calendar(tape.calendar)
     if cal.is_cme:
         q_s = max(60, cal.trading_end_s // 4)
@@ -298,14 +376,20 @@ def _compute_regime_breakdown(
         for k, lbl, a, b in time_regimes
     ]
 
-    # 2 volatility regimes using rolling 30s 1s-mid absolute change mapped onto bar_ts
+    # Return volatility (bps) over trailing closed 30s window mapped causally onto bar_ts
     p1 = tape.primitives
     mid_1s = p1.mid
-    d_mid = np.abs(np.diff(mid_1s, prepend=mid_1s[0]))
-    cs = np.concatenate(([0.0], np.cumsum(d_mid)))
+    prev_mid = np.roll(mid_1s, 1)
+    prev_mid[0] = mid_1s[0]
+    safe_prev = np.where(prev_mid > 0, prev_mid, 1.0)
+    ret_abs_bps = np.where((mid_1s > 0) & (prev_mid > 0), np.abs((mid_1s - prev_mid) / safe_prev) * 10_000.0, 0.0)
+    if cal.lunch_fold_s > 0 and cal.lunch_fold_s < len(ret_abs_bps):
+        ret_abs_bps[cal.lunch_fold_s] = 0.0
+    cs = np.concatenate(([0.0], np.cumsum(ret_abs_bps)))
     idx_1s = np.arange(len(mid_1s))
     vol_30s = cs[idx_1s + 1] - cs[np.maximum(0, idx_1s + 1 - 30)]
-    sec_of_bar = np.clip((bar_ts - 1) // SECOND, 0, len(vol_30s) - 1)
+    # Strictly closed 1s bar index (p1.ts_us[k] <= bar_ts)
+    sec_of_bar = np.clip((bar_ts // SECOND) - 1, 0, len(vol_30s) - 1)
     bar_vol = vol_30s[sec_of_bar]
     if np.count_nonzero(ok) >= 30:
         q70 = float(np.quantile(bar_vol[ok], 0.70))
@@ -330,21 +414,27 @@ def diagnose_factor(
     run_maker_sim: bool = True,
     fee_bps: float = 1.5,
     stamp_duty_bps: float = 5.0,
+    maker_fee_bps: float | None = None,
+    taker_fee_bps: float | None = None,
     max_wait_ms: int = 10_000,
     cancel_latency_ms: int = 20,
     chase_on_timeout: bool = False,
-    sim_qty: int = 100,
+    sim_qty: int | None = None,
 ) -> dict[str, Any]:
-    """Run complete QR diagnostics including Taker Exec, Rust L3 Maker v2, A-share fees & Regime Attribution."""
+    """Run complete QR diagnostics including HAC t-stat, Non-Overlap Exec, Rust L3 Maker v2 & Regimes."""
     bar_ts = tape.primitives.ts_us if ts_us is None else ts_us
     cont_mask = tape.primitives.is_continuous if is_continuous is None else is_continuous
-    rt_cost = round(2.0 * max(0.0, fee_bps) + max(0.0, stamp_duty_bps), 2)
+    eff_maker_fee = float(fee_bps if maker_fee_bps is None else maker_fee_bps)
+    eff_taker_fee = float(fee_bps if taker_fee_bps is None else taker_fee_bps)
+    taker_rt_cost = round(2.0 * max(0.0, eff_taker_fee) + max(0.0, stamp_duty_bps), 2)
 
     horizon_rows: list[dict[str, Any]] = []
     focus_raw: dict[str, Any] | None = None
     focus_summary: dict[str, Any] | None = None
     for h in horizons:
-        res = _compute_horizon_metrics(tape, bar_ts, cont_mask, values, signals, h, latency_ms, direction)
+        res = _compute_horizon_metrics(
+            tape, bar_ts, cont_mask, values, signals, h, latency_ms, direction, bar_sec_approx=bar_sec_approx
+        )
         raw = res.pop("_raw")
         horizon_rows.append(res)
         if h == focus_horizon:
@@ -352,17 +442,22 @@ def diagnose_factor(
             focus_summary = res
 
     if focus_raw is None:
-        res = _compute_horizon_metrics(tape, bar_ts, cont_mask, values, signals, focus_horizon, latency_ms, direction)
+        res = _compute_horizon_metrics(
+            tape, bar_ts, cont_mask, values, signals, focus_horizon, latency_ms, direction, bar_sec_approx=bar_sec_approx
+        )
         focus_raw = res.pop("_raw")
         focus_summary = res
 
     if focus_summary is not None:
-        focus_summary["takerAfterFeeBps"] = round(focus_summary["meanExecBps"] - rt_cost, 2)
-        focus_summary["roundTripCostBps"] = rt_cost
+        focus_summary["takerAfterFeeBps"] = round(focus_summary["meanExecBps"] - taker_rt_cost, 2)
+        focus_summary["nonOverlapTakerAfterFeeBps"] = round(focus_summary["nonOverlapExecBps"] - taker_rt_cost, 2)
+        focus_summary["roundTripCostBps"] = taker_rt_cost
 
     latency_curve: list[dict[str, Any]] = []
     for l_ms in LATENCY_GRID_MS:
-        lr = _compute_horizon_metrics(tape, bar_ts, cont_mask, values, signals, focus_horizon, l_ms, direction)
+        lr = _compute_horizon_metrics(
+            tape, bar_ts, cont_mask, values, signals, focus_horizon, l_ms, direction, bar_sec_approx=bar_sec_approx
+        )
         lr.pop("_raw", None)
         latency_curve.append({
             "latencyMs": l_ms,
@@ -372,7 +467,6 @@ def diagnose_factor(
             "hitRate": lr["hitRate"],
         })
 
-    # Real L3 FIFO Queue Maker v2 Simulation (Native Rust + A-share fees + Cancel-Race + Chase)
     maker = (
         simulate_maker_fills(
             tape,
@@ -385,8 +479,10 @@ def diagnose_factor(
             max_wait_ms=max_wait_ms,
             cancel_latency_ms=cancel_latency_ms,
             chase_on_timeout=chase_on_timeout,
-            fee_bps=fee_bps,
+            fee_bps=eff_taker_fee,
             stamp_duty_bps=stamp_duty_bps,
+            maker_fee_bps=eff_maker_fee,
+            taker_fee_bps=eff_taker_fee,
         )
         if run_maker_sim
         else {"available": False}
@@ -496,6 +592,42 @@ def diagnose_factor(
     }
 
 
+def _causal_expanding_orth(x: np.ndarray, y: np.ndarray, min_warmup: int = 30) -> tuple[np.ndarray, np.ndarray]:
+    """Strictly causal expanding-window OLS residual of y against x + causal standardized z-scores.
+
+    At every index t, uses ONLY samples [0..t] (no full-day in-sample beta/mean/std leakage).
+    """
+    n = len(x)
+    idx = np.arange(1, n + 1, dtype=np.float64)
+    sx = np.cumsum(x)
+    sy = np.cumsum(y)
+    sxx = np.cumsum(x * x)
+    syy = np.cumsum(y * y)
+    sxy = np.cumsum(x * y)
+
+    mx = sx / idx
+    my = sy / idx
+    vx = np.maximum(0.0, sxx / idx - mx * mx)
+    vy = np.maximum(0.0, syy / idx - my * my)
+    cxy = sxy / idx - mx * my
+
+    beta = np.where(vx > 1e-12, cxy / np.maximum(vx, 1e-12), 0.0)
+    # Use lagged statistics (up to t-1) for strictly out-of-sample orthogonalization at t
+    mx_l = np.roll(mx, 1); mx_l[0] = 0.0
+    my_l = np.roll(my, 1); my_l[0] = 0.0
+    beta_l = np.roll(beta, 1); beta_l[0] = 0.0
+    vx_l = np.roll(vx, 1); vx_l[0] = 1.0
+    vy_l = np.roll(vy, 1); vy_l[0] = 1.0
+
+    y_orth = (y - my_l) - beta_l * (x - mx_l)
+    xz = (x - mx_l) / (np.sqrt(vx_l) + 1e-12)
+    yz = (y - my_l) / (np.sqrt(vy_l) + 1e-12)
+    combo = 0.5 * (xz + yz)
+
+    valid = np.arange(n) >= min(min_warmup, max(5, n // 10))
+    return np.where(valid, y_orth, np.nan), np.where(valid, combo, np.nan)
+
+
 def compare_factors_ab(
     tape: MarketTape,
     rec_a: Any,
@@ -503,28 +635,52 @@ def compare_factors_ab(
     focus_horizon: int = 30,
     latency_ms: int = 0,
 ) -> dict[str, Any]:
-    """Compare two registered factors A vs B: correlation, orthogonalized residual IC (B ⊥ A), side-by-side metrics."""
-    # Align both factors onto 1s continuous grid via strictly causal searchsorted
-    bar_ts = tape.primitives.ts_us
-    cont = tape.primitives.is_continuous
+    """Compare two factors A vs B on their highest common grid using strictly causal expanding OLS orthogonalization."""
+    cal = get_calendar(tape.calendar)
+    lunch_u = cal.lunch_fold_s * SECOND
 
-    def align_to_1s(rec: Any) -> np.ndarray:
-        idx = np.searchsorted(rec.ts_us, bar_ts, side="right") - 1
-        ok = idx >= 0
-        out = np.full(len(bar_ts), np.nan, dtype=np.float64)
-        out[ok] = rec.values[np.clip(idx[ok], 0, len(rec.values) - 1)]
-        return out * (1.0 if rec.direction >= 0 else -1.0)
+    # Preserve sub-second fidelity when both factors share the same high-frequency grid!
+    if rec_a.grid == rec_b.grid and len(rec_a.ts_us) == len(rec_b.ts_us) and np.array_equal(rec_a.ts_us, rec_b.ts_us):
+        bar_ts = rec_a.ts_us
+        cont = rec_a.is_continuous
+        va = rec_a.values * (1.0 if rec_a.direction >= 0 else -1.0)
+        vb = rec_b.values * (1.0 if rec_b.direction >= 0 else -1.0)
+        compare_grid = rec_a.grid
+    else:
+        # Pick the finer grid between A and B so sub-second alpha isn't crushed to 1s
+        if len(rec_a.ts_us) >= len(rec_b.ts_us):
+            bar_ts, cont, compare_grid = rec_a.ts_us, rec_a.is_continuous, rec_a.grid
+        else:
+            bar_ts, cont, compare_grid = rec_b.ts_us, rec_b.is_continuous, rec_b.grid
 
-    va = align_to_1s(rec_a)
-    vb = align_to_1s(rec_b)
+        def align_causal(rec: Any) -> np.ndarray:
+            idx = np.searchsorted(rec.ts_us, bar_ts, side="right") - 1
+            ok_i = idx >= 0
+            out = np.full(len(bar_ts), np.nan, dtype=np.float64)
+            out[ok_i] = rec.values[np.clip(idx[ok_i], 0, len(rec.values) - 1)]
+            return out * (1.0 if rec.direction >= 0 else -1.0)
+
+        va = align_causal(rec_a)
+        vb = align_causal(rec_b)
 
     entry_us = bar_ts + latency_ms * 1000
     exit_us = entry_us + focus_horizon * SECOND
+    last_cont_ts = int(bar_ts[cont][-1]) if np.any(cont) else 0
+    crosses_lunch = (bar_ts <= lunch_u) & (exit_us >= lunch_u) if lunch_u > 0 else np.zeros(len(bar_ts), dtype=bool)
     _, _, mid_in = _lookup_quotes_at(tape, entry_us)
     _, _, mid_out = _lookup_quotes_at(tape, exit_us)
-    ok = cont & np.isfinite(va) & np.isfinite(vb) & np.isfinite(mid_in) & np.isfinite(mid_out) & (mid_in > 0)
+    ok = (
+        cont
+        & (exit_us <= last_cont_ts)
+        & (~crosses_lunch)
+        & np.isfinite(va)
+        & np.isfinite(vb)
+        & np.isfinite(mid_in)
+        & np.isfinite(mid_out)
+        & (mid_in > 0)
+    )
 
-    if int(np.count_nonzero(ok)) < 20:
+    if int(np.count_nonzero(ok)) < 40:
         return {"error": "有效重叠样本不足，无法对比"}
 
     a = va[ok]
@@ -534,34 +690,26 @@ def compare_factors_ab(
     p_corr = _pearson(a, b)
     s_corr = _spearman(a, b)
 
-    # Orthogonalize B against A: b_orth = b - (cov(a,b)/var(a)) * a
-    da = a - np.mean(a)
-    db = b - np.mean(b)
-    var_a = float(np.dot(da, da))
-    beta = float(np.dot(da, db) / var_a) if var_a > 1e-12 else 0.0
-    b_orth = db - beta * da
-    # Also orthogonalize A against B
-    var_b = float(np.dot(db, db))
-    beta_ab = float(np.dot(da, db) / var_b) if var_b > 1e-12 else 0.0
-    a_orth = da - beta_ab * db
-
-    # Equal-weight standardized combination (A_z + B_z)
-    az = da / (float(np.std(da)) + 1e-12)
-    bz = db / (float(np.std(db)) + 1e-12)
-    combo = 0.5 * (az + bz)
+    # Strictly causal expanding-window orthogonalization (eliminates in-sample OLS beta lookahead)
+    b_orth_raw, combo_raw = _causal_expanding_orth(a, b)
+    a_orth_raw, _ = _causal_expanding_orth(b, a)
+    m_v = np.isfinite(b_orth_raw) & np.isfinite(a_orth_raw) & np.isfinite(combo_raw)
+    a_m, b_m, ret_m = a[m_v], b[m_v], ret[m_v]
 
     return {
         "focusHorizonSec": focus_horizon,
         "latencyMs": latency_ms,
-        "samples": int(len(a)),
+        "compareGrid": compare_grid,
+        "orthMethod": "causal_expanding_ols",
+        "samples": int(len(a_m)),
         "pearsonCorr": round(p_corr, 4),
         "spearmanCorr": round(s_corr, 4),
         "factorA": {
             "id": rec_a.id,
             "name": rec_a.name,
             "grid": rec_a.grid,
-            "rankIc": round(_spearman(a, ret), 4),
-            "orthRankIc": round(_spearman(a_orth, ret), 4),
+            "rankIc": round(_spearman(a_m, ret_m), 4),
+            "orthRankIc": round(_spearman(a_orth_raw[m_v], ret_m), 4),
             "summary": rec_a.diagnostics.get("focusSummary"),
             "maker": rec_a.diagnostics.get("maker"),
         },
@@ -569,16 +717,29 @@ def compare_factors_ab(
             "id": rec_b.id,
             "name": rec_b.name,
             "grid": rec_b.grid,
-            "rankIc": round(_spearman(b, ret), 4),
-            "orthRankIc": round(_spearman(b_orth, ret), 4),
+            "rankIc": round(_spearman(b_m, ret_m), 4),
+            "orthRankIc": round(_spearman(b_orth_raw[m_v], ret_m), 4),
             "summary": rec_b.diagnostics.get("focusSummary"),
             "maker": rec_b.diagnostics.get("maker"),
         },
-        "comboRankIc": round(_spearman(combo, ret), 4),
+        "comboRankIc": round(_spearman(combo_raw[m_v], ret_m), 4),
     }
 
 
-_WIN_RE = re.compile(r"(ops\.(?:rolling_sum|rolling_mean|rolling_max|rolling_min|rolling_std|ema|zscore)\s*\([^,]+,\s*)(\d+)(\s*\))")
+# Match ALL rolling window calls including 3-arg zscore(x, win, eps)
+_WIN_RE = re.compile(
+    r"(ops\.(?:rolling_sum|rolling_mean|rolling_max|rolling_min|rolling_std|ema|zscore)\s*\([^,]+,\s*)(\d+)(\s*(?:,|\)))"
+)
+
+
+def _scale_all_windows(code: str, scale: float) -> str:
+    """Proportionally scale every rolling window integer in `code` to keep multi-window formulas coherent."""
+    def _repl(m: re.Match[str]) -> str:
+        orig_w = max(2, int(m.group(2)))
+        new_w = max(2, int(round(orig_w * scale)))
+        return f"{m.group(1)}{new_w}{m.group(3)}"
+
+    return _WIN_RE.sub(_repl, code)
 
 
 def compute_sensitivity_2d(
@@ -592,52 +753,52 @@ def compute_sensitivity_2d(
     latency_ms: int = 0,
     fee_bps: float = 1.5,
     stamp_duty_bps: float = 5.0,
+    maker_fee_bps: float | None = None,
+    taker_fee_bps: float | None = None,
     max_wait_ms: int = 10_000,
     cancel_latency_ms: int = 20,
     chase_on_timeout: bool = False,
+    sim_qty: int | None = None,
 ) -> dict[str, Any]:
-    """5×5 Window × Threshold anti-overfitting parameter sensitivity heatmap (v0.7)."""
+    """5×5 Window × Threshold anti-overfitting parameter sensitivity heatmap (after-fee plateau scoring)."""
     fg = build_feature_grid(tape, grid=grid)
-    rt_cost = 2.0 * max(0.0, fee_bps) + max(0.0, stamp_duty_bps)
+    eff_maker_fee = float(fee_bps if maker_fee_bps is None else maker_fee_bps)
+    eff_taker_fee = float(fee_bps if taker_fee_bps is None else taker_fee_bps)
+    taker_rt_cost = 2.0 * max(0.0, eff_taker_fee) + max(0.0, stamp_duty_bps)
 
-    # Detect primary rolling window in formula, or fall back to EMA smoothing sweep
-    m = _WIN_RE.search(code)
-    if m is not None:
-        base_w = max(2, int(m.group(2)))
-        w_label = "公式窗口 (bars)"
-        raw_ws = [max(2, int(round(base_w * f))) for f in (0.35, 0.65, 1.0, 1.5, 2.5)]
-        # Deduplicate monotonically while preserving base_w
-        windows: list[int] = []
-        for w in raw_ws:
+    matches = list(_WIN_RE.finditer(code))
+    scale_factors = (0.35, 0.65, 1.0, 1.5, 2.5)
+    if matches:
+        base_w = max(2, int(matches[0].group(2)))
+        w_label = "全公式窗口联动缩放 (bars)" if len(matches) > 1 else "公式窗口 (bars)"
+        windows = []
+        used_scales: list[float] = []
+        for f in scale_factors:
+            w = max(2, int(round(base_w * f)))
             while w in windows:
                 w += 1
             windows.append(w)
-        windows.sort()
-        mode = "replace_window"
+            used_scales.append(w / float(base_w))
+        mode = "scale_windows"
     else:
         base_w = 1
         w_label = "平滑 EMA (bars)"
         windows = [1, 3, 5, 10, 20]
+        used_scales = [1.0, 3.0, 5.0, 10.0, 20.0]
         mode = "ema_smooth"
 
     th_base = float(base_threshold) if abs(base_threshold) > 1e-6 else 1.0
     thresholds = [round(th_base * f, 3) for f in (0.5, 0.75, 1.0, 1.25, 1.6)]
 
-    # Pre-evaluate formula values for each of the 5 windows (only 5 formula evals total!)
     cells: list[list[dict[str, Any]]] = []
     pos_cells = 0
     total_cells = 0
-    cur_r = 0
+    cur_r = 2 if mode == "scale_windows" else 0
     cur_c = 2
-    best_dist = 10**9
-    for r_i, w in enumerate(windows):
-        if abs(w - base_w) < best_dist:
-            best_dist = abs(w - base_w)
-            cur_r = r_i
 
     for r_i, w in enumerate(windows):
-        if mode == "replace_window" and m is not None:
-            w_code = code[: m.start(2)] + str(w) + code[m.end(2) :]
+        if mode == "scale_windows":
+            w_code = code if r_i == cur_r else _scale_all_windows(code, used_scales[r_i])
         elif w > 1:
             w_code = f"{code}\nalpha = ops.ema(alpha, {w})"
         else:
@@ -666,7 +827,8 @@ def compute_sensitivity_2d(
                 sigs[finite & (vals >= th)] = dir_sign
 
             hm = _compute_horizon_metrics(
-                tape, fg.ts_us, fg.is_continuous, vals, sigs, focus_horizon, latency_ms, direction
+                tape, fg.ts_us, fg.is_continuous, vals, sigs, focus_horizon, latency_ms, direction,
+                bar_sec_approx=fg.bar_sec_approx,
             )
             hm.pop("_raw", None)
             mk = simulate_maker_fills(
@@ -676,19 +838,24 @@ def compute_sensitivity_2d(
                 sigs,
                 horizon_s=focus_horizon,
                 latency_ms=latency_ms,
+                sim_qty=sim_qty,
                 max_wait_ms=max_wait_ms,
                 cancel_latency_ms=cancel_latency_ms,
                 chase_on_timeout=chase_on_timeout,
-                fee_bps=fee_bps,
+                fee_bps=eff_taker_fee,
                 stamp_duty_bps=stamp_duty_bps,
+                maker_fee_bps=eff_maker_fee,
+                taker_fee_bps=eff_taker_fee,
                 max_signals=120,
             )
-            taker_after = round(hm["meanExecBps"] - rt_cost, 2)
-            maker_after = float(mk.get("makerAfterFeeBps", 0.0)) if mk.get("available") else taker_after
-            maker_gross = float(mk.get("makerNetBps", 0.0)) if mk.get("available") else hm["meanExecBps"]
+            taker_after = round(hm["meanExecBps"] - taker_rt_cost, 2)
+            has_mk = bool(mk.get("available")) and int(mk.get("filledCount", 0)) > 0
+            maker_after = float(mk.get("makerAfterFeeBps", 0.0)) if has_mk else taker_after
+            maker_gross = float(mk.get("makerNetBps", 0.0)) if has_mk else hm["meanExecBps"]
             score_val = float(hm["rankIc"])
             total_cells += 1
-            if score_val > 0.002 or maker_gross > 0.0:
+            # Strict after-fee + meaningful IC criterion (no longer marks fee-losing noise as positive plateau!)
+            if maker_after > 0.0 and score_val >= 0.01:
                 pos_cells += 1
 
             row_cells.append({
@@ -707,30 +874,33 @@ def compute_sensitivity_2d(
             })
         cells.append(row_cells)
 
-    # Stability score: combines positive plateau fraction + 4-neighbor consistency around current parameter
+    # Stability score based on AFTER-FEE net return plateau & 4-neighbor consistency
     cur_cell = cells[cur_r][cur_c]
     neighbors = []
     for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
         nr, nc = cur_r + dr, cur_c + dc
         if 0 <= nr < len(windows) and 0 <= nc < len(thresholds):
             neighbors.append(cells[nr][nc])
-    cur_ret = cur_cell["makerNetBps"] if cur_cell["signalCount"] > 0 else cur_cell["meanMidBps"]
-    nbr_avg = float(np.mean([c["makerNetBps"] if c["signalCount"] > 0 else c["meanMidBps"] for c in neighbors])) if neighbors else 0.0
+    cur_ret = cur_cell["makerAfterFeeBps"] if cur_cell["signalCount"] > 0 else cur_cell["takerAfterFeeBps"]
+    nbr_avg = (
+        float(np.mean([c["makerAfterFeeBps"] if c["signalCount"] > 0 else c["takerAfterFeeBps"] for c in neighbors]))
+        if neighbors
+        else 0.0
+    )
     pos_ratio = pos_cells / max(1, total_cells)
-    # Detect isolated spike: current is much better than all neighbors
     spike_gap = max(0.0, cur_ret - nbr_avg)
     smoothness = max(0.0, 1.0 - spike_gap / max(5.0, abs(cur_ret) + 3.0))
-    stability_score = round((0.6 * pos_ratio + 0.4 * smoothness) * 100.0, 1)
+    stability_score = round((0.65 * pos_ratio + 0.35 * smoothness) * 100.0, 1)
 
-    if stability_score >= 62.0 and spike_gap < 6.0:
+    if stability_score >= 62.0 and spike_gap < 6.0 and cur_ret > 0.0:
         verdict = "robust"
-        verdict_label = "稳健参数高原 · 过拟合风险低"
-    elif spike_gap >= 8.0 or stability_score < 35.0:
+        verdict_label = "费后稳健高原 · 单日参数敏感度低（仍需跨日 OOS 验证）"
+    elif spike_gap >= 8.0 or stability_score < 35.0 or cur_ret <= 0.0:
         verdict = "overfit_spike"
-        verdict_label = "⚠ 疑似过拟合孤峰 · 邻域收益陡降"
+        verdict_label = "⚠ 费后为负或疑似孤峰 · 切勿直接实盘"
     else:
         verdict = "moderate"
-        verdict_label = "中等参数敏感 · 建议扩大跨日检验"
+        verdict_label = "中等参数敏感 · 建议扩大多日样本外检验"
 
     return {
         "grid": grid,

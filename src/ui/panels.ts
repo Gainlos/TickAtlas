@@ -29,7 +29,7 @@ export function isCmeCal(calendar?: MarketCalendarInfo | null): boolean {
 
 export function calUnit(calendar?: MarketCalendarInfo | null): string {
   if (calendar?.qtyUnit) return calendar.qtyUnit
-  return calendar?.id === 'US_NASDAQ' ? '股' : '手'
+  return calendar?.id?.startsWith('CME_') ? '手' : '股'
 }
 
 export function fmtQty(rawQty: number, calendar?: MarketCalendarInfo | null, signed = false): string {
@@ -218,12 +218,14 @@ export function renderAlphaLab(
     const hybAfter = mk.hybridAfterFeeBps ?? mkAfter
     const pFill = mk.filledPassive ?? mk.filledCount
     const rFill = mk.filledCancelRace ?? 0
+    const ptFill = mk.filledPartial ?? 0
     const cFill = mk.filledChase ?? 0
     const uFill = mk.unfilledCount ?? Math.max(0, mk.simulatedSignals - mk.filledCount)
+    const exSlip = mk.avgExitSlipBps ?? 0
     makerHtml = `
       <div class="lab-block maker-box">
         <div class="maker-head">
-          <h4>${mktLabel} L3 FIFO 模拟 (${diag.focusHorizonSec}s · 费率 ${rtCost.toFixed(1)}bp)</h4>
+          <h4>${mktLabel} L3 Maker进+Taker扫单出 (${diag.focusHorizonSec}s · 费 ${rtCost.toFixed(1)}bp)</h4>
           <span class="badge ${adv >= 0 ? 'emerald' : 'amber'}">Maker ${adv >= 0 ? '+' : ''}${adv.toFixed(1)}bp</span>
         </div>
         <div class="maker-grid">
@@ -235,7 +237,7 @@ export function renderAlphaLab(
           <div><small>1s / 5s 逆向选择</small><strong class="${mk.adverseSel1sBps >= 0 ? 'bid' : 'ask'}">${mk.adverseSel1sBps >= 0 ? '+' : ''}${mk.adverseSel1sBps.toFixed(1)} / ${mk.adverseSel5sBps >= 0 ? '+' : ''}${mk.adverseSel5sBps.toFixed(1)}bp</strong></div>
         </div>
         <div class="maker-breakdown mono">
-          被动成 <b>${pFill}</b> · 撤单竞态 <b class="${rFill > 0 ? 'warn' : ''}">${rFill}</b> · 超时追单 <b>${cFill}</b> · 未成 <b>${uFill}</b>
+          全成 <b>${pFill}</b> · 竞态 <b class="${rFill > 0 ? 'warn' : ''}">${rFill}</b> · 部成 <b class="${ptFill > 0 ? 'warn' : ''}">${ptFill}</b> · 追单 <b>${cFill}</b> · 未成 <b>${uFill}</b>${exSlip > 0.01 ? ` · 冲击 ${exSlip.toFixed(2)}bp` : ''}
         </div>
       </div>`
   } else if (mk && !mk.available) {
@@ -332,7 +334,7 @@ export function renderAlphaLab(
       verdictBadge = `<span class="badge ${vCls}">${escapeHtml(sensitivity.verdictLabel)} (${sensitivity.stabilityScore})</span>`
       const maxAbs = Math.max(
         2,
-        ...sensitivity.cells.flatMap((row) => row.map((cell) => Math.abs(cell.makerNetBps || cell.meanMidBps))),
+        ...sensitivity.cells.flatMap((row) => row.map((cell) => Math.abs(cell.makerAfterFeeBps || cell.takerAfterFeeBps))),
       )
       const thHeads = sensitivity.thresholds.map((t) => `<th>${t}</th>`).join('')
       const rowsHtml = sensitivity.cells
@@ -340,10 +342,10 @@ export function renderAlphaLab(
           const wVal = sensitivity.windows[ri]
           const tds = row
             .map((cell, ci) => {
-              const v = cell.signalCount > 0 ? cell.makerNetBps : cell.meanMidBps
+              const v = cell.signalCount > 0 ? cell.makerAfterFeeBps : cell.takerAfterFeeBps
               const alpha = Math.min(0.62, 0.1 + (Math.abs(v) / maxAbs) * 0.52)
               const bg = v >= 0 ? `rgba(255, 98, 122, ${alpha.toFixed(2)})` : `rgba(38, 212, 174, ${alpha.toFixed(2)})`
-              const tip = `窗口=${cell.w}, 阈值=${cell.th} | IC=${cell.rankIc.toFixed(3)} | Maker毛=${cell.makerNetBps >= 0 ? '+' : ''}${cell.makerNetBps}bp | 税后=${cell.makerAfterFeeBps >= 0 ? '+' : ''}${cell.makerAfterFeeBps}bp | 触发=${cell.signalCount}次 (点击应用)`
+              const tip = `窗口=${cell.w}, 阈值=${cell.th} | IC=${cell.rankIc.toFixed(3)} | Maker税后=${cell.makerAfterFeeBps >= 0 ? '+' : ''}${cell.makerAfterFeeBps}bp | 毛=${cell.makerNetBps >= 0 ? '+' : ''}${cell.makerNetBps}bp | 触发=${cell.signalCount}次 (点击应用)`
               return `<td><button type="button" class="sens-cell${cell.isCurrent ? ' cur' : ''}" style="background:${bg}" data-apply-sens="${ri}:${ci}" title="${escapeHtml(tip)}">${v >= 0 ? '+' : ''}${v.toFixed(1)}<small>${cell.rankIc.toFixed(2)}</small></button></td>`
             })
             .join('')
@@ -351,7 +353,7 @@ export function renderAlphaLab(
         })
         .join('')
       gridBody = `
-        <div class="sens-meta mono muted">${escapeHtml(sensitivity.windowLabel)} × 阈值 · 正收益占比 ${sensitivity.positiveRatioPct}% · 点击格子一键应用</div>
+        <div class="sens-meta mono muted">${escapeHtml(sensitivity.windowLabel)} × 阈值 · 费后正高原占比 ${sensitivity.positiveRatioPct}% · 点击格子一键应用</div>
         <table class="sens-table">
           <thead><tr><th>W\\Th</th>${thHeads}</tr></thead>
           <tbody>${rowsHtml}</tbody>
@@ -425,10 +427,10 @@ export function renderAlphaLab(
       <span>${escapeHtml(c.message)}</span>
     </div>
     <div class="lab-kpis">
-      <div class="kpi"><small>RankIC (${diag.focusHorizonSec}s)</small><strong class="${(fs?.rankIc ?? 0) >= 0 ? 'bid' : 'ask'}">${(fs?.rankIc ?? 0).toFixed(4)}</strong></div>
-      <div class="kpi"><small>Mid 均值</small><strong class="${(fs?.meanMidBps ?? 0) >= 0 ? 'bid' : 'ask'}">${(fs?.meanMidBps ?? 0) >= 0 ? '+' : ''}${(fs?.meanMidBps ?? 0).toFixed(1)} bp</strong></div>
+      <div class="kpi"><small>RankIC (${diag.focusHorizonSec}s · HAC t=${(fs?.icTStat ?? 0).toFixed(1)})</small><strong class="${(fs?.rankIc ?? 0) >= 0 ? 'bid' : 'ask'}">${(fs?.rankIc ?? 0).toFixed(4)}</strong></div>
+      <div class="kpi"><small>Mid 均值 / 独立触发</small><strong class="${(fs?.meanMidBps ?? 0) >= 0 ? 'bid' : 'ask'}">${(fs?.meanMidBps ?? 0) >= 0 ? '+' : ''}${(fs?.meanMidBps ?? 0).toFixed(1)} / ${(fs?.nonOverlapMidBps ?? fs?.meanMidBps ?? 0).toFixed(1)} bp</strong></div>
       <div class="kpi"><small>Taker 扣点差 Exec</small><strong class="${(fs?.meanExecBps ?? 0) >= 0 ? 'bid' : 'ask'}">${(fs?.meanExecBps ?? 0) >= 0 ? '+' : ''}${(fs?.meanExecBps ?? 0).toFixed(1)} bp</strong></div>
-      <div class="kpi"><small>触发 / 半衰期</small><strong>${fs?.signalCount ?? 0}次 · ${diag.distribution.halfLifeSec}s</strong></div>
+      <div class="kpi"><small>独立信号 / 半衰期</small><strong>${fs?.nonOverlapSignals ?? fs?.signalCount ?? 0}次 · ${diag.distribution.halfLifeSec}s</strong></div>
     </div>
     ${makerHtml}
     <div class="lab-block">
@@ -522,19 +524,19 @@ export function renderBatchLab(batch: BatchAlphaPayload | null, container: HTMLE
   container.innerHTML = `
     <div class="causal-banner ${batch.allCausalityPassed ? 'ok' : 'fail'}">
       <strong>${batch.allCausalityPassed ? '✓' : '⚠'} ${escapeHtml(batch.name)} · ${batch.sessionCount} 会话 (${batch.grid})</strong>
-      <span>视野 ${batch.focusHorizonSec}s · 延迟 +${batch.latencyMs}ms · 全会话未来函数检测${batch.allCausalityPassed ? '通过' : '存在告警'}</span>
+      <span>视野 ${batch.focusHorizonSec}s · 延迟 +${batch.latencyMs}ms · ${batch.scopeWarning ? escapeHtml(batch.scopeWarning) : `全会话未来函数检测${batch.allCausalityPassed ? '通过' : '存在告警'}`}</span>
     </div>
     <div class="lab-kpis">
-      <div class="kpi"><small>跨日均 RankIC</small><strong class="${agg.meanRankIc >= 0 ? 'bid' : 'ask'}">${agg.meanRankIc.toFixed(4)}</strong></div>
+      <div class="kpi"><small>均值 RankIC</small><strong class="${agg.meanRankIc >= 0 ? 'bid' : 'ask'}">${agg.meanRankIc.toFixed(4)}</strong></div>
       <div class="kpi"><small>ICIR / T-Stat</small><strong class="${agg.icir >= 0 ? 'bid' : 'ask'}">${agg.icir.toFixed(2)} · t=${agg.tStat.toFixed(2)}</strong></div>
-      <div class="kpi"><small>Taker 均 Exec</small><strong class="${agg.meanTakerExecBps >= 0 ? 'bid' : 'ask'}">${agg.meanTakerExecBps >= 0 ? '+' : ''}${agg.meanTakerExecBps.toFixed(1)} bp</strong></div>
-      <div class="kpi"><small>Maker 均 Net</small><strong class="${agg.meanMakerNetBps >= 0 ? 'bid' : 'ask'}">${agg.meanMakerNetBps >= 0 ? '+' : ''}${agg.meanMakerNetBps.toFixed(1)} bp</strong></div>
+      <div class="kpi"><small>加权 Taker 费后</small><strong class="${(agg.weightedTakerAfterFeeBps ?? agg.meanTakerExecBps) >= 0 ? 'bid' : 'ask'}">${(agg.weightedTakerAfterFeeBps ?? agg.meanTakerExecBps) >= 0 ? '+' : ''}${(agg.weightedTakerAfterFeeBps ?? agg.meanTakerExecBps).toFixed(1)} bp</strong></div>
+      <div class="kpi"><small>加权 Maker 费后</small><strong class="${(agg.weightedMakerAfterFeeBps ?? agg.meanMakerNetBps) >= 0 ? 'bid' : 'ask'}">${(agg.weightedMakerAfterFeeBps ?? agg.meanMakerNetBps) >= 0 ? '+' : ''}${(agg.weightedMakerAfterFeeBps ?? agg.meanMakerNetBps).toFixed(1)} bp</strong></div>
     </div>
     <div class="lab-block">
       <div class="curve-legend">
-        <h4>累计收益曲线 (bp)</h4>
-        <span><i class="dot-c maker"></i>Maker Net</span>
-        <span><i class="dot-c taker"></i>Taker Exec</span>
+        <h4>笔数加权累计费后 PnL (bp)</h4>
+        <span><i class="dot-c maker"></i>Maker 费后</span>
+        <span><i class="dot-c taker"></i>Taker 费后</span>
       </div>
       <svg class="batch-svg" viewBox="0 0 ${svgW} ${svgH}" width="100%" height="${svgH}" aria-label="累计 Taker 与 Maker 收益曲线">
         <line x1="6" y1="${zeroY.toFixed(1)}" x2="${svgW - 6}" y2="${zeroY.toFixed(1)}" stroke="rgba(148,163,184,0.3)" stroke-dasharray="3 3" />
@@ -677,7 +679,7 @@ export function renderLiveMonitor(
       .slice(0, 40)
       .map((al) => {
         const cur = al.currency || (al.calendar === 'US_NASDAQ' ? '$' : '¥')
-        const unit = al.calendar === 'US_NASDAQ' ? '股' : '手'
+        const unit = al.calendar?.startsWith('CME_') ? '手' : '股'
         return `<button type="button" class="live-alert-row ${al.severity}" data-live-open="${escapeHtml(al.symbol)}">
         <div class="al-top">
           <strong>${escapeHtml(al.symbol)} · ${escapeHtml(al.title)}</strong>

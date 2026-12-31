@@ -21,7 +21,7 @@ import numpy as np
 from ..adapters.schema import DataAuditReport, DataCapabilities
 from .orderbook import L3Checkpoint, MarketTape, Primitives100ms, Primitives1s, Pyramid1s, _dict_to_arrow
 
-CACHE_VERSION = "v0.7.1"
+CACHE_VERSION = "v0.8.0"
 
 
 def compute_fingerprint(files: list[str], extra: dict[str, Any]) -> str:
@@ -51,6 +51,16 @@ def save_tape_cache(tape: MarketTape, cache_root: Path, fingerprint: str) -> Pat
     l2_data = np.concatenate(l2_chunks) if l2_chunks else np.empty(0, dtype=np.int64)
 
     l3_off, l3_oids, l3_sides, l3_ticks, l3_qtys, l3_seqs = tape.ensure_l3_csr()
+    cr = tape.cage_releases
+    if cr is None:
+        cr = (
+            np.empty(0, dtype=np.int32),
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int8),
+            np.empty(0, dtype=np.int32),
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int32),
+        )
 
     arrays: dict[str, np.ndarray] = {
         "ts_us": tape.ts_us,
@@ -85,6 +95,12 @@ def save_tape_cache(tape: MarketTape, cache_root: Path, fingerprint: str) -> Pat
         "l3_ticks": l3_ticks,
         "l3_qtys": l3_qtys,
         "l3_seqs": l3_seqs,
+        "cage_rel_ev_idx": cr[0],
+        "cage_rel_oid": cr[1],
+        "cage_rel_side": cr[2],
+        "cage_rel_tick": cr[3],
+        "cage_rel_qty": cr[4],
+        "cage_rel_enter_seq": cr[5],
         "big_adds": tape.big_adds,
         "big_cancels": tape.big_cancels,
         "big_fills": tape.big_fills,
@@ -263,4 +279,12 @@ def load_tape_cache(cache_root: Path, fingerprint: str) -> MarketTape | None:
         calendar=meta.get("calendar", "CN_ASHARE"),
         duck=duck_con,
         l3_csr=(l3_off, l3_oids, l3_sides, l3_ticks, l3_qtys, l3_seqs),
+        cage_releases=(
+            z["cage_rel_ev_idx"],
+            z["cage_rel_oid"],
+            z["cage_rel_side"],
+            z["cage_rel_tick"],
+            z["cage_rel_qty"],
+            z["cage_rel_enter_seq"],
+        ),
     )

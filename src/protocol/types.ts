@@ -144,11 +144,18 @@ export interface HorizonMetric {
   horizonSec: number
   latencyMs: number
   samples: number
+  effectiveSamples?: number
   ic: number
   rankIc: number
+  icTStat?: number
   signalCount: number
+  nonOverlapSignals?: number
   meanMidBps: number
   meanExecBps: number
+  nonOverlapMidBps?: number
+  nonOverlapExecBps?: number
+  nonOverlapTakerAfterFeeBps?: number
+  execTStat?: number
   takerAfterFeeBps?: number
   roundTripCostBps?: number
   hitRate: number
@@ -158,6 +165,8 @@ export interface HorizonMetric {
 
 export interface ExecConfig {
   feeBps: number
+  makerFeeBps?: number
+  takerFeeBps?: number
   stampDutyBps: number
   maxWaitMs: number
   cancelLatencyMs: number
@@ -176,14 +185,17 @@ export interface LatencyPoint {
 export interface MakerSimPayload {
   available: boolean
   engine?: string
+  exitModel?: string
   reason?: string
   simulatedSignals: number
   filledCount: number
   filledPassive?: number
   filledCancelRace?: number
+  filledPartial?: number
   filledChase?: number
   unfilledCount?: number
   fillRatePct: number
+  avgFillRatioPct?: number
   totalExecRatePct?: number
   avgWaitMs: number
   avgQueueAhead: number
@@ -192,6 +204,8 @@ export interface MakerSimPayload {
   makerAfterFeeBps?: number
   hybridAfterFeeBps?: number
   roundTripCostBps?: number
+  takerRoundTripCostBps?: number
+  avgExitSlipBps?: number
   takerExecBps?: number
   takerAfterFeeBps?: number
   makerAdvantageBps?: number
@@ -351,6 +365,9 @@ export interface BatchAlphaPayload {
   focusHorizonSec: number
   latencyMs: number
   sessionCount: number
+  uniqueDates?: string[]
+  scope?: string
+  scopeWarning?: string
   allCausalityPassed: boolean
   aggregate: {
     meanRankIc: number
@@ -360,6 +377,10 @@ export interface BatchAlphaPayload {
     meanMidBps: number
     meanTakerExecBps: number
     meanMakerNetBps: number
+    weightedTakerAfterFeeBps?: number
+    weightedMakerAfterFeeBps?: number
+    totalNonOverlapSignals?: number
+    totalMakerFills?: number
     cumTakerCurve: number[]
     cumMakerCurve: number[]
   }
@@ -368,13 +389,18 @@ export interface BatchAlphaPayload {
     label: string
     symbol: string
     exchange: string
+    datasetDate?: string
     causalityPassed: boolean
     rankIc: number
     meanMidBps: number
     takerExecBps: number
+    takerAfterFeeBps?: number
     makerNetBps: number
+    makerAfterFeeBps?: number
     makerFillRatePct: number
     signalCount: number
+    nonOverlapSignals?: number
+    filledMakerCount?: number
     hitRate: number
   }[]
   globalCases: {

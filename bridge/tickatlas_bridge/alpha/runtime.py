@@ -1,7 +1,14 @@
-"""Strictly causal multi-grid Python/NumPy Alpha runtime with lookahead detection & code export."""
+"""Strictly causal multi-grid Python/NumPy Alpha runtime with:
+  - Segment-isolated rolling operators (never bleed across auction or A-share lunch breaks)
+  - AST static security validator (blocks Python sandbox escape chains like __class__/__subclasses__)
+  - End-to-end lookahead causality verification (truncates raw event stream for event/volume bars)
+  - Standalone self-contained Polars & NumPy code export
+"""
 
 from __future__ import annotations
 
+import ast
+from collections import deque
 import math
 import time
 from typing import Any
@@ -10,7 +17,7 @@ import numpy as np
 
 from ..engine.clock import format_session_us
 from ..engine.orderbook import MarketTape
-from .grids import FeatureGrid, build_feature_grid
+from .grids import FeatureGrid, build_feature_grid, compute_segment_ids
 
 
 class ReadOnlyCols:
@@ -36,107 +43,167 @@ class ReadOnlyCols:
         return sorted(self._data.keys())
 
 
+def _segment_slices(n: int, seg_ids: np.ndarray | None) -> list[slice]:
+    if n == 0:
+        return []
+    if seg_ids is None or len(seg_ids) != n:
+        return [slice(0, n)]
+    changes = np.nonzero(seg_ids[1:] != seg_ids[:-1])[0] + 1
+    if len(changes) == 0:
+        return [slice(0, n)]
+    bounds = [0, *[int(c) for c in changes], n]
+    return [slice(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+
+
 class CausalOps:
-    """Strictly causal vectorized NumPy operators (output[i] depends ONLY on input[0..i])."""
+    """Strictly causal vectorized NumPy operators (output[i] depends ONLY on input[seg_start..i])."""
 
     @staticmethod
     def _arr(x: Any) -> np.ndarray:
         return np.asarray(x, dtype=np.float64)
 
     @classmethod
-    def shift(cls, x: Any, lag: int = 1) -> np.ndarray:
-        lag = int(lag)
-        if lag < 0:
-            raise ValueError(f"ops.shift 不允许负滞后 lag={lag}（严格禁止未来函数）")
+    def _apply_segmented(cls, x: Any, seg_ids: np.ndarray | None, fn: Any) -> np.ndarray:
         a = cls._arr(x)
-        if lag == 0:
-            return a.copy()
-        out = np.zeros_like(a)
-        if lag < len(a):
-            out[lag:] = a[:-lag]
-        return out
-
-    @classmethod
-    def diff(cls, x: Any, lag: int = 1) -> np.ndarray:
-        lag = max(1, int(lag))
-        a = cls._arr(x)
-        out = np.zeros_like(a)
-        if lag < len(a):
-            out[lag:] = a[lag:] - a[:-lag]
-        return out
-
-    @classmethod
-    def rolling_sum(cls, x: Any, win: int) -> np.ndarray:
-        w = max(1, int(win))
-        a = np.nan_to_num(cls._arr(x), nan=0.0)
-        cs = np.cumsum(a, dtype=np.float64)
-        out = cs.copy()
-        if w < len(a):
-            out[w:] = cs[w:] - cs[:-w]
-        return out
-
-    @classmethod
-    def rolling_mean(cls, x: Any, win: int) -> np.ndarray:
-        w = max(1, int(win))
-        s = cls.rolling_sum(x, w)
-        denom = np.minimum(np.arange(1, len(s) + 1, dtype=np.float64), float(w))
-        return s / denom
-
-    @classmethod
-    def rolling_std(cls, x: Any, win: int) -> np.ndarray:
-        w = max(2, int(win))
-        a = np.nan_to_num(cls._arr(x), nan=0.0)
-        m1 = cls.rolling_mean(a, w)
-        m2 = cls.rolling_mean(a * a, w)
-        return np.sqrt(np.maximum(0.0, m2 - m1 * m1))
-
-    @classmethod
-    def zscore(cls, x: Any, win: int = 60, eps: float = 1e-8) -> np.ndarray:
-        a = np.nan_to_num(cls._arr(x), nan=0.0)
-        mu = cls.rolling_mean(a, win)
-        sd = cls.rolling_std(a, win)
-        return (a - mu) / (sd + eps)
-
-    @classmethod
-    def rolling_max(cls, x: Any, win: int) -> np.ndarray:
-        w = max(1, int(win))
-        a = np.nan_to_num(cls._arr(x), nan=-np.inf)
-        n = len(a)
-        if w == 1 or n == 0:
-            return a.copy()
-        from collections import deque
-
-        dq: deque[int] = deque()
-        out = np.empty(n, dtype=np.float64)
-        for i in range(n):
-            val = a[i]
-            while dq and dq[0] <= i - w:
-                dq.popleft()
-            while dq and a[dq[-1]] <= val:
-                dq.pop()
-            dq.append(i)
-            out[i] = a[dq[0]]
-        return out
-
-    @classmethod
-    def rolling_min(cls, x: Any, win: int) -> np.ndarray:
-        return -cls.rolling_max(-cls._arr(x), win)
-
-    @classmethod
-    def ema(cls, x: Any, span: int = 10) -> np.ndarray:
-        a = np.nan_to_num(cls._arr(x), nan=0.0)
         n = len(a)
         if n == 0:
             return a.copy()
-        alpha = 2.0 / (max(1, int(span)) + 1.0)
-        one_m = 1.0 - alpha
+        slices = _segment_slices(n, seg_ids)
+        if len(slices) == 1:
+            return fn(a)
         out = np.empty(n, dtype=np.float64)
-        cur = float(a[0])
-        out[0] = cur
-        for i in range(1, n):
-            cur = alpha * float(a[i]) + one_m * cur
-            out[i] = cur
+        for sl in slices:
+            out[sl] = fn(a[sl])
         return out
+
+    @classmethod
+    def shift(cls, x: Any, lag: int = 1, _seg_ids: np.ndarray | None = None) -> np.ndarray:
+        lag = int(lag)
+        if lag < 0:
+            raise ValueError(f"ops.shift 不允许负滞后 lag={lag}（严格禁止未来函数）")
+
+        def _one(a: np.ndarray) -> np.ndarray:
+            if lag == 0:
+                return a.copy()
+            out = np.zeros_like(a)
+            if lag < len(a):
+                out[lag:] = a[:-lag]
+            return out
+
+        return cls._apply_segmented(x, _seg_ids, _one)
+
+    @classmethod
+    def diff(cls, x: Any, lag: int = 1, _seg_ids: np.ndarray | None = None) -> np.ndarray:
+        lag = max(1, int(lag))
+
+        def _one(a: np.ndarray) -> np.ndarray:
+            out = np.zeros_like(a)
+            if lag < len(a):
+                out[lag:] = a[lag:] - a[:-lag]
+            return out
+
+        return cls._apply_segmented(x, _seg_ids, _one)
+
+    @classmethod
+    def rolling_sum(cls, x: Any, win: int, _seg_ids: np.ndarray | None = None) -> np.ndarray:
+        w = max(1, int(win))
+
+        def _one(a: np.ndarray) -> np.ndarray:
+            clean = np.nan_to_num(a, nan=0.0)
+            cs = np.cumsum(clean, dtype=np.float64)
+            out = cs.copy()
+            if w < len(clean):
+                out[w:] = cs[w:] - cs[:-w]
+            return out
+
+        return cls._apply_segmented(x, _seg_ids, _one)
+
+    @classmethod
+    def rolling_mean(cls, x: Any, win: int, _seg_ids: np.ndarray | None = None) -> np.ndarray:
+        w = max(1, int(win))
+
+        def _one(a: np.ndarray) -> np.ndarray:
+            clean = np.nan_to_num(a, nan=0.0)
+            cs = np.cumsum(clean, dtype=np.float64)
+            s = cs.copy()
+            if w < len(clean):
+                s[w:] = cs[w:] - cs[:-w]
+            denom = np.minimum(np.arange(1, len(s) + 1, dtype=np.float64), float(w))
+            return s / denom
+
+        return cls._apply_segmented(x, _seg_ids, _one)
+
+    @classmethod
+    def rolling_std(cls, x: Any, win: int, _seg_ids: np.ndarray | None = None) -> np.ndarray:
+        w = max(2, int(win))
+
+        def _one(a: np.ndarray) -> np.ndarray:
+            clean = np.nan_to_num(a, nan=0.0)
+            m1 = cls.rolling_mean(clean, w)
+            m2 = cls.rolling_mean(clean * clean, w)
+            return np.sqrt(np.maximum(0.0, m2 - m1 * m1))
+
+        return cls._apply_segmented(x, _seg_ids, _one)
+
+    @classmethod
+    def zscore(cls, x: Any, win: int = 60, eps: float = 1e-8, _seg_ids: np.ndarray | None = None) -> np.ndarray:
+        w = max(2, int(win))
+
+        def _one(a: np.ndarray) -> np.ndarray:
+            clean = np.nan_to_num(a, nan=0.0)
+            mu = cls.rolling_mean(clean, w)
+            sd = cls.rolling_std(clean, w)
+            return (clean - mu) / (sd + eps)
+
+        return cls._apply_segmented(x, _seg_ids, _one)
+
+    @classmethod
+    def rolling_max(cls, x: Any, win: int, _seg_ids: np.ndarray | None = None) -> np.ndarray:
+        w = max(1, int(win))
+
+        def _one(a: np.ndarray) -> np.ndarray:
+            clean = np.nan_to_num(a, nan=-np.inf)
+            n = len(clean)
+            if w == 1 or n == 0:
+                return clean.copy()
+            dq: deque[int] = deque()
+            out = np.empty(n, dtype=np.float64)
+            for i in range(n):
+                val = clean[i]
+                while dq and dq[0] <= i - w:
+                    dq.popleft()
+                while dq and clean[dq[-1]] <= val:
+                    dq.pop()
+                dq.append(i)
+                out[i] = clean[dq[0]]
+            return out
+
+        return cls._apply_segmented(x, _seg_ids, _one)
+
+    @classmethod
+    def rolling_min(cls, x: Any, win: int, _seg_ids: np.ndarray | None = None) -> np.ndarray:
+        return -cls.rolling_max(-cls._arr(x), win, _seg_ids=_seg_ids)
+
+    @classmethod
+    def ema(cls, x: Any, span: int = 10, _seg_ids: np.ndarray | None = None) -> np.ndarray:
+        sp = max(1, int(span))
+
+        def _one(a: np.ndarray) -> np.ndarray:
+            clean = np.nan_to_num(a, nan=0.0)
+            n = len(clean)
+            if n == 0:
+                return clean.copy()
+            alpha = 2.0 / (sp + 1.0)
+            one_m = 1.0 - alpha
+            out = np.empty(n, dtype=np.float64)
+            cur = float(clean[0])
+            out[0] = cur
+            for i in range(1, n):
+                cur = alpha * float(clean[i]) + one_m * cur
+                out[i] = cur
+            return out
+
+        return cls._apply_segmented(x, _seg_ids, _one)
 
     @classmethod
     def clip(cls, x: Any, lo: float, hi: float) -> np.ndarray:
@@ -158,6 +225,55 @@ class CausalOps:
     @classmethod
     def sign(cls, x: Any) -> np.ndarray:
         return np.sign(cls._arr(x))
+
+
+class _BoundCausalOps:
+    """Segment-aware proxy over CausalOps so user formulas automatically reset across auction/lunch boundaries."""
+
+    def __init__(self, segment_ids: np.ndarray | None):
+        self._seg = segment_ids
+
+    def shift(self, x: Any, lag: int = 1) -> np.ndarray:
+        return CausalOps.shift(x, lag, _seg_ids=self._seg)
+
+    def diff(self, x: Any, lag: int = 1) -> np.ndarray:
+        return CausalOps.diff(x, lag, _seg_ids=self._seg)
+
+    def rolling_sum(self, x: Any, win: int) -> np.ndarray:
+        return CausalOps.rolling_sum(x, win, _seg_ids=self._seg)
+
+    def rolling_mean(self, x: Any, win: int) -> np.ndarray:
+        return CausalOps.rolling_mean(x, win, _seg_ids=self._seg)
+
+    def rolling_std(self, x: Any, win: int) -> np.ndarray:
+        return CausalOps.rolling_std(x, win, _seg_ids=self._seg)
+
+    def zscore(self, x: Any, win: int = 60, eps: float = 1e-8) -> np.ndarray:
+        return CausalOps.zscore(x, win, eps, _seg_ids=self._seg)
+
+    def rolling_max(self, x: Any, win: int) -> np.ndarray:
+        return CausalOps.rolling_max(x, win, _seg_ids=self._seg)
+
+    def rolling_min(self, x: Any, win: int) -> np.ndarray:
+        return CausalOps.rolling_min(x, win, _seg_ids=self._seg)
+
+    def ema(self, x: Any, span: int = 10) -> np.ndarray:
+        return CausalOps.ema(x, span, _seg_ids=self._seg)
+
+    def clip(self, x: Any, lo: float, hi: float) -> np.ndarray:
+        return CausalOps.clip(x, lo, hi)
+
+    def where(self, cond: Any, a: Any, b: Any) -> np.ndarray:
+        return CausalOps.where(cond, a, b)
+
+    def log1p(self, x: Any) -> np.ndarray:
+        return CausalOps.log1p(x)
+
+    def abs(self, x: Any) -> np.ndarray:
+        return CausalOps.abs(x)
+
+    def sign(self, x: Any) -> np.ndarray:
+        return CausalOps.sign(x)
 
 
 ALPHA_TEMPLATES: dict[str, dict[str, Any]] = {
@@ -262,17 +378,58 @@ _SAFE_BUILTINS = {
     "enumerate": enumerate, "zip": zip, "math": math,
 }
 
+_FORBIDDEN_AST_NODES = (
+    ast.Import,
+    ast.ImportFrom,
+    ast.Global,
+    ast.Nonlocal,
+    ast.Delete,
+    ast.ClassDef,
+    ast.AsyncFunctionDef,
+    ast.Await,
+    ast.Yield,
+    ast.YieldFrom,
+    ast.With,
+    ast.AsyncWith,
+    ast.Try,
+    ast.Raise,
+)
 
-def _execute_code(code: str, cols_dict: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray | None]:
+_FORBIDDEN_NAMES = {
+    "__builtins__", "__import__", "__loader__", "__spec__", "__name__", "__file__",
+    "eval", "exec", "compile", "open", "getattr", "setattr", "delattr",
+    "globals", "locals", "vars", "type", "object", "breakpoint", "input",
+}
+
+
+def validate_formula_ast(code: str) -> ast.Module:
+    """Static AST sandbox check blocking reflection/dunder escapes and forbidden statements."""
+    tree = ast.parse(code, filename="<alpha_formula>", mode="exec")
+    for node in ast.walk(tree):
+        if isinstance(node, _FORBIDDEN_AST_NODES):
+            raise ValueError(f"安全沙盒禁止语句类型: {type(node).__name__}")
+        if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+            raise ValueError(f"安全沙盒禁止访问内部/双下划线属性 '.{node.attr}'")
+        if isinstance(node, ast.Name) and (node.id.startswith("__") or node.id in _FORBIDDEN_NAMES):
+            raise ValueError(f"安全沙盒禁止标识符 '{node.id}'")
+    return tree
+
+
+def _execute_code(
+    code: str,
+    cols_dict: dict[str, np.ndarray],
+    segment_ids: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    tree = validate_formula_ast(code)
     cols = ReadOnlyCols(cols_dict)
     local_env: dict[str, Any] = {}
     global_env: dict[str, Any] = {
         "__builtins__": _SAFE_BUILTINS,
         "cols": cols,
-        "ops": CausalOps,
+        "ops": _BoundCausalOps(segment_ids),
         "np": _SafeNumpyProxy(),
     }
-    compiled = compile(code, "<alpha_formula>", "exec")
+    compiled = compile(tree, "<alpha_formula>", "exec")
     exec(compiled, global_env, local_env)
 
     raw_val = local_env.get("alpha", local_env.get("out", local_env.get("result")))
@@ -302,24 +459,26 @@ def evaluate_alpha_formula(
     check_causality: bool = True,
 ) -> dict[str, Any]:
     """Compile & run QR Python/NumPy formula on any grid (1s / 100ms / 500ms / event_bar / volume_bar)."""
+    tape_ref: MarketTape | None = None
     if isinstance(tape_or_grid, FeatureGrid):
         fg = tape_or_grid
     elif hasattr(tape_or_grid, "primitives") and hasattr(tape_or_grid, "primitives_100ms"):
+        tape_ref = tape_or_grid
         fg = build_feature_grid(tape_or_grid, grid=grid)
     else:
-        # Backward compat: Primitives1s passed directly
         fg = FeatureGrid(
             grid="1s",
             n_bars=tape_or_grid.n_bars,
             ts_us=tape_or_grid.ts_us,
             is_continuous=tape_or_grid.is_continuous,
+            segment_ids=compute_segment_ids(tape_or_grid.ts_us, "CN_ASHARE"),
             cols=tape_or_grid.as_dict(),
             bar_sec_approx=1.0,
         )
 
     n = fg.n_bars
     t0 = time.perf_counter()
-    values, explicit_sig = _execute_code(code, fg.cols)
+    values, explicit_sig = _execute_code(code, fg.cols, segment_ids=fg.segment_ids)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     dir_sign = 1 if direction >= 0 else -1
@@ -345,34 +504,56 @@ def evaluate_alpha_formula(
     }
     if check_causality and n >= 100:
         cut = int(n * 0.72)
-        trunc_cols = {k: v[:cut] for k, v in fg.cols.items()}
         try:
-            prefix_vals, _ = _execute_code(code, trunc_cols)
-            v_full = values[:cut]
-            both_nan = np.isnan(v_full) & np.isnan(prefix_vals)
-            diff = np.where(both_nan, 0.0, np.abs(v_full - prefix_vals))
-            nan_mismatch = np.isnan(v_full) ^ np.isnan(prefix_vals)
-            bad = nan_mismatch | (diff > 1e-6)
-            if np.any(bad):
-                first_bad = int(np.argmax(bad))
-                max_diff = float(np.nanmax(np.where(nan_mismatch, np.inf, diff)))
-                causality = {
-                    "checked": True,
-                    "passed": False,
-                    "firstLeakIdx": first_bad,
-                    "firstLeakTime": format_session_us(int(fg.ts_us[first_bad]), 3 if fg.grid != "1s" else 0, calendar=fg.calendar),
-                    "maxDiff": max_diff if math.isfinite(max_diff) else -1.0,
-                    "message": f"检测到未来函数泄露！[{fg.grid}] 截断尾部 28% 数据后，从 {format_session_us(int(fg.ts_us[first_bad]), 3, calendar=fg.calendar)} 起历史因子值发生变化。",
-                }
+            # For event_bar / volume_bar with raw tape access, rebuild grid from truncated event stream!
+            if tape_ref is not None and fg.grid in ("event_bar", "volume_bar") and fg.end_event_idxs is not None:
+                cut_ev = int(fg.end_event_idxs[cut - 1])
+                fg_trunc = build_feature_grid(tape_ref, grid=fg.grid, max_event_idx=cut_ev)
+                check_len = min(cut, fg_trunc.n_bars)
+                if check_len < cut or not np.array_equal(fg_trunc.ts_us[:check_len], fg.ts_us[:check_len]):
+                    causality = {
+                        "checked": True,
+                        "passed": False,
+                        "firstLeakIdx": 0,
+                        "firstLeakTime": format_session_us(int(fg.ts_us[0]), 3, calendar=fg.calendar),
+                        "maxDiff": -1.0,
+                        "message": f"网格切分存在未来信息依赖！截断事件流后 {fg.grid} 历史 bar 边界发生变化。",
+                    }
+                    check_len = 0
+                else:
+                    prefix_vals, _ = _execute_code(code, fg_trunc.cols, segment_ids=fg_trunc.segment_ids)
+                    prefix_vals = prefix_vals[:check_len]
             else:
-                causality = {
-                    "checked": True,
-                    "passed": True,
-                    "firstLeakIdx": None,
-                    "firstLeakTime": None,
-                    "maxDiff": float(np.nanmax(diff)) if len(diff) else 0.0,
-                    "message": f"因果自检通过（{fg.grid} 网格 · {n:,} 根bar · 截断尾部 28% 重算零偏移）",
-                }
+                trunc_cols = {k: v[:cut] for k, v in fg.cols.items()}
+                prefix_vals, _ = _execute_code(code, trunc_cols, segment_ids=fg.segment_ids[:cut])
+                check_len = cut
+
+            if check_len > 0:
+                v_full = values[:check_len]
+                both_nan = np.isnan(v_full) & np.isnan(prefix_vals)
+                diff = np.where(both_nan, 0.0, np.abs(v_full - prefix_vals))
+                nan_mismatch = np.isnan(v_full) ^ np.isnan(prefix_vals)
+                bad = nan_mismatch | (diff > 1e-6)
+                if np.any(bad):
+                    first_bad = int(np.argmax(bad))
+                    max_diff = float(np.nanmax(np.where(nan_mismatch, np.inf, diff)))
+                    causality = {
+                        "checked": True,
+                        "passed": False,
+                        "firstLeakIdx": first_bad,
+                        "firstLeakTime": format_session_us(int(fg.ts_us[first_bad]), 3 if fg.grid != "1s" else 0, calendar=fg.calendar),
+                        "maxDiff": max_diff if math.isfinite(max_diff) else -1.0,
+                        "message": f"检测到未来函数泄露！[{fg.grid}] 截断尾部 28% 数据后，从 {format_session_us(int(fg.ts_us[first_bad]), 3, calendar=fg.calendar)} 起历史因子值发生变化。",
+                    }
+                else:
+                    causality = {
+                        "checked": True,
+                        "passed": True,
+                        "firstLeakIdx": None,
+                        "firstLeakTime": None,
+                        "maxDiff": float(np.nanmax(diff)) if len(diff) else 0.0,
+                        "message": f"端到端因果自检通过（{fg.grid} 网格 · {n:,} 根bar · 段隔离 + 截断尾部 28% 重算零偏移）",
+                    }
         except Exception as exc:
             causality = {
                 "checked": True,
@@ -387,6 +568,7 @@ def evaluate_alpha_formula(
         "grid": fg.grid,
         "ts_us": fg.ts_us,
         "is_continuous": fg.is_continuous,
+        "segment_ids": fg.segment_ids,
         "bar_sec_approx": fg.bar_sec_approx,
         "values": values,
         "signals": signals,
@@ -394,6 +576,129 @@ def evaluate_alpha_formula(
         "triggerCount": int(np.count_nonzero(signals[fg.is_continuous])),
         "causality": causality,
     }
+
+
+_STANDALONE_OPS_SRC = '''class _StandaloneCausalOps:
+    """Self-contained segment-aware causal NumPy operators (zero external TickAtlas dependency)."""
+
+    def __init__(self, segment_ids=None):
+        self._seg = segment_ids
+
+    def _slices(self, n):
+        if self._seg is None or len(self._seg) != n:
+            return [slice(0, n)]
+        ch = np.nonzero(self._seg[1:] != self._seg[:-1])[0] + 1
+        if len(ch) == 0:
+            return [slice(0, n)]
+        b = [0, *[int(c) for c in ch], n]
+        return [slice(b[i], b[i + 1]) for i in range(len(b) - 1)]
+
+    def _seg_apply(self, x, fn):
+        a = np.asarray(x, dtype=np.float64)
+        sl = self._slices(len(a))
+        if len(sl) == 1:
+            return fn(a)
+        out = np.empty(len(a), dtype=np.float64)
+        for s in sl:
+            out[s] = fn(a[s])
+        return out
+
+    def shift(self, x, lag=1):
+        lag = int(lag)
+        if lag < 0:
+            raise ValueError("Negative lag forbidden")
+        def _f(a):
+            if lag == 0: return a.copy()
+            o = np.zeros_like(a)
+            if lag < len(a): o[lag:] = a[:-lag]
+            return o
+        return self._seg_apply(x, _f)
+
+    def diff(self, x, lag=1):
+        lag = max(1, int(lag))
+        def _f(a):
+            o = np.zeros_like(a)
+            if lag < len(a): o[lag:] = a[lag:] - a[:-lag]
+            return o
+        return self._seg_apply(x, _f)
+
+    def rolling_sum(self, x, win):
+        w = max(1, int(win))
+        def _f(a):
+            c = np.nan_to_num(a, nan=0.0)
+            cs = np.cumsum(c, dtype=np.float64)
+            o = cs.copy()
+            if w < len(c): o[w:] = cs[w:] - cs[:-w]
+            return o
+        return self._seg_apply(x, _f)
+
+    def rolling_mean(self, x, win):
+        w = max(1, int(win))
+        def _f(a):
+            c = np.nan_to_num(a, nan=0.0)
+            cs = np.cumsum(c, dtype=np.float64)
+            s = cs.copy()
+            if w < len(c): s[w:] = cs[w:] - cs[:-w]
+            return s / np.minimum(np.arange(1, len(s) + 1, dtype=np.float64), float(w))
+        return self._seg_apply(x, _f)
+
+    def rolling_std(self, x, win):
+        w = max(2, int(win))
+        def _f(a):
+            c = np.nan_to_num(a, nan=0.0)
+            m1 = _StandaloneCausalOps().rolling_mean(c, w)
+            m2 = _StandaloneCausalOps().rolling_mean(c * c, w)
+            return np.sqrt(np.maximum(0.0, m2 - m1 * m1))
+        return self._seg_apply(x, _f)
+
+    def zscore(self, x, win=60, eps=1e-8):
+        w = max(2, int(win))
+        def _f(a):
+            c = np.nan_to_num(a, nan=0.0)
+            ops0 = _StandaloneCausalOps()
+            return (c - ops0.rolling_mean(c, w)) / (ops0.rolling_std(c, w) + eps)
+        return self._seg_apply(x, _f)
+
+    def rolling_max(self, x, win):
+        from collections import deque
+        w = max(1, int(win))
+        def _f(a):
+            c = np.nan_to_num(a, nan=-np.inf)
+            dq, o = deque(), np.empty(len(c), dtype=np.float64)
+            for i, v in enumerate(c):
+                while dq and dq[0] <= i - w: dq.popleft()
+                while dq and c[dq[-1]] <= v: dq.pop()
+                dq.append(i); o[i] = c[dq[0]]
+            return o
+        return self._seg_apply(x, _f)
+
+    def rolling_min(self, x, win):
+        return -self.rolling_max(-np.asarray(x, dtype=np.float64), win)
+
+    def ema(self, x, span=10):
+        sp = max(1, int(span))
+        def _f(a):
+            c = np.nan_to_num(a, nan=0.0)
+            if len(c) == 0: return c.copy()
+            al, o = 2.0 / (sp + 1.0), np.empty(len(c), dtype=np.float64)
+            cur = float(c[0]); o[0] = cur
+            for i in range(1, len(c)):
+                cur = al * float(c[i]) + (1.0 - al) * cur; o[i] = cur
+            return o
+        return self._seg_apply(x, _f)
+
+    def clip(self, x, lo, hi): return np.clip(np.asarray(x, dtype=np.float64), lo, hi)
+    def where(self, cond, a, b): return np.where(cond, a, b).astype(np.float64)
+    def log1p(self, x): a = np.asarray(x, dtype=np.float64); return np.sign(a) * np.log1p(np.abs(a))
+    def abs(self, x): return np.abs(np.asarray(x, dtype=np.float64))
+    def sign(self, x): return np.sign(np.asarray(x, dtype=np.float64))
+
+
+class _ColsView:
+    def __init__(self, d): self._d = d
+    def __getattr__(self, k): return self._d[k]
+    def __getitem__(self, k): return self._d[k]
+'''
 
 
 def export_factor_module(
@@ -405,10 +710,10 @@ def export_factor_module(
     direction: int,
     fmt: str = "polars",
 ) -> str:
-    """Export a validated sandbox Alpha formula as a clean standalone Python/Polars backtest module."""
+    """Export a validated sandbox Alpha formula as a self-contained Python/Polars backtest module."""
     indented = "\n".join(f"    {line}" for line in code.strip().splitlines())
     if fmt == "polars":
-        return f'''"""Auto-exported from TickAtlas v0.7 Alpha Lab
+        return f'''"""Auto-exported from TickAtlas v0.8 Alpha Lab (Self-Contained Polars Module)
 Factor: {name}
 Grid:   {grid} | Threshold: {threshold} | SignalMode: {signal_mode} | Direction: {direction}
 """
@@ -417,13 +722,15 @@ from __future__ import annotations
 
 import numpy as np
 import polars as pl
-from tickatlas_bridge.alpha.runtime import CausalOps, ReadOnlyCols
 
 
-def compute_alpha_polars(df: pl.DataFrame) -> pl.DataFrame:
-    """Vectorized strictly causal factor computation on a Polars DataFrame."""
-    cols = ReadOnlyCols({{c: df[c].to_numpy().astype(np.float64) for c in df.columns if df[c].dtype.is_numeric()}})
-    ops = CausalOps
+{_STANDALONE_OPS_SRC}
+
+def compute_alpha_polars(df: pl.DataFrame, segment_col: str | None = None) -> pl.DataFrame:
+    """Vectorized strictly causal, segment-isolated factor computation on a Polars DataFrame."""
+    cols = _ColsView({{c: df[c].to_numpy().astype(np.float64) for c in df.columns if df[c].dtype.is_numeric()}})
+    seg = df[segment_col].to_numpy() if (segment_col and segment_col in df.columns) else None
+    ops = _StandaloneCausalOps(seg)
 {indented}
     val = np.asarray(alpha, dtype=np.float64)
     sig = np.zeros(len(val), dtype=np.int8)
@@ -438,18 +745,21 @@ def compute_alpha_polars(df: pl.DataFrame) -> pl.DataFrame:
         pl.Series("signal", sig),
     ])
 '''
-    return f'''"""Auto-exported from TickAtlas v0.7 Alpha Lab (NumPy)
+    return f'''"""Auto-exported from TickAtlas v0.8 Alpha Lab (Self-Contained NumPy Module)
 Factor: {name}
 Grid:   {grid} | Threshold: {threshold} | SignalMode: {signal_mode} | Direction: {direction}
 """
 
+from __future__ import annotations
+
 import numpy as np
-from tickatlas_bridge.alpha.runtime import CausalOps, ReadOnlyCols
 
 
-def compute_alpha_numpy(cols_dict: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
-    cols = ReadOnlyCols(cols_dict)
-    ops = CausalOps
+{_STANDALONE_OPS_SRC}
+
+def compute_alpha_numpy(cols_dict: dict[str, np.ndarray], segment_ids: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    cols = _ColsView(cols_dict)
+    ops = _StandaloneCausalOps(segment_ids)
 {indented}
     val = np.asarray(alpha, dtype=np.float64)
     sig = np.zeros(len(val), dtype=np.int8)

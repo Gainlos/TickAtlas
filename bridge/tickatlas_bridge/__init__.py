@@ -6,7 +6,7 @@ import json
 from typing import Any
 from urllib.request import Request, urlopen
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 
 def _http_json(url: str, payload: dict[str, Any] | None = None, method: str | None = None) -> Any:
@@ -39,26 +39,35 @@ class SessionHandle:
         focus_horizon: int = 30,
         latency_ms: int = 0,
         fee_bps: float | None = None,
+        maker_fee_bps: float | None = None,
+        taker_fee_bps: float | None = None,
         stamp_duty_bps: float | None = None,
         max_wait_ms: int = 10_000,
         cancel_latency_ms: int = 20,
         chase_on_timeout: bool = False,
-        sim_qty: int = 100,
+        sim_qty: int | None = None,
     ) -> dict[str, Any]:
-        cal_id = str(self.summary.get("calendar", {}).get("id", ""))
+        cal = self.summary.get("calendar", {})
+        cal_id = str(cal.get("id", ""))
         is_cme = cal_id.startswith("CME_")
+        is_crypto = cal_id.startswith("CRYPTO_")
         is_us = cal_id == "US_NASDAQ"
-        eff_fee = (0.05 if is_cme else (0.3 if is_us else 1.5)) if fee_bps is None else fee_bps
-        eff_stamp = (0.0 if (is_us or is_cme) else 5.0) if stamp_duty_bps is None else stamp_duty_bps
+        def_taker = 0.05 if is_cme else (2.5 if is_crypto else (0.3 if is_us else 1.5))
+        def_maker = 0.05 if is_cme else (1.0 if is_crypto else (-0.20 if is_us else 1.5))
+        eff_taker = (def_taker if fee_bps is None else fee_bps) if taker_fee_bps is None else taker_fee_bps
+        eff_maker = (def_maker if fee_bps is None else fee_bps) if maker_fee_bps is None else maker_fee_bps
+        eff_stamp = (0.0 if (is_us or is_cme or is_crypto) else 5.0) if stamp_duty_bps is None else stamp_duty_bps
+        eff_qty = (5 if is_cme else (10_000 if is_crypto else 100)) if sim_qty is None else sim_qty
         return _http_json(
             f"{self.base_url}/api/sessions/{self.session_id}/alpha/eval",
             {
                 "code": code, "name": name, "grid": grid, "render": render,
                 "threshold": threshold, "signalMode": signal_mode, "direction": direction,
                 "focusHorizon": focus_horizon, "latencyMs": latency_ms,
-                "feeBps": eff_fee, "stampDutyBps": eff_stamp,
+                "feeBps": eff_taker, "makerFeeBps": eff_maker, "takerFeeBps": eff_taker,
+                "stampDutyBps": eff_stamp,
                 "maxWaitMs": max_wait_ms, "cancelLatencyMs": cancel_latency_ms,
-                "chaseOnTimeout": chase_on_timeout, "simQty": sim_qty,
+                "chaseOnTimeout": chase_on_timeout, "simQty": eff_qty,
             },
         )
 

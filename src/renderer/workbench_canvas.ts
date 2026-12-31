@@ -54,7 +54,7 @@ export const DEFAULT_CN_CALENDAR: MarketCalendarInfo = {
   afternoonWallOffsetS: 38700,
   hasPriceLimits: true,
   qtyScale: 1,
-  qtyUnit: '手',
+  qtyUnit: '股',
   tickSizeCents: 1,
 }
 

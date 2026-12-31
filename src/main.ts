@@ -150,6 +150,8 @@ const state: {
   sensitivityResult: null,
   execConfig: {
     feeBps: 0.3,
+    makerFeeBps: -0.2,
+    takerFeeBps: 0.3,
     stampDutyBps: 0.0,
     maxWaitMs: 10_000,
     cancelLatencyMs: 20,
@@ -1777,26 +1779,38 @@ function readExecConfigFromUI(): void {
   const preset = $<HTMLSelectElement>('execFeePreset').value
   if (preset === 'cme_futures') {
     state.execConfig.feeBps = 0.05
+    state.execConfig.makerFeeBps = 0.05
+    state.execConfig.takerFeeBps = 0.05
     state.execConfig.stampDutyBps = 0.0
     state.execConfig.simQty = 5
   } else if (preset === 'us_nasdaq') {
     state.execConfig.feeBps = 0.3
+    state.execConfig.makerFeeBps = -0.2
+    state.execConfig.takerFeeBps = 0.3
     state.execConfig.stampDutyBps = 0.0
     state.execConfig.simQty = 100
   } else if (preset === 'binance_spot') {
     state.execConfig.feeBps = 2.5
+    state.execConfig.makerFeeBps = 1.0
+    state.execConfig.takerFeeBps = 2.5
     state.execConfig.stampDutyBps = 0.0
-    state.execConfig.simQty = 100
+    state.execConfig.simQty = 10_000
   } else if (preset === 'ashare') {
     state.execConfig.feeBps = 1.5
+    state.execConfig.makerFeeBps = 1.5
+    state.execConfig.takerFeeBps = 1.5
     state.execConfig.stampDutyBps = 5.0
     state.execConfig.simQty = 100
   } else if (preset === 'etf') {
     state.execConfig.feeBps = 1.0
+    state.execConfig.makerFeeBps = 1.0
+    state.execConfig.takerFeeBps = 1.0
     state.execConfig.stampDutyBps = 0.0
     state.execConfig.simQty = 100
   } else {
     state.execConfig.feeBps = 0.0
+    state.execConfig.makerFeeBps = 0.0
+    state.execConfig.takerFeeBps = 0.0
     state.execConfig.stampDutyBps = 0.0
     state.execConfig.simQty = isCmeCal(activeCal()) ? 5 : 100
   }

@@ -274,19 +274,8 @@ def load_binance_tardis_slice(
             """
         ).fetchnumpy()
 
-        # Compute rough slice price band [min_px - 2.5%, max_px + 2.5%] from trades or BBO to prune deep ±10% dust in SQL
-        band_row = None
-        if tr_src is not None:
-            band_row = con.execute(
-                f"SELECT MIN(tick), MAX(tick) FROM raw_tr WHERE ts_us >= {slice_start_us} AND ts_us < {slice_end_us} AND tick > 0"
-            ).fetchone()
-        if band_row and band_row[0] and band_row[1]:
-            lo_band = int(band_row[0] * 0.985)
-            hi_band = int(band_row[1] * 1.015)
-            band_filter = f"AND tick BETWEEN {lo_band} AND {hi_band}"
-        else:
-            band_filter = ""
-
+        # Strictly causal: do NOT pre-filter L2 updates using full-slice future trade min/max prices;
+        # native Rust `ta_normalize_binance_l2` maintains an exact O(1) causal Top-K rolling window.
         # 2. Extract raw microsecond L2 updates/snapshots & trades inside [slice_start_us, slice_end_us)
         # Trade gets prio=1 BEFORE same-us L2 update (prio=2) so recent_fills separates trades from cancels!
         l2_ts_op = ">" if len(ob_data["tick"]) > 0 else ">="
@@ -304,7 +293,7 @@ def load_binance_tardis_slice(
                         tick,
                         qty
                     FROM raw_l2
-                    WHERE ts_us {l2_ts_op} {slice_start_us} AND ts_us < {slice_end_us} {band_filter}
+                    WHERE ts_us {l2_ts_op} {slice_start_us} AND ts_us < {slice_end_us}
                     UNION ALL
                     SELECT
                         LEAST({max_rel_us}, GREATEST(0, ts_us - {slice_start_us})) AS ts_rel,
@@ -330,7 +319,7 @@ def load_binance_tardis_slice(
                     tick,
                     qty
                 FROM raw_l2
-                WHERE ts_us {l2_ts_op} {slice_start_us} AND ts_us < {slice_end_us} {band_filter}
+                WHERE ts_us {l2_ts_op} {slice_start_us} AND ts_us < {slice_end_us}
                 ORDER BY ts_rel, rn
                 """
             ).fetchnumpy()

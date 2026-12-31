@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 import tempfile
 from typing import Any
@@ -24,13 +25,20 @@ from .engine.frame import compute_frame
 from .engine.rust_backend import is_rust_available
 from .live.stream import LiveMonitorHub
 
-app = FastAPI(title="TickAtlas Rust + DuckDB Research Bridge", version="0.7.0")
+app = FastAPI(title="TickAtlas Rust + DuckDB Research Bridge", version="0.8.0")
+_DEFAULT_CORS_ORIGINS = [
+    "http://127.0.0.1:5186",
+    "http://localhost:5186",
+    "http://127.0.0.1:8765",
+    "http://localhost:8765",
+]
+_extra_origins = [o.strip() for o in os.environ.get("TICKATLAS_CORS_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_DEFAULT_CORS_ORIGINS + _extra_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 store = SessionStore()
@@ -43,8 +51,6 @@ def _seed_default_alpha(sess: Any) -> None:
         return
     tpl = ALPHA_TEMPLATES["ofi_slope"]
     cal = get_calendar(sess.tape.calendar)
-    fee_bps = 0.05 if cal.is_cme else (2.5 if cal.is_crypto else (0.3 if cal.id == "US_NASDAQ" else 1.5))
-    stamp_bps = 5.0 if cal.has_price_limits else 0.0
     try:
         store.eval_formula(
             sess.session_id,
@@ -56,9 +62,11 @@ def _seed_default_alpha(sess: Any) -> None:
             threshold=tpl["threshold"],
             signal_mode=tpl["signalMode"],
             direction=tpl["direction"],
-            fee_bps=fee_bps,
-            stamp_duty_bps=stamp_bps,
-            sim_qty=5 if cal.is_cme else 100,
+            fee_bps=cal.default_taker_fee_bps,
+            maker_fee_bps=cal.default_maker_fee_bps,
+            taker_fee_bps=cal.default_taker_fee_bps,
+            stamp_duty_bps=cal.default_stamp_duty_bps,
+            sim_qty=cal.default_sim_qty,
         )
     except Exception:
         pass
@@ -147,11 +155,13 @@ class AlphaEvalReq(BaseModel):
     focusHorizon: int = 30
     latencyMs: int = 0
     feeBps: float = 1.5
+    makerFeeBps: float | None = None
+    takerFeeBps: float | None = None
     stampDutyBps: float = 5.0
     maxWaitMs: int = 10_000
     cancelLatencyMs: int = 20
     chaseOnTimeout: bool = False
-    simQty: int = 100
+    simQty: int | None = None
 
 
 class AlphaSensitivityReq(BaseModel):
@@ -163,10 +173,13 @@ class AlphaSensitivityReq(BaseModel):
     focusHorizon: int = 30
     latencyMs: int = 0
     feeBps: float = 1.5
+    makerFeeBps: float | None = None
+    takerFeeBps: float | None = None
     stampDutyBps: float = 5.0
     maxWaitMs: int = 10_000
     cancelLatencyMs: int = 20
     chaseOnTimeout: bool = False
+    simQty: int | None = None
 
 
 class AlphaPushReq(BaseModel):
@@ -634,6 +647,8 @@ async def eval_alpha(sid: str, req: AlphaEvalReq) -> dict[str, Any]:
             focus_horizon=req.focusHorizon,
             latency_ms=req.latencyMs,
             fee_bps=req.feeBps,
+            maker_fee_bps=req.makerFeeBps,
+            taker_fee_bps=req.takerFeeBps,
             stamp_duty_bps=req.stampDutyBps,
             max_wait_ms=req.maxWaitMs,
             cancel_latency_ms=req.cancelLatencyMs,
@@ -660,10 +675,13 @@ def alpha_sensitivity(sid: str, req: AlphaSensitivityReq) -> dict[str, Any]:
             focus_horizon=req.focusHorizon,
             latency_ms=req.latencyMs,
             fee_bps=req.feeBps,
+            maker_fee_bps=req.makerFeeBps,
+            taker_fee_bps=req.takerFeeBps,
             stamp_duty_bps=req.stampDutyBps,
             max_wait_ms=req.maxWaitMs,
             cancel_latency_ms=req.cancelLatencyMs,
             chase_on_timeout=req.chaseOnTimeout,
+            sim_qty=req.simQty,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -774,11 +792,13 @@ def diagnose_alpha(
     latency_ms: int = Query(0),
     direction: int | None = Query(None),
     fee_bps: float = Query(1.5),
+    maker_fee_bps: float | None = Query(None),
+    taker_fee_bps: float | None = Query(None),
     stamp_duty_bps: float = Query(5.0),
     max_wait_ms: int = Query(10_000),
     cancel_latency_ms: int = Query(20),
     chase_on_timeout: bool = Query(False),
-    sim_qty: int = Query(100),
+    sim_qty: int | None = Query(None),
 ) -> dict[str, Any]:
     try:
         sess = store.get(sid)
@@ -798,6 +818,8 @@ def diagnose_alpha(
             latency_ms=latency_ms,
             direction=d,
             fee_bps=fee_bps,
+            maker_fee_bps=maker_fee_bps,
+            taker_fee_bps=taker_fee_bps,
             stamp_duty_bps=stamp_duty_bps,
             max_wait_ms=max_wait_ms,
             cancel_latency_ms=cancel_latency_ms,

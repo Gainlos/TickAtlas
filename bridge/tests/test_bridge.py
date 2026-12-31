@@ -774,3 +774,214 @@ def test_wind_szse_ex_order_id_best_own_and_chinext_price_cage(tmp_path: Path) -
     # Verify bare 6-digit symbol filter also matches 300059.SZ
     stream_bare = load_dual_table_csv(str(ord_pq), str(trd_pq), exchange="auto", symbol="300059")
     assert stream_bare.symbol == "300059.SZ" and stream_bare.n == stream.n
+
+
+def test_v08_quant_rigor_ofi5_lunch_isolation_cage_checkpoint_and_sandbox(tmp_path: Path) -> None:
+    """Regression suite for all P0/P1/P2 quant audit fixes:
+    1. Multi-level OFI-5 mathematical accuracy when Bid1 depletes and huge Bid6 enters Top-5
+    2. A-share lunch-break isolation (OFI reset, rolling ops reset, return label exclusion, Maker isolation)
+    3. Zero lookahead in event_bar / volume_bar (truncated stream invariance + zero inverted BBO)
+    4. Price-cage release checkpoint consistency (ChiNext park vs STAR reject)
+    5. Maker v2: exact CME sim_qty=5, negative rebate fees, partial fills, sweep exit slippage, Rust==Python
+    6. AST sandbox blocks Python reflection escape; SessionStore LRU eviction
+    """
+    from tickatlas_bridge.adapters.dual_csv import RawMergedStream
+    from tickatlas_bridge.adapters.schema import ASK, ORD_LIMIT, DataAuditReport, DataCapabilities
+    from tickatlas_bridge.alpha.grids import build_feature_grid
+    from tickatlas_bridge.alpha.maker_sim import simulate_maker_fills
+    from tickatlas_bridge.alpha.runtime import validate_formula_ast
+    from tickatlas_bridge.alpha.store import SessionStore
+    from tickatlas_bridge.engine.clock import get_calendar
+
+    # --- 1. Multi-level OFI-5 test: Bid1 depletion exposing giant Bid6 MUST yield negative OFI-5! ---
+    # 6 bids @ 100..95 (Bid6 has 100,000 shares), 5 asks @ 101..105.
+    # At t=901.5s, Bid1 (@100, 100 sh) is canceled -> Bid6 enters Top-5!
+    # Standard level-by-level OFI-5 = -100 -100 -100 -100 -100 = -500 (NOT +99,900!)
+    t0 = 900 * SECOND + 200_000  # 09:30:00.200
+    t1 = 901 * SECOND + 200_000  # 09:30:01.200
+    t_am_end = 8099 * SECOND + 500_000  # 11:29:59.500 (right before lunch)
+    t_pm_start = 8100 * SECOND + 200_000  # 13:00:00.200 (right after lunch)
+    evs = [
+        # (ts, kind, pid, sid, side, tick, qty, ot)
+        (t0, KIND_ADD, 1, 0, BID, 1000, 100, ORD_LIMIT),
+        (t0, KIND_ADD, 2, 0, BID, 999, 100, ORD_LIMIT),
+        (t0, KIND_ADD, 3, 0, BID, 998, 100, ORD_LIMIT),
+        (t0, KIND_ADD, 4, 0, BID, 997, 100, ORD_LIMIT),
+        (t0, KIND_ADD, 5, 0, BID, 996, 100, ORD_LIMIT),
+        (t0, KIND_ADD, 6, 0, BID, 995, 100_000, ORD_LIMIT),  # giant Bid6
+        (t0, KIND_ADD, 11, 0, ASK, 1001, 100, ORD_LIMIT),
+        (t0, KIND_ADD, 12, 0, ASK, 1002, 100, ORD_LIMIT),
+        (t0, KIND_ADD, 13, 0, ASK, 1003, 100, ORD_LIMIT),
+        (t0, KIND_ADD, 14, 0, ASK, 1004, 100, ORD_LIMIT),
+        (t0, KIND_ADD, 15, 0, ASK, 1005, 100, ORD_LIMIT),
+        # Cancel Bid1 -> Bid6 slides into Bid5
+        (t1, KIND_CANCEL, 1, 0, BID, 1000, 100, ORD_LIMIT),
+        # Big price jump across 90-min lunch break (must NOT produce OFI spike at 13:00:00!)
+        (t_am_end, KIND_ADD, 20, 0, BID, 1000, 5000, ORD_LIMIT),
+        (t_pm_start, KIND_CANCEL, 20, 0, BID, 1000, 5000, ORD_LIMIT),
+        (t_pm_start, KIND_ADD, 21, 0, BID, 1020, 8000, ORD_LIMIT),
+        (t_pm_start, KIND_ADD, 22, 0, ASK, 1021, 8000, ORD_LIMIT),
+    ]
+    st_ofi = RawMergedStream(
+        exchange="SZSE",
+        symbol="000001.SZ",
+        n=len(evs),
+        ts_us=np.array([e[0] for e in evs], dtype=np.int64),
+        seq=np.arange(1, len(evs) + 1, dtype=np.int64),
+        raw_kind=np.array([e[1] for e in evs], dtype=np.uint8),
+        primary_id=np.array([e[2] for e in evs], dtype=np.int64),
+        secondary_id=np.array([e[3] for e in evs], dtype=np.int64),
+        side=np.array([e[4] for e in evs], dtype=np.int8),
+        tick=np.array([e[5] for e in evs], dtype=np.int32),
+        qty=np.array([e[6] for e in evs], dtype=np.int64),
+        ord_type=np.array([e[7] for e in evs], dtype=np.uint8),
+        capabilities=DataCapabilities(exchange="SZSE", symbol="000001.SZ"),
+        audit=DataAuditReport(),
+        calendar="CN_ASHARE",
+    )
+    tp_ofi = build_market_tape(st_ofi)
+    assert tp_ofi.primitives.ofi_1[901] == -100.0
+    assert tp_ofi.primitives.ofi_5[901] == -500.0, f"Expected -500, got {tp_ofi.primitives.ofi_5[901]}"
+    assert tp_ofi.primitives_100ms.ofi_5[9012] == -500.0
+    # Across lunch break (sec=8100 == 13:00:00..13:00:01): OFI baseline MUST reset to 0!
+    assert tp_ofi.primitives.ofi_1[8100] == 0.0
+    assert tp_ofi.primitives.ofi_5[8100] == 0.0
+    # CN A-share unit is shares ("股"), lot_size=100
+    assert get_calendar("CN_ASHARE").qty_unit == "股"
+    assert get_calendar("CN_ASHARE").lot_size == 100
+
+    # --- 2. Segment-isolated rolling ops + Lunch-break return isolation + End-to-end event/volume_bar causality ---
+    o_p, t_p, _ = generate_a_share_dual_csv(tmp_path / "v08", exchange="SZSE", density="compact")
+    tape = build_market_tape(load_dual_table_csv(str(o_p), str(t_p), exchange="SZSE"))
+
+    # Rolling sum MUST reset at afternoon open (idx=8100 -> ts=8101s, segment 2) so 11:29:59 is NOT added
+    res_seg = evaluate_alpha_formula(tape, code="alpha = ops.rolling_sum(cols.total_vol, 10)", grid="1s", check_causality=True)
+    assert res_seg["causality"]["passed"] is True
+    assert res_seg["values"][8100] == pytest.approx(tape.primitives.total_vol[8100])
+
+    # Event-bar & volume-bar MUST pass end-to-end raw-stream truncation causality & have ZERO inverted continuous BBO
+    for g in ("event_bar", "volume_bar"):
+        fg_full = build_feature_grid(tape, grid=g)
+        c = fg_full.is_continuous
+        b1, a1 = fg_full.cols["bid1_px"][c], fg_full.cols["ask1_px"][c]
+        assert int(np.count_nonzero((b1 > 0) & (a1 > 0) & (b1 >= a1))) == 0, f"{g} had inverted BBO!"
+        res_g = evaluate_alpha_formula(tape, code="alpha = cols.micro_price - cols.mid + ops.ema(cols.ofi_5, 5)", grid=g, check_causality=True)
+        assert res_g["causality"]["passed"] is True
+
+    # Return label lunch isolation: signals in last 5 min of morning (including exact 11:30:00 bar 8099) MUST yield 0!
+    sigs_lunch = np.zeros(tape.primitives.n_bars, dtype=np.int8)
+    sigs_lunch[8070:8100] = 1  # ts_us in [8071s..8100s] -> exit at +30s crosses HALF_US (8100s)!
+    vals_lunch = np.where(sigs_lunch != 0, 5.0, np.nan)
+    diag_lunch = diagnose_factor(tape, vals_lunch, sigs_lunch, focus_horizon=30, latency_ms=0, run_maker_sim=True)
+    assert diag_lunch["focusSummary"]["signalCount"] == 0
+    assert diag_lunch["maker"]["simulatedSignals"] == 0
+
+    # --- 3. Price-cage release checkpoint consistency (ChiNext 300xxx park vs STAR 688xxx reject) ---
+    # Event 0,1: BBO 10.00 / 10.01 (1000 / 1001)
+    # Event 2: Buy @ 10.50 (1050) -> > +2% cage (1021), parked for 300059.SZ, rejected for 688981.SH!
+    # Event 3,4: Cancel old ask 1001, add new ask @ 10.60 (1060) -> BBO shifts up, releasing oid=3 into book!
+    cage_evs = [
+        (900 * SECOND + 100_000, KIND_ADD, 1, 0, BID, 1000, 100, ORD_LIMIT),
+        (900 * SECOND + 100_000, KIND_ADD, 2, 0, ASK, 1001, 100, ORD_LIMIT),
+        (900 * SECOND + 200_000, KIND_ADD, 3, 0, BID, 1050, 300, ORD_LIMIT),
+        (900 * SECOND + 300_000, KIND_CANCEL, 2, 0, ASK, 1001, 100, ORD_LIMIT),
+        (900 * SECOND + 300_000, KIND_ADD, 4, 0, ASK, 1060, 100, ORD_LIMIT),
+    ]
+    def _mk_cage_tape(sym: str, ex: str):
+        st = RawMergedStream(
+            exchange=ex, symbol=sym, n=len(cage_evs),
+            ts_us=np.array([e[0] for e in cage_evs], dtype=np.int64),
+            seq=np.arange(1, len(cage_evs) + 1, dtype=np.int64),
+            raw_kind=np.array([e[1] for e in cage_evs], dtype=np.uint8),
+            primary_id=np.array([e[2] for e in cage_evs], dtype=np.int64),
+            secondary_id=np.array([e[3] for e in cage_evs], dtype=np.int64),
+            side=np.array([e[4] for e in cage_evs], dtype=np.int8),
+            tick=np.array([e[5] for e in cage_evs], dtype=np.int32),
+            qty=np.array([e[6] for e in cage_evs], dtype=np.int64),
+            ord_type=np.array([e[7] for e in cage_evs], dtype=np.uint8),
+            capabilities=DataCapabilities(exchange=ex, symbol=sym),
+            audit=DataAuditReport(),
+            calendar="CN_ASHARE",
+        )
+        return build_market_tape(st)
+
+    tp_chinext = _mk_cage_tape("300059.SZ", "SZSE")
+    bk_cn = tp_chinext.book_l3_at(4, depth=10, max_bricks_per_level=16)
+    py_cn = tp_chinext.reconstruct_l3_state(4)
+    # Released order #3 @ 1050 MUST appear in BOTH Rust L3 DOM and Python L3 state inside the same checkpoint window!
+    assert bk_cn["bids"][0]["tick"] == 1050 and bk_cn["bids"][0]["qty"] == 300
+    assert 3 in py_cn and py_cn[3][1] == 1050 and py_cn[3][2] == 300
+
+    tp_star = _mk_cage_tape("688981.SH", "SSE")
+    bk_st = tp_star.book_l3_at(4, depth=10, max_bricks_per_level=16)
+    # STAR market rejects out-of-cage order immediately (must NOT release later!)
+    assert all(r["tick"] != 1050 for r in bk_st["bids"])
+
+    # --- 4. Maker v2: exact sim_qty=5 (CME/US), negative maker rebate, partial fill, sweep exit, Rust==Python ---
+    # Signal at t=1s (US_NASDAQ): Bid1 @ 100.00 (10 sh ahead, oid=1), Ask1 @ 100.02.
+    # Order qty=10 (lot_size=1):
+    #   t=2s: Fill 10 on oid=1 (clears queue ahead)
+    #   t=3s: Fill 6 on oid=99 @ 100.00 -> partial fill of 6/10 shares!
+    #   t=15s (after max_wait=5s): timeout -> partial fill MUST be retained (not dropped as unfilled)!
+    #   t=33s (exit): Bid1 @ 100.00 has only 4 sh, Bid2 @ 99.90 has 10 sh -> multi-level sweep exit slip > 0!
+    mk_evs = [
+        (100_000, KIND_ADD, 1, 0, BID, 10000, 10, ORD_LIMIT),
+        (100_000, KIND_ADD, 2, 0, BID, 9990, 20, ORD_LIMIT),
+        (100_000, KIND_ADD, 3, 0, ASK, 10002, 10, ORD_LIMIT),
+        (2 * SECOND, KIND_FILL, 1, 900, ASK, 10000, 10, ORD_LIMIT),
+        (2 * SECOND + 1000, KIND_ADD, 99, 0, BID, 10000, 10, ORD_LIMIT),
+        (3 * SECOND, KIND_FILL, 99, 901, ASK, 10000, 6, ORD_LIMIT),  # leaves 4 sh at 10000 -> 6/10 partial fill for us!
+        (40 * SECOND, KIND_ADD, 100, 0, ASK, 10002, 1, ORD_LIMIT),
+    ]
+    st_mk = RawMergedStream(
+        exchange="NASDAQ", symbol="AAPL", n=len(mk_evs),
+        ts_us=np.array([e[0] for e in mk_evs], dtype=np.int64),
+        seq=np.arange(1, len(mk_evs) + 1, dtype=np.int64),
+        raw_kind=np.array([e[1] for e in mk_evs], dtype=np.uint8),
+        primary_id=np.array([e[2] for e in mk_evs], dtype=np.int64),
+        secondary_id=np.array([e[3] for e in mk_evs], dtype=np.int64),
+        side=np.array([e[4] for e in mk_evs], dtype=np.int8),
+        tick=np.array([e[5] for e in mk_evs], dtype=np.int32),
+        qty=np.array([e[6] for e in mk_evs], dtype=np.int64),
+        ord_type=np.array([e[7] for e in mk_evs], dtype=np.uint8),
+        capabilities=DataCapabilities(exchange="NASDAQ", symbol="AAPL", calendar="US_NASDAQ", currency="$"),
+        audit=DataAuditReport(),
+        calendar="US_NASDAQ",
+    )
+    tp_mk = build_market_tape(st_mk)
+    mk_sigs = np.zeros(tp_mk.primitives.n_bars, dtype=np.int8)
+    mk_sigs[0] = 1  # ts_us = 1s
+    r_mk = simulate_maker_fills(
+        tp_mk, tp_mk.primitives.ts_us, tp_mk.primitives.is_continuous, mk_sigs,
+        horizon_s=30, latency_ms=0, sim_qty=10, max_wait_ms=5000, cancel_latency_ms=20,
+        maker_fee_bps=-0.20, taker_fee_bps=0.30, stamp_duty_bps=0.0, force_python=False,
+    )
+    p_mk = simulate_maker_fills(
+        tp_mk, tp_mk.primitives.ts_us, tp_mk.primitives.is_continuous, mk_sigs,
+        horizon_s=30, latency_ms=0, sim_qty=10, max_wait_ms=5000, cancel_latency_ms=20,
+        maker_fee_bps=-0.20, taker_fee_bps=0.30, stamp_duty_bps=0.0, force_python=True,
+    )
+    assert r_mk["execConfig"]["simQty"] == 10  # NOT clamped to 100!
+    assert r_mk["filledPartial"] == 1 and r_mk["unfilledCount"] == 0
+    assert r_mk["avgFillRatioPct"] == 60.0
+    assert r_mk["roundTripCostBps"] == 0.1  # -0.20 maker rebate + 0.30 taker exit
+    assert r_mk["takerRoundTripCostBps"] == 0.6
+    assert r_mk["avgExitSlipBps"] > 0.0  # 6 sh sweeps 4@100.00 + 2@99.90!
+    assert r_mk["makerNetBps"] == p_mk["makerNetBps"]
+    assert r_mk["makerAfterFeeBps"] == p_mk["makerAfterFeeBps"]
+    assert r_mk["avgExitSlipBps"] == p_mk["avgExitSlipBps"]
+
+    # --- 5. AST Sandbox blocks Python reflection escape ---
+    with pytest.raises(ValueError, match="安全沙盒禁止"):
+        validate_formula_ast("alpha = ().__class__.__base__.__subclasses__()")
+    with pytest.raises(ValueError, match="安全沙盒禁止"):
+        validate_formula_ast("import os\nalpha = cols.mid")
+
+    # --- 6. SessionStore LRU eviction caps memory ---
+    lru_store = SessionStore(cache_dir=tmp_path / "lru", max_sessions=4)
+    sids = []
+    for _ in range(6):
+        s = lru_store.load_dual_csv(str(o_p), str(t_p), exchange="SZSE")
+        sids.append(s.session_id)
+    assert len(lru_store.sessions) == 4
+    assert sids[0] not in lru_store.sessions and sids[-1] in lru_store.sessions

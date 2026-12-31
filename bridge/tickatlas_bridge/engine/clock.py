@@ -44,9 +44,15 @@ class MarketCalendar:
     morning_wall_offset_s: int
     afternoon_wall_offset_s: int
     has_price_limits: bool
-    qty_scale: int = 1          # Fixed-point divisor (1 for shares/contracts/lots, 100_000 for 0.00001 BTC)
-    qty_unit: str = "手"        # "手" | "股" | "BTC"
+    qty_scale: int = 1          # Fixed-point divisor (1 for shares/contracts, 100_000 for 0.00001 BTC)
+    qty_unit: str = "股"        # "股" | "手" | "BTC"
     tick_size_cents: int = 1    # Native exchange price tick in cents (1=$0.01, 10=$0.10 GC, 25=$0.25 ES/NQ)
+    price_scale: int = 100      # Fixed-point price multiplier (100 = 0.01 yuan/USD; 1000 = 0.001 ETF)
+    lot_size: int = 1           # Minimum order quantity increment (100 shares CN A-share, 1 US/CME/Crypto)
+    default_maker_fee_bps: float = 0.0
+    default_taker_fee_bps: float = 0.0
+    default_stamp_duty_bps: float = 0.0
+    default_sim_qty: int = 100
 
     @property
     def is_crypto(self) -> bool:
@@ -72,6 +78,12 @@ class MarketCalendar:
             "qtyScale": self.qty_scale,
             "qtyUnit": self.qty_unit,
             "tickSizeCents": self.tick_size_cents,
+            "priceScale": self.price_scale,
+            "lotSize": self.lot_size,
+            "defaultMakerFeeBps": self.default_maker_fee_bps,
+            "defaultTakerFeeBps": self.default_taker_fee_bps,
+            "defaultStampDutyBps": self.default_stamp_duty_bps,
+            "defaultSimQty": self.default_sim_qty,
         }
 
 
@@ -89,7 +101,14 @@ CALENDARS: dict[str, MarketCalendar] = {
         afternoon_wall_offset_s=13 * 3600 - MORNING_END_S,
         has_price_limits=True,
         qty_scale=1,
-        qty_unit="手",
+        qty_unit="股",
+        tick_size_cents=1,
+        price_scale=100,
+        lot_size=100,
+        default_maker_fee_bps=1.5,
+        default_taker_fee_bps=1.5,
+        default_stamp_duty_bps=5.0,
+        default_sim_qty=100,
     ),
     "US_NASDAQ": MarketCalendar(
         id="US_NASDAQ",
@@ -105,6 +124,13 @@ CALENDARS: dict[str, MarketCalendar] = {
         has_price_limits=False,
         qty_scale=1,
         qty_unit="股",
+        tick_size_cents=1,
+        price_scale=100,
+        lot_size=1,
+        default_maker_fee_bps=-0.20,
+        default_taker_fee_bps=0.30,
+        default_stamp_duty_bps=0.0,
+        default_sim_qty=100,
     ),
 }
 
@@ -151,6 +177,12 @@ def get_calendar(calendar_id: str | None) -> MarketCalendar:
             qty_scale=1,
             qty_unit="手",
             tick_size_cents=ts,
+            price_scale=100,
+            lot_size=1,
+            default_maker_fee_bps=0.05,
+            default_taker_fee_bps=0.05,
+            default_stamp_duty_bps=0.0,
+            default_sim_qty=5,
         )
         CALENDARS[cid] = cal
         return cal
@@ -174,6 +206,12 @@ def get_calendar(calendar_id: str | None) -> MarketCalendar:
             has_price_limits=False,
             qty_scale=100_000,
             qty_unit=unit,
+            price_scale=100,
+            lot_size=1,
+            default_maker_fee_bps=1.0,
+            default_taker_fee_bps=2.5,
+            default_stamp_duty_bps=0.0,
+            default_sim_qty=10_000,
         )
         CALENDARS[cid] = cal
         return cal

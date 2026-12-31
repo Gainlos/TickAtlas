@@ -4,6 +4,7 @@ MBP Snapshot ingestion, Batch Multi-Day Runner, and DuckDB ASOF JOIN sideloading
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 import time
@@ -122,17 +123,31 @@ class ResearchSession:
 
 
 class SessionStore:
-    """In-memory store of active research sessions backed by Rust L3 Core + DuckDB + Parquet/NPZ cache."""
+    """In-memory LRU store of active research sessions backed by Rust L3 Core + DuckDB + Parquet/NPZ cache."""
 
-    def __init__(self, cache_dir: str | Path | None = None):
+    def __init__(self, cache_dir: str | Path | None = None, max_sessions: int = 24):
         self.cache_dir = Path(cache_dir) if cache_dir else Path(__file__).resolve().parents[2] / "cache"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.sessions: dict[str, ResearchSession] = {}
+        self.max_sessions = max(4, int(max_sessions))
+        self.sessions: OrderedDict[str, ResearchSession] = OrderedDict()
         self._demo_paths: dict[str, tuple[Path, Path, dict[str, str]]] = {}
+
+    def _register_session(self, sess: ResearchSession) -> ResearchSession:
+        self.sessions[sess.session_id] = sess
+        self.sessions.move_to_end(sess.session_id)
+        while len(self.sessions) > self.max_sessions:
+            _, evicted = self.sessions.popitem(last=False)
+            if evicted.tape.duck is not None:
+                try:
+                    evicted.tape.duck.close()
+                except Exception:
+                    pass
+        return sess
 
     def get(self, session_id: str) -> ResearchSession:
         if session_id not in self.sessions:
             raise KeyError(f"会话 '{session_id}' 不存在")
+        self.sessions.move_to_end(session_id)
         return self.sessions[session_id]
 
     def list_sessions(self) -> list[dict[str, Any]]:
@@ -161,7 +176,7 @@ class SessionStore:
             label=label,
             use_cache=use_cache,
         )
-        # Pre-evaluate 2 default templates with US NASDAQ fee defaults (0.3bp/side, 0 stamp duty)
+        # Pre-evaluate 2 default templates with US NASDAQ Maker-Taker fee defaults (-0.20bp rebate / +0.30bp taker)
         for k_tpl in ("ofi_slope", "absorb"):
             tpl = ALPHA_TEMPLATES[k_tpl]
             self.eval_formula(
@@ -175,6 +190,8 @@ class SessionStore:
                 signal_mode=tpl["signalMode"],
                 direction=tpl["direction"],
                 fee_bps=0.3,
+                maker_fee_bps=-0.20,
+                taker_fee_bps=0.30,
                 stamp_duty_bps=0.0,
             )
         return sess
@@ -216,7 +233,7 @@ class SessionStore:
             from_cache=from_cache,
             regimes={},
         )
-        self.sessions[sid] = sess
+        self._register_session(sess)
         return sess
 
     def list_lobster_catalog(self) -> list[dict[str, Any]]:
@@ -331,7 +348,7 @@ class SessionStore:
             from_cache=from_cache,
             regimes={},
         )
-        self.sessions[sid] = sess
+        self._register_session(sess)
         return sess
 
     def list_binance_catalog(self) -> list[dict[str, Any]]:
@@ -371,7 +388,7 @@ class SessionStore:
             label=label,
             use_cache=use_cache,
         )
-        # Pre-evaluate OFI momentum template with Binance Spot/Futures fee preset (2.5bp/side -> 5bp RT)
+        # Pre-evaluate OFI momentum template with Binance Spot Maker/Taker fee preset (1.0bp maker / 2.5bp taker)
         tpl = ALPHA_TEMPLATES["ofi_slope"]
         self.eval_formula(
             sess.session_id,
@@ -384,6 +401,8 @@ class SessionStore:
             signal_mode=tpl["signalMode"],
             direction=tpl["direction"],
             fee_bps=2.5,
+            maker_fee_bps=1.0,
+            taker_fee_bps=2.5,
             stamp_duty_bps=0.0,
         )
         return sess
@@ -441,7 +460,7 @@ class SessionStore:
             from_cache=from_cache,
             regimes={},
         )
-        self.sessions[sid] = sess
+        self._register_session(sess)
         return sess
 
     def load_demo(self, exchange: str = "SZSE", density: str = "standard") -> ResearchSession:
@@ -545,7 +564,7 @@ class SessionStore:
             from_cache=from_cache,
             regimes=regimes or {},
         )
-        self.sessions[sid] = sess
+        self._register_session(sess)
         return sess
 
     def load_mbp_snapshot(
@@ -566,7 +585,7 @@ class SessionStore:
             tape=tape,
             load_ms=elapsed_ms,
         )
-        self.sessions[sid] = sess
+        self._register_session(sess)
         return sess
 
     def load_single_mbo(self, csv_path: str, symbol: str | None = None, label: str | None = None) -> ResearchSession:
@@ -581,7 +600,7 @@ class SessionStore:
             tape=tape,
             load_ms=elapsed_ms,
         )
-        self.sessions[sid] = sess
+        self._register_session(sess)
         return sess
 
     def eval_formula(
@@ -599,10 +618,12 @@ class SessionStore:
         latency_ms: int = 0,
         fee_bps: float = 1.5,
         stamp_duty_bps: float = 5.0,
+        maker_fee_bps: float | None = None,
+        taker_fee_bps: float | None = None,
         max_wait_ms: int = 10_000,
         cancel_latency_ms: int = 20,
         chase_on_timeout: bool = False,
-        sim_qty: int = 100,
+        sim_qty: int | None = None,
     ) -> FactorRecord:
         sess = self.get(session_id)
         res = evaluate_alpha_formula(
@@ -628,6 +649,8 @@ class SessionStore:
             direction=direction,
             fee_bps=fee_bps,
             stamp_duty_bps=stamp_duty_bps,
+            maker_fee_bps=maker_fee_bps,
+            taker_fee_bps=taker_fee_bps,
             max_wait_ms=max_wait_ms,
             cancel_latency_ms=cancel_latency_ms,
             chase_on_timeout=chase_on_timeout,
@@ -745,6 +768,11 @@ class SessionStore:
             focus_horizon=focus_horizon,
             latency_ms=latency_ms,
             direction=direction,
+            fee_bps=cal.default_taker_fee_bps,
+            maker_fee_bps=cal.default_maker_fee_bps,
+            taker_fee_bps=cal.default_taker_fee_bps,
+            stamp_duty_bps=cal.default_stamp_duty_bps,
+            sim_qty=cal.default_sim_qty,
         )
         fid = factor_id or f"ext_{uuid.uuid4().hex[:6]}"
         rec = FactorRecord(
@@ -838,9 +866,12 @@ class SessionStore:
         latency_ms: int = 0,
         fee_bps: float = 1.5,
         stamp_duty_bps: float = 5.0,
+        maker_fee_bps: float | None = None,
+        taker_fee_bps: float | None = None,
         max_wait_ms: int = 10_000,
         cancel_latency_ms: int = 20,
         chase_on_timeout: bool = False,
+        sim_qty: int | None = None,
     ) -> dict[str, Any]:
         sess = self.get(session_id)
         return compute_sensitivity_2d(
@@ -854,9 +885,12 @@ class SessionStore:
             latency_ms=latency_ms,
             fee_bps=fee_bps,
             stamp_duty_bps=stamp_duty_bps,
+            maker_fee_bps=maker_fee_bps,
+            taker_fee_bps=taker_fee_bps,
             max_wait_ms=max_wait_ms,
             cancel_latency_ms=cancel_latency_ms,
             chase_on_timeout=chase_on_timeout,
+            sim_qty=sim_qty,
         )
 
     def export_factor(self, session_id: str, factor_id: str, fmt: str = "polars") -> dict[str, Any]:
